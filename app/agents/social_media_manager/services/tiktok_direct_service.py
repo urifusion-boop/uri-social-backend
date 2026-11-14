@@ -513,26 +513,19 @@ async def _fetch_creator_info(access_token: str) -> dict:
 
 
 async def resolve_tiktok_connection(db, user_id: str, brand_id: Optional[str] = None):
-    """Which TikTok connection a post should use, from what the user has connected: a
-    direct TikTok-login connection if there is one (posted with the Content Posting API
-    directly), otherwise an Outstand-connected account (posted through Outstand).
-    With a brand, only that brand's account or one not tied to any brand — never
-    another brand's.
-    Returns ("direct" | "outstand" | None, connection document | None)."""
-    async def find(query):
-        query = {"user_id": user_id, **query}
-        if not brand_id:
-            return await db[CONNECTIONS].find_one(query, {"_id": 0})
-        return (await db[CONNECTIONS].find_one({**query, "brand_id": brand_id}, {"_id": 0})
-                or await db[CONNECTIONS].find_one(
-                    {**query, "$or": [{"brand_id": {"$exists": False}}, {"brand_id": None}]}, {"_id": 0}))
-
-    direct = await find({"platform": "tiktok", "connected_via": "tiktok_direct_oauth", "connection_status": "active"})
+    """The user's TikTok connection for posting: the direct TikTok-login connection
+    (Content Posting API). With a brand, only that brand's account or one not tied to
+    any brand — never another brand's. Returns ("direct" | None, connection document | None).
+    (Accounts once connected through Outstand, now retired, must be reconnected.)"""
+    query = {"user_id": user_id, "platform": "tiktok", "connected_via": "tiktok_direct_oauth", "connection_status": "active"}
+    if not brand_id:
+        direct = await db[CONNECTIONS].find_one(query, {"_id": 0})
+    else:
+        direct = (await db[CONNECTIONS].find_one({**query, "brand_id": brand_id}, {"_id": 0})
+                  or await db[CONNECTIONS].find_one(
+                      {**query, "$or": [{"brand_id": {"$exists": False}}, {"brand_id": None}]}, {"_id": 0}))
     if direct:
         return "direct", direct
-    via_outstand = await find({"platform": "tiktok", "connected_via": "outstand"})
-    if via_outstand and via_outstand.get("outstand_account_id"):
-        return "outstand", via_outstand
     return None, None
 
 
