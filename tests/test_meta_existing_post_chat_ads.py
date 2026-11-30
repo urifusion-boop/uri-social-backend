@@ -121,6 +121,7 @@ def test_a_chat_ad_from_a_facebook_post_carries_the_messenger_button():
     result, _ = launch(post, meta, uploads)
 
     assert result.ad_ids == {"b1": "ad_1"}
+    assert result.notes == []  # ran as published: nothing to explain
     adset = next(b for m, u, b in meta.calls if u.endswith("/adsets"))
     assert adset["optimization_goal"] == "CONVERSATIONS"  # still a chat ad
     [body] = creative_bodies(meta)
@@ -147,6 +148,8 @@ def test_when_meta_wont_run_the_post_the_same_content_runs_as_a_new_chat_ad():
     assert second["asset_feed_spec"]["optimization_type"] == "DOF_MESSAGING_DESTINATION"
     record = db.records["cmp_1"]
     assert record["existing_posts_run_as_new_ads"] == [{"platform": "facebook", "post_id": "555"}]
+    # The client is told, in the launch note, what ran and what it means.
+    assert result.notes and "same goal" in result.notes[0] and "likes and comments" in result.notes[0]
     assert record["conversations_measurable"] is True
 
 
