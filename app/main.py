@@ -60,6 +60,26 @@ app = FastAPI(
 
 
 @app.middleware("http")
+async def plain_server_errors(request, call_next):
+    """An unhandled crash answers with a sentence a person can read, as JSON. Starlette's
+    own answer was a bare "Internal Server Error" from outside CORS, so the browser saw
+    no CORS headers and the app could only say "Network Error". This sits inside CORS."""
+    try:
+        return await call_next(request)
+    except Exception:
+        import traceback
+        from app.core.plain_errors import SERVER
+        print(f"[PlainError] unhandled on {request.method} {request.url.path}:\n{traceback.format_exc()}",
+              flush=True)
+        try:  # caught here, so Sentry has to be told
+            import sentry_sdk
+            sentry_sdk.capture_exception()
+        except Exception:
+            pass
+        return JSONResponse(status_code=500, content={"detail": SERVER})
+
+
+@app.middleware("http")
 async def security_headers(request, call_next):
     """Baseline headers on every API response: HTTPS only, no MIME sniffing, never
     framed. setdefault so a route that deliberately sets its own value keeps it."""
@@ -309,7 +329,15 @@ except Exception:
 
 @app.exception_handler(HTTPException)
 def http_exception_handler(request, exc):
-    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+    # Many routes raise HTTPException(detail=str(e)), which put Meta's codes, Python's own
+    # errors or a provider's JSON on the screen. Technical text is swapped for the plain
+    # sentence (app/core/plain_errors.py); the original goes to the logs.
+    from app.core.plain_errors import plain_detail
+    detail = plain_detail(exc.detail, exc.status_code)
+    if detail != exc.detail:
+        print(f"[PlainError] {request.method} {request.url.path} {exc.status_code}: {exc.detail}", flush=True)
+    return JSONResponse(status_code=exc.status_code, content={"detail": detail},
+                        headers=getattr(exc, "headers", None))
 
 
 app.include_router(

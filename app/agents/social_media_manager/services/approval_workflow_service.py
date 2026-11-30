@@ -960,7 +960,7 @@ class ApprovalWorkflowService:
                         elif _platform_key == "tiktok":
                             # The same account the Post to TikTok screen and Publish Now use.
                             from app.agents.social_media_manager.services.tiktok_direct_service import resolve_tiktok_connection
-                            _, connection = await resolve_tiktok_connection(db, draft_user_id)
+                            _, connection = await resolve_tiktok_connection(db, draft_user_id, draft.get("brand_id"))
                         if not connection:
                             connections_cursor = db["social_connections"].find({
                                 "user_id": draft_user_id,

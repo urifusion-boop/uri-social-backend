@@ -68,6 +68,26 @@ def _google_connection_message(state: str) -> str:
     return connection_message(state)
 
 
+def _said(e: Exception, status: int = 502) -> str:
+    """Any failure from Meta, TikTok or Google in plain words, never codes or raw replies.
+    The original is printed for the logs."""
+    from app.core.plain_errors import is_technical, plain
+    from .adapters.meta import MetaAPIError, plain_message
+    from .adapters.tiktok import TikTokAdsAPIError
+    print(f"[JaneAds] {type(e).__name__}: {e}", flush=True)
+    if isinstance(e, MetaAPIError):
+        return plain_message(e)
+    if isinstance(e, TikTokAdsAPIError):
+        said = (e.user_message or "").strip()
+        if said and not is_technical(said):
+            return f"TikTok didn't accept this: {said.rstrip('.')}."
+        return "TikTok didn't accept this. Please try again; if it keeps happening, contact support."
+    from .google_flow import GoogleAdsAPIError, friendly_error
+    if isinstance(e, GoogleAdsAPIError):
+        return friendly_error(e)
+    return plain(str(e), status)
+
+
 def _raise_http_for_meta_error(e: "MetaAPIError") -> None:
     """Meta's ad-account-level rate limit ("too many calls to this ad-account")
     is shared across every caller of that account — heavy testing/usage can trip
@@ -82,7 +102,10 @@ def _raise_http_for_meta_error(e: "MetaAPIError") -> None:
     from .adapters.meta import WhatsAppNotLinked
     if isinstance(e, WhatsAppNotLinked):
         raise HTTPException(status_code=409, detail=whatsapp_not_linked_message(e.whatsapp_number))
-    raise HTTPException(status_code=502, detail=str(e))
+    # Meta's full reply (step, codes) is for the logs; the client gets plain words.
+    from .adapters.meta import plain_message
+    print(f"[MetaAds] launch refused: {e}", flush=True)
+    raise HTTPException(status_code=502, detail=plain_message(e))
 
 
 def whatsapp_not_linked_message(number: str) -> str:
@@ -103,7 +126,7 @@ def _raise_http_for_tiktok_error(e: "TikTokAdsAPIError") -> None:
     signal exists yet for TikTok's Marketing API the way Meta's is_rate_limited
     flag does — every failure surfaces as a plain 502 until a real account shows
     which `code` values deserve the same special-cased treatment."""
-    raise HTTPException(status_code=502, detail=str(e))
+    raise HTTPException(status_code=502, detail=_said(e))
 
 
 class PlanRequestBody(BaseModel):
@@ -1011,7 +1034,7 @@ async def wallet_topup(
     except MinimumTopUpError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Could not start payment: {e}")
+        raise HTTPException(status_code=502, detail=f"We couldn't start the payment. {_said(e)}")
     return {"status": "checkout_created", **result}
 
 
@@ -1511,7 +1534,7 @@ async def jane_wallet_fund(
     except MinimumTopUpError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Could not start payment: {e}")
+        raise HTTPException(status_code=502, detail=f"We couldn't start the payment. {_said(e)}")
     return {"status": "checkout_created", **result}
 
 
@@ -1807,7 +1830,7 @@ async def jane_google_ads_link_existing(
         raise HTTPException(status_code=400, detail=str(e))
     except GoogleAdsConnectionError as e:
         print(f"⚠️  Google Ads REST failure: {e}")
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_said(e))
 
     if result.get("manager_link_status") == "refused":
         return {
@@ -1841,7 +1864,7 @@ async def jane_google_ads_signin_start(
     try:
         url = await start_signin(db, brand_ctx.get("user_id"), brand_ctx.get("brand_id"), body.return_to)
     except GoogleAdsConnectionError as e:
-        raise HTTPException(status_code=503, detail=str(e))
+        raise HTTPException(status_code=503, detail=_said(e))
     return {"auth_url": url}
 
 
@@ -1884,7 +1907,7 @@ async def jane_google_ads_signin_select(
         raise HTTPException(status_code=400, detail=str(e))
     except GoogleAdsConnectionError as e:
         print(f"⚠️  Google Ads REST failure: {e}")
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_said(e))
 
 
 class GoogleModeBody(BaseModel):
@@ -2037,7 +2060,7 @@ async def jane_google_ads_create_account(
         raise HTTPException(status_code=409, detail="google_ads_mcc_not_eligible_to_create")
     except GoogleAdsConnectionError as e:
         print(f"⚠️  Google Ads REST failure: {e}")
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_said(e))
 
 
 @router.get("/google/connection/status")
@@ -2236,7 +2259,7 @@ async def admin_google_manager_accounts(
     try:
         return {"accounts": await manager_accounts(db)}
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"{friendly_error(e)} (Google said: {e})")
+        raise HTTPException(status_code=502, detail=_said(e))
 
 
 @router.post("/admin/google/uri-accounts")
@@ -2281,7 +2304,7 @@ async def admin_create_google_uri_account(
     except UriAccountError as e:
         raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"{friendly_error(e)} (Google said: {e})")
+        raise HTTPException(status_code=502, detail=_said(e))
 
 
 @router.get("/admin/google/billing-options")
@@ -2297,7 +2320,7 @@ async def admin_google_billing_options(
         options = await billing_options(db)
     except Exception as e:
         # Admin-only: Google's exact words help more than a friendly summary here.
-        raise HTTPException(status_code=502, detail=f"{friendly_error(e)} (Google said: {e})")
+        raise HTTPException(status_code=502, detail=_said(e))
     return {"automatic_billing": bool(options), "payments_accounts": options}
 
 
@@ -2544,7 +2567,7 @@ async def google_test_launch(
     except AdsConnectionRequired as e:
         raise HTTPException(status_code=409, detail=_google_connection_message(e.state.value))
     except GoogleAdsConnectionError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_said(e))
 
     business_id = f"google_test_{uuid.uuid4().hex[:8]}"
     creative = None
@@ -2580,7 +2603,7 @@ async def google_test_launch(
     except LowClicksWarning as e:
         raise HTTPException(status_code=400, detail=str(e))
     except GoogleAdsAPIError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_said(e))
     except (ValueError, NotImplementedError) as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -2607,7 +2630,7 @@ async def _google_test_adapter(db, brand_ctx: dict, campaign_id: str):
     except AdsConnectionRequired as e:
         raise HTTPException(status_code=409, detail=_google_connection_message(e.state.value))
     except GoogleAdsConnectionError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_said(e))
     record = await db[GOOGLE_CAMPAIGNS].find_one({"campaign_id": campaign_id, "customer_id": conn["customer_id"]})
     if not record or not str(record.get("business_id", "")).startswith("google_test_"):
         raise HTTPException(status_code=404, detail="That isn't a test campaign created from here.")
@@ -2635,7 +2658,7 @@ async def google_test_launch_read(
         clicks = await adapter.poll_conversations(campaign_id)
         paused = await adapter.pause_ad(campaign_id, str(record.get("ad_id") or ""))
     except GoogleAdsAPIError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_said(e))
     return {
         **info,
         "checks": {
@@ -2659,7 +2682,7 @@ async def google_test_launch_remove(
     try:
         return await adapter.remove_campaign(campaign_id)
     except GoogleAdsAPIError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_said(e))
 
 
 class MetaLaunchFromMessageBody(BaseModel):
@@ -4479,6 +4502,8 @@ async def _do_launch(built: _PlanBuildResult, body_message: str, body_business_n
                        "press ▶ on this campaign.")
         if (await google_flow.get_mode(db, brand_ctx.get("brand_id"))) == "own":
             ads_manager_url = google_flow.ads_url(google_conn.get("customer_id", ""))
+    if launch.notes:
+        launch_note = " ".join(p for p in [*launch.notes, launch_note or ""] if p)
     return {
         "stage": "launched",
         "understood": built.understood,
@@ -5057,6 +5082,7 @@ async def meta_plan_status(
         "campaign_id": doc.get("campaign_id") or "",
         "platform": (platforms[0] or {}).get("platform") or "",
         "last_launch_error": doc.get("last_launch_error") or "",
+        "launch_note": doc.get("launch_note") or "",
     }
 
 
@@ -5314,7 +5340,8 @@ async def meta_launch_plan(
         print(f"[launch] campaign {campaign_id} created but post-launch bookkeeping failed: {e}", flush=True)
         result["wallet"] = {"charged_ngn": 0.0, "charge_failed": True}
 
-    await gov.mark_launched(db, plan_id, actor, campaign_id, config_hash=config)
+    await gov.mark_launched(db, plan_id, actor, campaign_id, config_hash=config,
+                            launch_note=((result.get("launch") or {}).get("note") or ""))
     await gov.audit(db, brand_id, campaign_id, "campaign_published", actor, plan_id=plan_id,
                     status="paused", config_hash=config)
     return result
@@ -6408,7 +6435,8 @@ async def extend_quote(
     try:
         sched = await adapter.fetch_adset_schedule(campaign_id)
     except MetaAPIError as e:
-        raise HTTPException(status_code=502, detail=f"Could not read the campaign from Meta: {e}")
+        raise HTTPException(status_code=502, detail="We couldn't load this campaign from Meta just now. "
+                                                    f"{_said(e)}")
 
     markup = float(record.get("ad_spend_markup") or C.LEGACY_AD_SPEND_MARKUP)
     try:
@@ -6500,7 +6528,7 @@ async def extend_campaign(
         try:
             confirmed = await adapter.extend_adgroup(sched["adgroup_id"], new_budget, ends_at)
         except TikTokAdsAPIError as e:
-            raise HTTPException(status_code=502, detail=f"TikTok did not accept the new end date: {e}")
+            raise HTTPException(status_code=502, detail=f"The new end date wasn't saved. {_said(e)}")
 
         try:
             await wallet.charge_ad_spend(record["business_id"], q["total_due_ngn"],
@@ -6537,7 +6565,8 @@ async def extend_campaign(
     try:
         sched = await adapter.fetch_adset_schedule(campaign_id)
     except MetaAPIError as e:
-        raise HTTPException(status_code=502, detail=f"Could not read the campaign from Meta: {e}")
+        raise HTTPException(status_code=502, detail="We couldn't load this campaign from Meta just now. "
+                                                    f"{_said(e)}")
 
     markup = float(record.get("ad_spend_markup") or C.LEGACY_AD_SPEND_MARKUP)
     try:
@@ -6571,7 +6600,7 @@ async def extend_campaign(
                 detail="This campaign has been deleted on Meta, so it cannot be "
                        "continued. Describe it to Jane again to run a new one.",
             )
-        raise HTTPException(status_code=502, detail=f"Meta did not accept the new end date: {e}")
+        raise HTTPException(status_code=502, detail=f"The new end date wasn't saved. {_said(e)}")
 
     # Only now. Meta has confirmed the campaign runs longer, so the client is paying
     # for delivery that exists.
@@ -6693,7 +6722,8 @@ async def get_live_targeting(
     try:
         live = await adapter.fetch_adset_targeting(campaign_id)
     except MetaAPIError as e:
-        raise HTTPException(status_code=502, detail=f"Could not read the campaign from Meta: {e}")
+        raise HTTPException(status_code=502, detail="We couldn't load this campaign from Meta just now. "
+                                                    f"{_said(e)}")
 
     delivering = (live.get("effective_status") or "").upper() == "ACTIVE"
     return {
@@ -6811,7 +6841,8 @@ async def edit_live_targeting(
     try:
         live = await adapter.fetch_adset_targeting(campaign_id)
     except MetaAPIError as e:
-        raise HTTPException(status_code=502, detail=f"Could not read the campaign from Meta: {e}")
+        raise HTTPException(status_code=502, detail="We couldn't load this campaign from Meta just now. "
+                                                    f"{_said(e)}")
 
     current = live["targeting"]
     fingerprint = targeting_fingerprint(current)
@@ -7773,7 +7804,9 @@ async def corpus_upload(
         try:
             rows = read_records_sheet(tmp_path)
         except Exception as e:                       # noqa: BLE001 — a bad sheet is a 400
-            raise HTTPException(status_code=400, detail=f"Could not read that workbook: {e}")
+            print(f"[JaneAds] workbook unreadable: {e}", flush=True)
+            raise HTTPException(status_code=400, detail="We couldn't read that file. Upload the Excel "
+                                                        "workbook (.xlsx) exactly as it was exported, then try again.")
 
         store = MongoStrategyStore(db)
         if not dry_run:

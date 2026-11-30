@@ -512,14 +512,18 @@ async def _fetch_creator_info(access_token: str) -> dict:
     return data.get("data") or {}
 
 
-async def resolve_tiktok_connection(db, user_id: str):
+async def resolve_tiktok_connection(db, user_id: str, brand_id: Optional[str] = None):
     """The user's TikTok connection for posting: the direct TikTok-login connection
-    (Content Posting API). Returns ("direct" | None, connection document | None).
+    (Content Posting API). With a brand, only that brand's account or one not tied to
+    any brand — never another brand's. Returns ("direct" | None, connection document | None).
     (Accounts once connected through Outstand, now retired, must be reconnected.)"""
-    direct = await db[CONNECTIONS].find_one(
-        {"user_id": user_id, "platform": "tiktok", "connected_via": "tiktok_direct_oauth", "connection_status": "active"},
-        {"_id": 0},
-    )
+    query = {"user_id": user_id, "platform": "tiktok", "connected_via": "tiktok_direct_oauth", "connection_status": "active"}
+    if not brand_id:
+        direct = await db[CONNECTIONS].find_one(query, {"_id": 0})
+    else:
+        direct = (await db[CONNECTIONS].find_one({**query, "brand_id": brand_id}, {"_id": 0})
+                  or await db[CONNECTIONS].find_one(
+                      {**query, "$or": [{"brand_id": {"$exists": False}}, {"brand_id": None}]}, {"_id": 0}))
     if direct:
         return "direct", direct
     return None, None

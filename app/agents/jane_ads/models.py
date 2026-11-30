@@ -479,3 +479,5 @@ class LaunchResult(BaseModel):
     ad_ids: dict[str, str]
     platforms: list[Platform]
     launched: bool = True
+    # Things the client should know about how it launched (shown with the launch note).
+    notes: list[str] = []
