@@ -128,10 +128,10 @@ def test_a_client_video_is_not_posted_with_another_brands_account(monkeypatch):
 
 
 def test_tiktok_follows_the_brand():
-    tk = lambda bid, via: {"user_id": "u1", "platform": "tiktok", "connected_via": via, "connection_status": "active",
-                           "outstand_account_id": "oa", "brand_id": bid}
-    db = Db(connections=[tk("brand_other", "tiktok_direct_oauth"), tk("brand_client", "outstand")])
+    tk = lambda bid: {"user_id": "u1", "platform": "tiktok", "connected_via": "tiktok_direct_oauth",
+                      "connection_status": "active", "brand_id": bid}
+    db = Db(connections=[tk("brand_other"), tk("brand_client")])
     kind, conn = _run(T.resolve_tiktok_connection(db, "u1", "brand_client"))
-    assert kind == "outstand" and conn["brand_id"] == "brand_client"
-    kind, conn = _run(T.resolve_tiktok_connection(db, "u1"))   # no brand: as before
-    assert kind == "direct"
+    assert kind == "direct" and conn["brand_id"] == "brand_client"
+    db = Db(connections=[tk("brand_other")])
+    assert _run(T.resolve_tiktok_connection(db, "u1", "brand_client")) == (None, None)
