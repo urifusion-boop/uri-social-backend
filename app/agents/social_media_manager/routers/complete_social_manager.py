@@ -1738,8 +1738,83 @@ async def initiate_social_connections(
     )
 
 
+# ── Connect tickets ─────────────────────────────────────────────────────────────────
+# On a phone with the Facebook app, Meta's sign-in can hand off to the app and send the
+# person back to us inside Facebook's own browser, where they aren't signed in to Uri
+# Social: the app saw no session and showed the login page, and the connection was lost
+# (live 2026-11-30, two clients). So before leaving for Meta, the signed-in app asks for
+# a ticket naming the user and brand; it travels in the OAuth state, and the callback
+# ties what Meta returned to that user. The return page can then finish the connection
+# (POST .../finish) in whichever browser it opens, without a Uri Social session.
+
+CONNECT_TICKET_MINUTES = 30
+_TICKET_SEP = "~"   # never in a token_urlsafe ticket, nor in "|rerequested"
+
+
+@router.post("/connect/intent")
+async def create_connect_intent(
+    body: Dict[str, Any],
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    ctx: dict = Depends(get_flexible_brand_context),
+):
+    """A ticket for one Meta connect, naming who is connecting and for which brand."""
+    import secrets
+    platform = body.get("platform")
+    if platform not in ("facebook", "instagram"):
+        raise HTTPException(status_code=400, detail="platform must be facebook or instagram")
+    intent = secrets.token_urlsafe(18)
+    await db["connect_intents"].insert_one({
+        "intent": intent, "platform": platform, "user_id": ctx["user_id"],
+        "brand_id": ctx["brand_id"], "created_at": datetime.utcnow(),
+    })
+    return UriResponse.get_single_data_response("connect_intent", {"intent": intent})
+
+
+def _state_with_ticket(source: str, intent: Optional[str]) -> str:
+    return f"{source}{_TICKET_SEP}{intent}" if isinstance(intent, str) and intent else source
+
+
+def _split_ticket(state: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """(source, ticket) from an OAuth state."""
+    if state and _TICKET_SEP in state:
+        source, intent = state.split(_TICKET_SEP, 1)
+        return source, intent or None
+    return state, None
+
+
+async def _ticket_owner(db, intent: Optional[str], platform: str) -> Optional[dict]:
+    """{"user_id", "brand_id"} for a live ticket, else None."""
+    from datetime import timedelta
+    if not intent:
+        return None
+    doc = await db["connect_intents"].find_one({"intent": intent, "platform": platform})
+    if not doc or datetime.utcnow() - doc["created_at"] > timedelta(minutes=CONNECT_TICKET_MINUTES):
+        return None
+    return {"user_id": doc["user_id"], "brand_id": doc.get("brand_id")}
+
+
+def _owner_matches(pending: dict, user_id: str) -> None:
+    owner = pending.get("owner")
+    if owner and owner.get("user_id") != user_id:
+        raise HTTPException(status_code=403, detail="This connection was started from another Uri Social account.")
+
+
+async def _link_inbox_quietly(db, user_id: str, brand_id: Optional[str]) -> None:
+    """What the app's own resubscribe call does after a connect, for a return that has no
+    session to make that call."""
+    try:
+        from app.agents.inbox.channels import link_workspace_channels
+        await link_workspace_channels(db, user_id, brand_id)
+    except Exception as e:
+        print(f"[ConnectFinish] inbox link skipped: {e}", flush=True)
+
+
 @router.get("/connect/facebook-direct/initiate")
-async def facebook_direct_initiate(source: Optional[str] = Query("settings"), rerequest: int = Query(0)):
+async def facebook_direct_initiate(
+    source: Optional[str] = Query("settings"),
+    rerequest: int = Query(0),
+    intent: Optional[str] = Query(None),
+):
     """
     Redirect the user's browser to Facebook's OAuth page to connect a Facebook Page
     directly (without Outstand). On completion, Facebook redirects to
@@ -1768,7 +1843,7 @@ async def facebook_direct_initiate(source: Optional[str] = Query("settings"), re
     # Facebook never asks again for a permission the person once switched off, so a plain
     # reconnect comes back without it every time. rerequest asks for exactly those again.
     # The state carries it so the callback knows not to loop if they decline once more.
-    state = source or "settings"
+    state = _state_with_ticket(source or "settings", intent)
     extra = {"auth_type": "rerequest"} if rerequest else None
     if rerequest:
         state = f"{state}|rerequested"
@@ -1874,6 +1949,7 @@ async def facebook_direct_callback(
     rerequested = bool(state and state.endswith("|rerequested"))
     if rerequested:
         state = state[: -len("|rerequested")]
+    state, intent = _split_ticket(state)
     base_redirect = f"{web_app_url}/workspace/?tab=connections"
     if state == "inbox":  # started from the inbox, which finishes the connection itself
         base_redirect = f"{web_app_url}/workspace/?tab=messages&view=connections"
@@ -1925,7 +2001,7 @@ async def facebook_direct_callback(
             if declined and not rerequested:
                 print(f"[FBDirectOAuth] inbox permission(s) declined earlier: {declined} — asking again", flush=True)
                 again = f"{_base}/social-media/connect/facebook-direct/initiate?" + urllib.parse.urlencode(
-                    {"source": state or "settings", "rerequest": 1})
+                    {"source": state or "settings", "rerequest": 1, **({"intent": intent} if intent else {})})
                 return RedirectResponse(again)
             if declined:
                 print(f"[FBDirectOAuth] inbox permission(s) still declined after re-asking: {declined}", flush=True)
@@ -1959,6 +2035,7 @@ async def facebook_direct_callback(
                         }
                         for p in pages if p.get("id") and p.get("access_token")
                     ],
+                    "owner": await _ticket_owner(db, intent, "facebook"),
                     "created_at": datetime.utcnow(),
                 })
                 print(f"[FBDirectOAuth] {len(pages)} Pages — awaiting the owner's pick (token={token})")
@@ -2066,25 +2143,45 @@ async def facebook_direct_finalize_pending(
     """Connect the Facebook Page(s) the owner picked. Stored active straight away (this
     call is already authenticated), exactly like the single-Page path ends up after
     /finalize. Only the picked Pages are consumed from the session."""
-    from app.models.brand_account import BrandAccount
-    from datetime import timezone
+    pending, page_ids = await _facebook_pending_pick(db, body)
+    _owner_matches(pending, ctx["user_id"])
+    return await _connect_facebook_pages(db, pending, page_ids, ctx["user_id"], ctx["brand_id"])
 
+
+@router.post("/connect/facebook-direct/finish")
+async def facebook_direct_finish(body: Dict[str, Any], db: AsyncIOMotorDatabase = Depends(get_db_dependency)):
+    """The same, for a return that landed in a browser with no Uri Social session (see
+    Connect tickets): the session's ticket says whose Pages these are."""
+    pending, page_ids = await _facebook_pending_pick(db, body)
+    owner = pending.get("owner")
+    if not owner:
+        raise HTTPException(status_code=401, detail="Sign in to Uri Social to finish connecting Facebook.")
+    result = await _connect_facebook_pages(db, pending, page_ids, owner["user_id"], owner.get("brand_id"))
+    await _link_inbox_quietly(db, owner["user_id"], owner.get("brand_id"))
+    return result
+
+
+async def _facebook_pending_pick(db, body: Dict[str, Any]):
     token = body.get("token")
     page_ids = body.get("page_ids") or ([body["page_id"]] if body.get("page_id") else [])
     if not token or not page_ids:
         raise HTTPException(status_code=400, detail="token and page_ids are required")
-
     pending = await db["pending_facebook_connections"].find_one({"token": token})
     if not pending:
         raise HTTPException(status_code=404, detail="This connection session has expired — please connect Facebook again.")
+    return pending, page_ids
 
+
+async def _connect_facebook_pages(db, pending: dict, page_ids: list, user_id: str, brand_id: Optional[str]):
+    from app.models.brand_account import BrandAccount
+    from datetime import timezone
+
+    token = pending["token"]
     by_id = {p["page_id"]: p for p in pending.get("pages", [])}
     chosen = [by_id[i] for i in page_ids if i in by_id]
     if not chosen:
         raise HTTPException(status_code=400, detail="Those Pages weren't part of this connection session.")
 
-    user_id = ctx["user_id"]
-    brand_id = ctx["brand_id"]
     is_personal = (not brand_id) or brand_id == BrandAccount.personal_brand_id(user_id)
     now = datetime.now(timezone.utc).isoformat()
 
@@ -2673,7 +2770,7 @@ async def facebook_ads_finalize(
 
 
 @router.get("/connect/instagram-direct/initiate")
-async def instagram_direct_initiate(source: Optional[str] = Query("settings")):
+async def instagram_direct_initiate(source: Optional[str] = Query("settings"), intent: Optional[str] = Query(None)):
     """
     Redirect the user's browser to Facebook's OAuth page to connect Instagram
     via the Instagram API with Facebook Login. On completion, Facebook redirects to
@@ -2716,7 +2813,8 @@ async def instagram_direct_initiate(source: Optional[str] = Query("settings")):
         # native-app handoff. NOT yet confirmed against a live affected device.
         "display": "page",
     }
-    return RedirectResponse(build_meta_authorize_url(app_id, redirect_uri, scopes, source or "settings", "v20.0", extra))
+    return RedirectResponse(build_meta_authorize_url(
+        app_id, redirect_uri, scopes, _state_with_ticket(source or "settings", intent), "v20.0", extra))
 
 
 @router.get("/connect/instagram-direct/callback")
@@ -2742,6 +2840,7 @@ async def instagram_direct_callback(
     # Always redirect to the workspace connections tab — that is where
     # the finalizeInstagramDirect handler lives. /settings/social-accounts
     # does not exist as a route so the finalize call would never fire there.
+    state, intent = _split_ticket(state)
     base_redirect = f"{web_app_url}/workspace/?tab=connections"
     if state == "inbox":  # started from the inbox, which finishes the connection itself
         base_redirect = f"{web_app_url}/workspace/?tab=messages&view=connections"
@@ -2864,14 +2963,30 @@ async def instagram_direct_callback(
                 "connected_at": now,
                 "updated_at": now,
             }
+            owner = await _ticket_owner(db, intent, "instagram")
+            update: dict = {"$set": conn_doc}
+            if owner:
+                # The ticket says whose account this is, so it is connected now — the return
+                # page may have no session to call /finalize with.
+                from app.models.brand_account import BrandAccount
+                o_brand = owner.get("brand_id")
+                conn_doc.update({"user_id": owner["user_id"], "connection_status": "active"})
+                if o_brand and o_brand != BrandAccount.personal_brand_id(owner["user_id"]):
+                    conn_doc["brand_id"] = o_brand
+                else:
+                    update["$unset"] = {"brand_id": ""}
             await db["social_connections"].update_one(
-                {"id": c["ig_user_id"]}, {"$set": conn_doc}, upsert=True,
+                {"id": c["ig_user_id"]}, update, upsert=True,
             )
-            print(f"[IGDirectOAuth] ✅ Stored @{c['username']} (ig_user_id={c['ig_user_id']}) pending user match")
+            if owner:
+                await _link_inbox_quietly(db, owner["user_id"], owner.get("brand_id"))
+            print(f"[IGDirectOAuth] ✅ Stored @{c['username']} (ig_user_id={c['ig_user_id']}) "
+                  f"{'for its owner' if owner else 'pending user match'}")
             params_out = (
                 f"connected=instagram_direct"
                 f"&ig_user_id={urllib.parse.quote(c['ig_user_id'])}"
                 f"&username={urllib.parse.quote(c['username'])}"
+                + ("&finished=1" if owner else "")
             )
             return RedirectResponse(f"{base_redirect}&{params_out}")
 
@@ -2882,6 +2997,7 @@ async def instagram_direct_callback(
         await db["pending_instagram_connections"].insert_one({
             "token": token,
             "candidates": candidates,
+            "owner": await _ticket_owner(db, intent, "instagram"),
             "created_at": datetime.utcnow(),
         })
         print(f"[IGDirectOAuth] {len(candidates)} Instagram candidates — awaiting user pick (token={token})")
@@ -2971,8 +3087,24 @@ async def instagram_direct_finalize_pending(
     consumed once, after every requested account is processed, so picking
     fewer than all the candidates in one call doesn't burn the others.
     """
-    from app.models.brand_account import BrandAccount
+    pending, ig_user_ids = await _instagram_pending_pick(db, body)
+    _owner_matches(pending, ctx["user_id"])
+    return await _connect_instagram_accounts(db, pending, ig_user_ids, ctx["user_id"], ctx["brand_id"])
 
+
+@router.post("/connect/instagram-direct/finish")
+async def instagram_direct_finish(body: Dict[str, Any], db: AsyncIOMotorDatabase = Depends(get_db_dependency)):
+    """The same, for a return with no Uri Social session (see Connect tickets)."""
+    pending, ig_user_ids = await _instagram_pending_pick(db, body)
+    owner = pending.get("owner")
+    if not owner:
+        raise HTTPException(status_code=401, detail="Sign in to Uri Social to finish connecting Instagram.")
+    result = await _connect_instagram_accounts(db, pending, ig_user_ids, owner["user_id"], owner.get("brand_id"))
+    await _link_inbox_quietly(db, owner["user_id"], owner.get("brand_id"))
+    return result
+
+
+async def _instagram_pending_pick(db, body: Dict[str, Any]):
     token = body.get("token")
     ig_user_ids = body.get("ig_user_ids")
     if ig_user_ids is None:
@@ -2980,18 +3112,21 @@ async def instagram_direct_finalize_pending(
         ig_user_ids = [single] if single else []
     if not token or not ig_user_ids:
         raise HTTPException(status_code=400, detail="token and ig_user_ids are required")
-
     pending = await db["pending_instagram_connections"].find_one({"token": token})
     if not pending:
         raise HTTPException(status_code=404, detail="This connection session has expired — please reconnect Instagram.")
+    return pending, ig_user_ids
 
+
+async def _connect_instagram_accounts(db, pending: dict, ig_user_ids: list, user_id: str, brand_id: Optional[str]):
+    from app.models.brand_account import BrandAccount
+
+    token = pending["token"]
     candidates_by_id = {c["ig_user_id"]: c for c in pending.get("candidates", [])}
     chosen_list = [candidates_by_id[i] for i in ig_user_ids if i in candidates_by_id]
     if not chosen_list:
         raise HTTPException(status_code=400, detail="Those accounts weren't part of this connection session.")
 
-    user_id = ctx["user_id"]
-    brand_id = ctx["brand_id"]
     is_personal = (not brand_id) or brand_id == BrandAccount.personal_brand_id(user_id)
     now = datetime.utcnow().isoformat()
 
