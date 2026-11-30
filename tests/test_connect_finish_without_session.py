@@ -155,3 +155,62 @@ def test_the_return_page_finishes_an_instagram_pick_with_no_session():
     conn = db["social_connections"].docs[0]
     assert conn["user_id"] == "u1" and conn["connection_status"] == "active" and "brand_id" not in conn
     assert db["pending_instagram_connections"].docs == []
+
+
+# ── Facebook Ads connect: the same ticket, its own pick and finalize ──────────────────
+
+def test_the_ads_ticket_survives_the_rerequest_bounce():
+    db = Db()
+    t = _ticket(db, platform="facebook_ads")
+    state = _state(_run(R.facebook_ads_initiate(source="settings|rr", rerequest=1, intent=t)))
+    assert state == f"settings|rr~{t}"
+    source, intent = R._split_ticket(state)
+    assert source == "settings|rr" and intent == t   # the |rr marker still reads after the ticket comes off
+
+
+def _ads_pending(db, owner):
+    db["pending_fb_ads_pages"].docs.append({
+        "token": "at", "owner": owner, "long_token": "lt", "created_at": datetime.utcnow(),
+        "pages": [{"id": "p1", "name": "Cafe", "access_token": "tok1"}, {"id": "p2", "name": "Other", "access_token": "tok2"}],
+    })
+
+
+def test_the_return_page_finishes_an_ads_pick_with_no_session(monkeypatch):
+    db = Db()
+    _ads_pending(db, {"user_id": "u1", "brand_id": "brand_client"})
+    calls = []
+
+    async def connect_page(db_, page, long_token):
+        calls.append(("connect", page["id"], long_token))
+        return {"page_id": page["id"], "page_name": page["name"]}
+
+    async def finalize(db_, page_id, user_id, brand_id):
+        calls.append(("finalize", page_id, user_id, brand_id))
+
+    monkeypatch.setattr(R, "_connect_ads_page", connect_page)
+    monkeypatch.setattr(R, "_finalize_ads_connection", finalize)
+
+    choices = _run(R.facebook_ads_choices("at", db=db))
+    assert [p["id"] for p in choices["pages"]] == ["p1", "p2"] and "access_token" not in choices["pages"][0]
+    out = _run(R.facebook_ads_finish(R.FacebookAdsPickBody(token="at", page_id="p1"), db=db))
+    assert out == {"fb_page_id": "p1", "page_name": "Cafe"}
+    assert calls == [("connect", "p1", "lt"), ("finalize", "p1", "u1", "brand_client")]
+    assert db["pending_fb_ads_pages"].docs == []
+
+
+def test_an_ads_pick_without_a_ticket_or_by_someone_else_is_refused():
+    db = Db()
+    _ads_pending(db, None)
+    with pytest.raises(HTTPException) as e:
+        _run(R.facebook_ads_choices("at", db=db))
+    assert e.value.status_code == 401
+    with pytest.raises(HTTPException) as e:
+        _run(R.facebook_ads_finish(R.FacebookAdsPickBody(token="at", page_id="p1"), db=db))
+    assert e.value.status_code == 401
+
+    db = Db()
+    _ads_pending(db, {"user_id": "u1", "brand_id": None})
+    with pytest.raises(HTTPException) as e:
+        _run(R.facebook_ads_pick_page(R.FacebookAdsPickBody(token="at", page_id="p1"), db=db,
+                                      ctx={"user_id": "intruder", "brand_id": None}))
+    assert e.value.status_code == 403
