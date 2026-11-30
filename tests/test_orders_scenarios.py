@@ -415,3 +415,33 @@ def test_the_webhook_ignores_events_for_orders_it_does_not_know(env, monkeypatch
     monkeypatch.setenv("ORDERS_PAYMENT_WEBHOOK_SECRET", "s3cret")
     ev = {"type": "payment.succeeded", "business_id": "b1", "order_id": "ghost", "amount": 100, "transaction_id": "t9", "provider": "psp"}
     assert _hook(env, ev).status_code in (200, 404), "never a 500"
+
+
+# ── deleting items ───────────────────────────────────────────────────────────
+
+def test_an_item_nobody_ever_used_can_be_deleted_for_good_but_one_with_history_cannot(env):
+    fresh = item(env, initial_quantity=3, sku="DEL1", name="Mistake")
+    assert env.delete(f"/catalog/items/{fresh['id']}", params={"permanent": "true"}).json() == {"deleted": True}
+    assert env.get(f"/catalog/items/{fresh['id']}").status_code == 404
+    assert run(env.db["catalog_stock"].count_documents({"item_id": fresh["id"]})) == 0
+    used = item(env, initial_quantity=3, sku="DEL2", name="Sold")
+    confirmed(env, used)
+    res = env.delete(f"/catalog/items/{used['id']}", params={"permanent": "true"})
+    assert res.status_code == 409 and "archived" in res.json()["detail"]
+    assert env.get(f"/catalog/items/{used['id']}").status_code == 200
+    assert env.delete(f"/catalog/items/{used['id']}").json()["status"] == "archived", "plain delete still archives"
+
+
+def test_a_new_item_is_readable_straight_away(env):
+    made = item(env, initial_quantity=2, sku="NEW1", name="Fresh")
+    assert env.get(f"/catalog/items/{made['id']}").json()["name"] == "Fresh"
+
+
+def test_order_and_catalog_work_reads_from_the_primary_not_a_lagging_replica(env):
+    from motor.motor_asyncio import AsyncIOMotorClient
+    from pymongo import ReadPreference
+    from app.core.primary_db import primary
+    real = AsyncIOMotorClient("mongodb://localhost:27017/?readPreference=secondaryPreferred", connect=False)["x"]
+    assert real.read_preference.mode != ReadPreference.PRIMARY.mode
+    assert primary(real).read_preference.mode == ReadPreference.PRIMARY.mode
+    assert primary(env.db) is env.db, "the in-memory test database passes through unchanged"

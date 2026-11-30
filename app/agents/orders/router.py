@@ -8,6 +8,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.catalog.models import iso
 from app.agents.catalog.router import Ctx, _ctx, _manager
+from app.core.primary_db import primary
 from app.dependencies import get_db_dependency
 
 import hashlib
@@ -22,6 +23,10 @@ from .indexes import ensure_indexes
 from .models import OrderError
 
 router = APIRouter(prefix="/orders", tags=["Orders"])
+
+
+def _db(db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> AsyncIOMotorDatabase:
+    return primary(db)
 
 _INTERNAL = {"idem_scope", "number_scope", "idempotency_key"}
 
@@ -47,7 +52,7 @@ def _public(order: dict) -> dict:
     return _clean({**{k: order.get(k) for k in keep}, "lines": lines, "customer_name": order["customer"].get("name", "")})
 
 
-async def _db_ready(db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> AsyncIOMotorDatabase:
+async def _db_ready(db: AsyncIOMotorDatabase = Depends(_db)) -> AsyncIOMotorDatabase:
     await ensure_indexes(db)
     return db
 

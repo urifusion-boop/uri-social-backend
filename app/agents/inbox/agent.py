@@ -696,7 +696,8 @@ async def suggest(db, workspace_id: str, conversation_id: str, llm: Llm = openai
     if with_orders and conv.get("kind", "dm") == "dm":
         try:
             from .order_flow import step as order_step
-            sources = sources + await order_step(db, workspace_id, conv, conversation_id, target["text"], earlier,
+            from app.core.primary_db import primary
+            sources = sources + await order_step(primary(db), workspace_id, conv, conversation_id, target["text"], earlier,
                                                  target["id"], llm)
         except Exception as e:                  # an order problem must never stop a reply
             print(f"[Inbox] order step failed for {conversation_id}: {e}", flush=True)

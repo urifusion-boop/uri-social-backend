@@ -10,7 +10,7 @@ from pymongo.errors import DuplicateKeyError
 
 from . import events, stock
 from .models import (
-    COMMITMENTS, ITEMS, RESERVATIONS, STOCK, VARIANTS, CatalogError, iso, normalize_item, normalize_variant,
+    COMMITMENTS, ITEMS, MOVEMENTS, RESERVATIONS, STOCK, VARIANTS, CatalogError, iso, normalize_item, normalize_variant,
     period_key, utcnow,
 )
 
@@ -195,6 +195,20 @@ async def archive_item(db, business_id: str, item_id: str, actor: str) -> dict:
                                {"$set": {"status": "archived", "updated_at": utcnow()}})
     await events.emit(db, business_id, "catalog.item.updated", {"item_id": item_id, "status": "archived"})
     return await get_item(db, business_id, item_id)
+
+
+async def delete_item(db, business_id: str, item_id: str, actor: str) -> None:
+    """Remove an item for good. Only possible when nothing has ever been held, sold or ordered with it."""
+    await get_item(db, business_id, item_id)
+    used = await db[RESERVATIONS].count_documents({"business_id": business_id, "item_id": item_id}) \
+        or await db["orders"].count_documents({"business_id": business_id, "lines.catalog_item_id": item_id})
+    if used:
+        raise CatalogError("This item has orders or reservations, so it can only be archived. Archiving keeps your history.",
+                           409, "has_history")
+    for name in (VARIANTS, STOCK, MOVEMENTS):
+        await db[name].delete_many({"business_id": business_id, "item_id": item_id})
+    await db[ITEMS].delete_one({"_id": item_id, "business_id": business_id})
+    await events.emit(db, business_id, "catalog.item.deleted", {"item_id": item_id})
 
 
 # ── variants ─────────────────────────────────────────────────────────────────

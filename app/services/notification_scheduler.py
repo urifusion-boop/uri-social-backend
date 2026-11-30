@@ -280,8 +280,9 @@ def _job_catalog_expire():
     """Release catalog reservations whose time is up, and hand pending catalog events to subscribers."""
     async def _run():
         from app.agents.catalog import events, reservations
+        from app.core.primary_db import primary
         from app.database import get_db
-        db = get_db()
+        db = primary(get_db())
         released = await reservations.expire_due(db)
         from app.agents.orders import service as orders
         from app.agents.orders.indexes import ensure_indexes
