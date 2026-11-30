@@ -689,9 +689,11 @@ class TikTokAdsAPIError(Exception):
     """A TikTok Marketing API call returned a non-zero `code`, or the adapter is
     misconfigured."""
 
-    def __init__(self, message: str, code: Optional[int] = None) -> None:
+    def __init__(self, message: str, code: Optional[int] = None, user_message: str = "") -> None:
         super().__init__(message)
         self.code = code
+        # TikTok's own sentence, without our step name; the full message stays for logs.
+        self.user_message = user_message
 
 
 def _raise_for_error(data: dict, context: str) -> None:
@@ -699,7 +701,8 @@ def _raise_for_error(data: dict, context: str) -> None:
     # the failure signal — there is no "error" key the way Meta/Google use one.
     code = data.get("code")
     if code not in (0, None):
-        raise TikTokAdsAPIError(f"{context}: {data.get('message', 'unknown error')}", code=code)
+        raise TikTokAdsAPIError(f"{context}: {data.get('message', 'unknown error')}", code=code,
+                                user_message=str(data.get("message") or ""))
 
 
 # The four Cloudinary-delivery-URL tricks that used to live here (WEBP→JPG,

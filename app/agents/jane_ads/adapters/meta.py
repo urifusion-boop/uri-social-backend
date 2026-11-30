@@ -924,11 +924,18 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
             upsert=True,
         )
 
+        notes = []
+        if posts_run_as_new_ads:
+            which = "post" if len(posts_run_as_new_ads) == 1 else f"{len(posts_run_as_new_ads)} posts"
+            notes.append(
+                f"Meta wouldn't run your {which} as published, so we ran the same picture and caption "
+                f"as a new ad with the same goal. It starts without the post's existing likes and comments.")
         return LaunchResult(
             campaign_id=campaign_id,
             ad_ids={plan.business_id: ad_id},
             platforms=[Platform.META],
             launched=True,
+            notes=notes,
         )
 
     async def _existing_post_creative_body(self, plan, post: dict, suffix: str,

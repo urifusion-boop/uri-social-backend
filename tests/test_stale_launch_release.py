@@ -56,7 +56,8 @@ def test_status_endpoint_reports_launched_plan():
     doc = {"plan_id": "p1", "status": "launched", "brand_id": "b1", "campaign_id": "188",
            "plan": {"platforms": [{"platform": "tiktok"}]}}
     out = asyncio.run(meta_plan_status("p1", db=_db(doc), brand_ctx={"brand_id": "b1"}))
-    assert out == {"status": "launched", "campaign_id": "188", "platform": "tiktok", "last_launch_error": ""}
+    assert out == {"status": "launched", "campaign_id": "188", "platform": "tiktok", "last_launch_error": "",
+                   "launch_note": ""}
 
 
 def test_status_endpoint_hides_other_brands_plan():

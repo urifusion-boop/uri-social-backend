@@ -173,8 +173,13 @@ def friendly_error(e: Exception) -> str:
             return message
     if ":" not in text or text.startswith(("This Google Ads account", "That daily budget")):
         return text
-    detail = text.split(":", 1)[1].strip()
-    return f"Google Ads didn't accept this: {detail[:180]}. Nothing was charged — try again, or contact support."
+    # Google's codes ride along in [BRACKETS]: the reason stays, the codes go.
+    detail = _re.sub(r"\s*\[[A-Z_]+\]", "", text.split(":", 1)[1]).strip()
+    from app.core.plain_errors import is_technical
+    if not detail or is_technical(detail) or len(detail) > 180:
+        print(f"[GoogleAds] {text}", flush=True)
+        return "Google Ads didn't accept this. Nothing was charged — try again, or contact support."
+    return f"Google Ads didn't accept this: {detail.rstrip('.')}. Nothing was charged — try again, or contact support."
 
 
 def raise_http(e: Exception) -> None:
