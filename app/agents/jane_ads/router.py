@@ -82,7 +82,10 @@ def _raise_http_for_meta_error(e: "MetaAPIError") -> None:
     from .adapters.meta import WhatsAppNotLinked
     if isinstance(e, WhatsAppNotLinked):
         raise HTTPException(status_code=409, detail=whatsapp_not_linked_message(e.whatsapp_number))
-    raise HTTPException(status_code=502, detail=str(e))
+    # Meta's full reply (step, codes) is for the logs; the client gets plain words.
+    from .adapters.meta import plain_message
+    print(f"[MetaAds] launch refused: {e}", flush=True)
+    raise HTTPException(status_code=502, detail=plain_message(e))
 
 
 def whatsapp_not_linked_message(number: str) -> str:
