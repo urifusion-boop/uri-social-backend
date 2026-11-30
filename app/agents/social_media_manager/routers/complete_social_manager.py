@@ -1772,8 +1772,8 @@ async def create_connect_intent(
     """A ticket for one Meta connect, naming who is connecting and for which brand."""
     import secrets
     platform = body.get("platform")
-    if platform not in ("facebook", "instagram"):
-        raise HTTPException(status_code=400, detail="platform must be facebook or instagram")
+    if platform not in ("facebook", "instagram", "facebook_ads"):
+        raise HTTPException(status_code=400, detail="platform must be facebook, instagram or facebook_ads")
     intent = secrets.token_urlsafe(18)
     await db["connect_intents"].insert_one({
         "intent": intent, "platform": platform, "user_id": ctx["user_id"],
@@ -2371,6 +2371,7 @@ async def tiktok_direct_finalize(
 async def facebook_ads_initiate(
     source: Optional[str] = Query("settings"),
     rerequest: int = Query(0),
+    intent: Optional[str] = Query(None),
 ):
     """Redirect to Facebook's OAuth page requesting advertising-scoped permissions
     for a Page, on top of the standard page-management scopes."""
@@ -2395,7 +2396,7 @@ async def facebook_ads_initiate(
         "redirect_uri": redirect_uri,
         "scope": ",".join(scopes),
         "response_type": "code",
-        "state": source or "settings",
+        "state": _state_with_ticket(source or "settings", intent),
     }
     # auth_type=rerequest re-prompts ONLY the permissions the person previously
     # DECLINED. It does not force every requested permission to re-display, so
@@ -2549,6 +2550,8 @@ async def facebook_ads_callback(
 
     web_app_url = settings.WEB_APP_URL.strip("'\"")
     base_redirect = f"{web_app_url}/workspace/?tab=connections"
+    # The ticket goes last in the state ("settings|rr~<ticket>"), so it comes off first.
+    state, intent = _split_ticket(state)
 
     if error:
         msg = urllib.parse.quote(error_reason or error)
@@ -2620,6 +2623,7 @@ async def facebook_ads_callback(
                 initiate = (
                     f"{_base}/social-media/connect/facebook-ads/initiate"
                     f"?source={urllib.parse.quote(source + '|rr')}&rerequest=1"
+                    + (f"&intent={urllib.parse.quote(intent)}" if intent else "")
                 )
                 print(f"[FBAdsOAuth] ⚠️ missing scopes {sorted(missing)} — re-requesting")
                 return RedirectResponse(initiate)
@@ -2656,17 +2660,24 @@ async def facebook_ads_callback(
                                "picture": ((p.get("picture") or {}).get("data") or {}).get("url", "")
                                if isinstance(p.get("picture"), dict) else ""} for p in candidates],
                     "long_token": long_token,
+                    "owner": await _ticket_owner(db, intent, "facebook_ads"),
                     "created_at": datetime.utcnow(),
                 })
                 return RedirectResponse(f"{base_redirect}&connected=facebook_ads_pick&token={urllib.parse.quote(token)}")
 
             chosen = await _connect_ads_page(db, candidates[0], long_token)
             page_id, page_name = chosen["page_id"], chosen["page_name"]
+            # With a ticket the connection is finished now, for its owner: the return may
+            # land in a browser with no Uri Social session to call /finalize from.
+            owner = await _ticket_owner(db, intent, "facebook_ads")
+            if owner:
+                await _finalize_ads_connection(db, page_id, owner["user_id"], owner.get("brand_id"))
 
             params_out = (
                 f"connected=facebook_ads"
                 f"&fb_page_id={urllib.parse.quote(page_id)}"
                 f"&page_name={urllib.parse.quote(page_name)}"
+                + ("&finished=1" if owner else "")
             )
             return RedirectResponse(f"{base_redirect}&{params_out}")
 
@@ -2711,11 +2722,38 @@ async def facebook_ads_pick_page(
 ):
     """Connect the Page the person chose; the app then finalizes it like a single-Page connect."""
     pending = await _pending_ads_pages(db, body.token)
+    _owner_matches(pending, ctx.get("user_id"))
     page = next((p for p in pending["pages"] if p["id"] == body.page_id), None)
     if not page:
         raise HTTPException(status_code=400, detail="That Page wasn't one of the choices.")
     chosen = await _connect_ads_page(db, page, pending["long_token"])
     await db["pending_fb_ads_pages"].delete_one({"token": body.token})
+    return {"fb_page_id": chosen["page_id"], "page_name": chosen["page_name"]}
+
+
+@router.get("/connect/facebook-ads/choices/{token}")
+async def facebook_ads_choices(token: str, db: AsyncIOMotorDatabase = Depends(get_db_dependency)):
+    """The Pages to choose from, for a return with no Uri Social session (see Connect
+    tickets). Only for a sign-in that carried a ticket; never the tokens."""
+    pending = await _pending_ads_pages(db, token)
+    if not pending.get("owner"):
+        raise HTTPException(status_code=401, detail="Sign in to Uri Social to finish connecting Facebook.")
+    return {"pages": [{"id": p["id"], "name": p["name"], "picture": p.get("picture", "")} for p in pending["pages"]]}
+
+
+@router.post("/connect/facebook-ads/finish")
+async def facebook_ads_finish(body: FacebookAdsPickBody, db: AsyncIOMotorDatabase = Depends(get_db_dependency)):
+    """Pick and finalize in one step for a return with no session; the ticket says whose it is."""
+    pending = await _pending_ads_pages(db, body.token)
+    owner = pending.get("owner")
+    if not owner:
+        raise HTTPException(status_code=401, detail="Sign in to Uri Social to finish connecting Facebook.")
+    page = next((p for p in pending["pages"] if p["id"] == body.page_id), None)
+    if not page:
+        raise HTTPException(status_code=400, detail="That Page wasn't one of the choices.")
+    chosen = await _connect_ads_page(db, page, pending["long_token"])
+    await db["pending_fb_ads_pages"].delete_one({"token": body.token})
+    await _finalize_ads_connection(db, chosen["page_id"], owner["user_id"], owner.get("brand_id"))
     return {"fb_page_id": chosen["page_id"], "page_name": chosen["page_name"]}
 
 
@@ -2727,9 +2765,12 @@ async def facebook_ads_finalize(
 ):
     """Associates the pending ads-scoped connection with the authenticated user
     and active brand — same pattern as /connect/facebook-direct/finalize."""
+    await _finalize_ads_connection(db, fb_page_id, ctx["user_id"], ctx["brand_id"])
+    return UriResponse.get_single_data_response("facebook_ads_connected", {"fb_page_id": fb_page_id})
+
+
+async def _finalize_ads_connection(db, fb_page_id: str, user_id: str, brand_id: Optional[str]) -> None:
     from app.models.brand_account import BrandAccount
-    user_id = ctx["user_id"]
-    brand_id = ctx["brand_id"]
     is_personal = (not brand_id) or brand_id == BrandAccount.personal_brand_id(user_id)
 
     update_fields: dict = {
@@ -2777,8 +2818,6 @@ async def facebook_ads_finalize(
         )
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Facebook ads connection not found — try reconnecting")
-
-    return UriResponse.get_single_data_response("facebook_ads_connected", {"fb_page_id": fb_page_id})
 
 
 @router.get("/connect/instagram-direct/initiate")
