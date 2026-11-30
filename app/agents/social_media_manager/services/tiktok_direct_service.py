@@ -512,21 +512,25 @@ async def _fetch_creator_info(access_token: str) -> dict:
     return data.get("data") or {}
 
 
-async def resolve_tiktok_connection(db, user_id: str):
+async def resolve_tiktok_connection(db, user_id: str, brand_id: Optional[str] = None):
     """Which TikTok connection a post should use, from what the user has connected: a
     direct TikTok-login connection if there is one (posted with the Content Posting API
     directly), otherwise an Outstand-connected account (posted through Outstand).
+    With a brand, only that brand's account or one not tied to any brand — never
+    another brand's.
     Returns ("direct" | "outstand" | None, connection document | None)."""
-    direct = await db[CONNECTIONS].find_one(
-        {"user_id": user_id, "platform": "tiktok", "connected_via": "tiktok_direct_oauth", "connection_status": "active"},
-        {"_id": 0},
-    )
+    async def find(query):
+        query = {"user_id": user_id, **query}
+        if not brand_id:
+            return await db[CONNECTIONS].find_one(query, {"_id": 0})
+        return (await db[CONNECTIONS].find_one({**query, "brand_id": brand_id}, {"_id": 0})
+                or await db[CONNECTIONS].find_one(
+                    {**query, "$or": [{"brand_id": {"$exists": False}}, {"brand_id": None}]}, {"_id": 0}))
+
+    direct = await find({"platform": "tiktok", "connected_via": "tiktok_direct_oauth", "connection_status": "active"})
     if direct:
         return "direct", direct
-    via_outstand = await db[CONNECTIONS].find_one(
-        {"user_id": user_id, "platform": "tiktok", "connected_via": "outstand"},
-        {"_id": 0},
-    )
+    via_outstand = await find({"platform": "tiktok", "connected_via": "outstand"})
     if via_outstand and via_outstand.get("outstand_account_id"):
         return "outstand", via_outstand
     return None, None

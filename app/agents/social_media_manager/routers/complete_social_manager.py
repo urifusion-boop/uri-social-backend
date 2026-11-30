@@ -203,10 +203,22 @@ class CreativeFramesRequest(BaseModel):
     scenes: List[Dict[str, Any]]
     reference_images: List[str] = Field(default_factory=list, max_items=5)
 
-async def _resolve_tiktok_connection(db, user_id: str):
+async def _resolve_tiktok_connection(db, user_id: str, brand_id: Optional[str] = None):
     """See tiktok_direct_service.resolve_tiktok_connection."""
     from app.agents.social_media_manager.services.tiktok_direct_service import resolve_tiktok_connection
-    return await resolve_tiktok_connection(db, user_id)
+    return await resolve_tiktok_connection(db, user_id, brand_id)
+
+
+async def _brand_connection(db, user_id: str, brand_id: Optional[str], query: dict, projection: dict):
+    """The connection a brand's post goes out with: that brand's own, else one not tied to
+    any brand — never another brand's (the rule publish_dispatch.preferred_direct_facebook
+    uses). Without a brand it is any of the user's connections, as before."""
+    base = {"user_id": user_id, **query}
+    if not brand_id:
+        return await db["social_connections"].find_one(base, projection)
+    return (await db["social_connections"].find_one({**base, "brand_id": brand_id}, projection)
+            or await db["social_connections"].find_one(
+                {**base, "$or": [{"brand_id": {"$exists": False}}, {"brand_id": None}]}, projection))
 
 
 class TikTokPostSettingsRequest(BaseModel):
@@ -8458,10 +8470,15 @@ async def generate_video_caption(
 async def save_video_draft(
     request: SaveVideoDraftRequest,
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
-    token: dict = Depends(flexible_token),
+    ctx: dict = Depends(get_flexible_brand_context),
 ):
-    """Save a merged video as a draft for later posting."""
-    user_id = _get_user_id(token)
+    """Save a merged video as a draft for later posting, in the brand it was made for.
+
+    Video drafts used to be saved without a brand. In an agency client's brand the
+    Library didn't list them with that brand's posts (it lists by brand), so a video
+    saved for a client only turned up at the very bottom of the list, and it would
+    have been posted with the personal account's connections, not the client's."""
+    user_id = ctx["user_id"]
     if not user_id:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
@@ -8485,6 +8502,7 @@ async def save_video_draft(
             "platform": video_draft_platform(platform),
             "platforms": [platform],
             "user_id": user_id,
+            "brand_id": ctx["brand_id"],
             "media_type": "video",
             "video_url": request.merged_video_url,
             "content": request.caption,
@@ -8503,15 +8521,15 @@ async def save_video_draft(
 @router.get("/video-drafts")
 async def list_video_drafts(
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
-    token: dict = Depends(flexible_token),
+    ctx: dict = Depends(get_flexible_brand_context),
 ):
-    """List all saved video drafts for the current user."""
-    user_id = _get_user_id(token)
+    """The active brand's saved video drafts (the same brand rule as the Library)."""
+    user_id = ctx["user_id"]
     if not user_id:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
     drafts = await db["content_drafts"].find(
-        {"user_id": user_id, "media_type": "video"},
+        {**_brand_scope(user_id, ctx["brand_id"]), "media_type": "video"},
         {"_id": 0},
     ).sort("created_at", -1).to_list(length=50)
 
@@ -8568,9 +8586,11 @@ async def publish_video_draft(
     #                   also be used to post videos to the Facebook Page.
     # tiktok          → prefer a direct-OAuth "tiktok" account (FILE_UPLOAD, bypasses
     #                   Outstand); fall back to an Outstand-connected one.
+    # The draft's brand decides the account: a client's video goes to the client's Page.
+    brand_id = draft.get("brand_id")
     if request.platform == "instagram_reels":
-        conn = await db["social_connections"].find_one(
-            {"user_id": user_id, "platform": "instagram"},
+        conn = await _brand_connection(
+            db, user_id, brand_id, {"platform": "instagram"},
             {"_id": 0, "page_access_token": 1, "ig_user_id": 1},
         )
         if not conn or not conn.get("page_access_token"):
@@ -8581,7 +8601,7 @@ async def publish_video_draft(
         # The post goes out however the account was connected: directly through TikTok
         # login, or through Outstand. Either way the Post to TikTok screen's choices
         # (privacy, interactions, disclosure) are required — nothing is defaulted.
-        _conn_type, conn = await _resolve_tiktok_connection(db, user_id)
+        _conn_type, conn = await _resolve_tiktok_connection(db, user_id, brand_id)
         if not conn:
             raise HTTPException(
                 status_code=400,
@@ -8590,15 +8610,13 @@ async def publish_video_draft(
         if not request.tiktok:
             raise HTTPException(status_code=400, detail="TikTok post settings are required (privacy level, interactions).")
     else:  # facebook_reels
-        conn = await db["social_connections"].find_one(
-            {"user_id": user_id, "platform": "facebook"},
-            {"_id": 0, "page_access_token": 1},
+        conn = await _brand_connection(
+            db, user_id, brand_id, {"platform": "facebook"}, {"_id": 0, "page_access_token": 1},
         )
         if not conn or not conn.get("page_access_token"):
             # Fall back to Instagram connection — its page_access_token is a Facebook Page token
-            conn = await db["social_connections"].find_one(
-                {"user_id": user_id, "platform": "instagram"},
-                {"_id": 0, "page_access_token": 1},
+            conn = await _brand_connection(
+                db, user_id, brand_id, {"platform": "instagram"}, {"_id": 0, "page_access_token": 1},
             )
         if not conn or not conn.get("page_access_token"):
             raise HTTPException(status_code=400, detail="No connected Facebook or Instagram account found. Connect Instagram to enable Facebook posting.")
@@ -8652,7 +8670,7 @@ async def publish_tiktok_photo_draft(
     if image_count == 0:
         raise HTTPException(status_code=400, detail="This post has no image to publish.")
 
-    conn_type, conn = await _resolve_tiktok_connection(db, user_id)
+    conn_type, conn = await _resolve_tiktok_connection(db, user_id, draft.get("brand_id"))
     if not conn:
         raise HTTPException(
             status_code=400,
@@ -8724,6 +8742,7 @@ async def serve_tiktok_media(
 async def get_tiktok_creator_info(
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
     token: dict = Depends(JWTBearer()),
+    x_brand_id: Optional[str] = Header(None, alias="X-Brand-Id"),
 ):
     """
     Creator info for the Post to TikTok screen, from whichever TikTok connection the
@@ -8743,7 +8762,10 @@ async def get_tiktok_creator_info(
     if not user_id:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
-    conn_type, conn = await _resolve_tiktok_connection(db, user_id)
+    # The account shown is the one the post will go out with: the active brand's.
+    from app.services.AgencyService import AgencyService
+    brand_id = x_brand_id if x_brand_id and await AgencyService.user_has_access_to_brand(user_id, x_brand_id, db) else None
+    conn_type, conn = await _resolve_tiktok_connection(db, user_id, brand_id)
     if not conn:
         raise HTTPException(
             status_code=400,

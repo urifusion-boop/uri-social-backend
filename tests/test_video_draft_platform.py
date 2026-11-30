@@ -35,7 +35,7 @@ class FakeDb:
 def _save(platforms):
     db = FakeDb()
     request = R.SaveVideoDraftRequest(merged_video_url="https://cdn/v.mp4", caption="hi", platforms=platforms)
-    _run(R.save_video_draft(request, db=db, token={"claims": {"userId": "u1"}}))
+    _run(R.save_video_draft(request, db=db, ctx={"user_id": "u1", "brand_id": "personal_u1"}))
     return db.drafts.inserted
 
 
