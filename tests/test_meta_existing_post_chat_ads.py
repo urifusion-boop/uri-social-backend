@@ -133,7 +133,7 @@ def creative_bodies(meta):
     return [body for method, url, body in meta.calls if method == "POST" and url.endswith("/adcreatives")]
 
 
-def test_a_chat_ad_from_a_facebook_post_carries_the_messenger_button():
+def test_a_chat_ad_from_a_facebook_post_carries_the_whatsapp_button():
     post = creative_from_existing_post("facebook", "555", "https://cdn/post.jpg", "Fresh bread daily")
     meta, uploads = FakeMeta(), []
     result, _ = launch(post, meta, uploads)
@@ -143,7 +143,8 @@ def test_a_chat_ad_from_a_facebook_post_carries_the_messenger_button():
     assert adset["optimization_goal"] == "CONVERSATIONS"  # still a chat ad
     [body] = creative_bodies(meta)
     assert body["object_story_id"] == "pg123_555"
-    assert body["call_to_action"]["value"]["app_destination"] == "MESSENGER"
+    # The campaign's own button: the client chose WhatsApp, so WhatsApp only.
+    assert body["call_to_action"] == {"type": "WHATSAPP_MESSAGE"}
     assert uploads == []
 
 
@@ -156,14 +157,14 @@ def test_when_meta_wont_run_the_post_the_same_content_runs_as_a_new_chat_ad():
     first, second = creative_bodies(meta)
     assert "object_story_id" in first
     # The refused creative is cleaned up, then the post's own picture and caption run
-    # as a chat ad: Messenger button, one button per inbox, welcome message.
+    # as a WhatsApp chat ad.
     assert any(m == "DELETE" and u.endswith("/cr_1") for m, u, _ in meta.calls)
     link = second["object_story_spec"]["link_data"]
     # Our own copy of the post's CURRENT picture, never the expiring CDN link.
     assert link["picture"].startswith("https://uri-s3/jane-ads/existing-posts/")
     assert link["message"] == "Fresh bread daily"
-    assert link["call_to_action"]["value"]["app_destination"] == "MESSENGER"
-    assert second["asset_feed_spec"]["optimization_type"] == "DOF_MESSAGING_DESTINATION"
+    assert link["call_to_action"] == {"type": "WHATSAPP_MESSAGE"}
+    assert "asset_feed_spec" not in second
     record = db.records["cmp_1"]
     assert record["existing_posts_run_as_new_ads"] == [{"platform": "facebook", "post_id": "555"}]
     assert record["conversations_measurable"] is True
@@ -178,7 +179,7 @@ def test_an_instagram_video_post_falls_back_with_its_real_video_never_its_thumbn
     assert result.ad_ids == {"b1": "ad_1"}
     first, second = creative_bodies(meta)
     assert first["source_instagram_media_id"] == "ig_media_9"
-    assert first["call_to_action"]["value"]["app_destination"] == "MESSENGER"
+    assert first["call_to_action"] == {"type": "WHATSAPP_MESSAGE"}
     # Only the fallback uploads, and it uploads the post's video, not the thumbnail.
     assert uploads == ["https://cdn/ig.mp4"]
     assert second["object_story_spec"]["video_data"]["video_id"] == "vid_1"
