@@ -309,3 +309,48 @@ def test_metas_own_topic_catches_entities_with_no_parenthetical():
     from app.agents.jane_ads.audience_targeting import _is_entity_hit
     assert _is_entity_hit({"name": "Barbershop music", "topic": "News and entertainment"}) is True
     assert _is_entity_hit({"name": "Small business", "topic": "Business and industry"}) is False
+
+
+# ── Live-reported 2026-11-30: detailed targeting held only interests and behaviours ──
+
+def test_job_titles_and_industries_join_the_same_or_group():
+    """A sales ad's detailed targeting had nothing on job titles or industries. They
+    are resolved through Meta's own search and ride in the one flexible_spec entry, so
+    they widen the audience alongside the interests rather than narrowing it."""
+    payload = {
+        "interest_keywords": ["Small business"],
+        "behaviour_keywords": ["Engaged shoppers"],
+        "job_title_keywords": ["Business owner", "Founder", "Astronaut"],
+        "industry_keywords": ["Management"],
+    }
+    mock_create = AsyncMock(return_value=_mock_openai_response(payload))
+    results = {
+        "Small business": {"data": [{"id": "1", "name": "Small business"}]},
+        "Engaged shoppers": {"data": [{"id": "2", "name": "Engaged Shoppers", "type": "behaviors"}]},
+        "Business owner": {"data": [{"id": "3", "name": "Business Owner"},
+                                    {"id": "9", "name": "Owner"}]},
+        "Founder": {"data": [{"id": "4", "name": "Founder"}]},
+        # Nothing that matches: left out, never invented.
+        "Astronaut": {"data": [{"id": "8", "name": "Pilot"}]},
+        "Management": {"data": [{"id": "5", "name": "Management", "type": "industries"}]},
+    }
+    with patch("openai.AsyncOpenAI") as mock_client_cls, \
+         patch("httpx.AsyncClient") as mock_http_cls:
+        mock_client_cls.return_value.chat.completions.create = mock_create
+        mock_http_cls.return_value.__aenter__.return_value = _mock_httpx_get(results)
+        targeting = _run(resolve_audience_targeting("small business owners who buy marketing", "tok"))
+
+    [spec] = targeting["flexible_spec"]
+    assert spec["interests"] == [{"id": "1", "name": "Small business"}]
+    assert spec["behaviors"] == [{"id": "2", "name": "Engaged Shoppers"}]
+    assert spec["work_positions"] == [{"id": "3", "name": "Business Owner"},
+                                      {"id": "4", "name": "Founder"}]
+    assert spec["industries"] == [{"id": "5", "name": "Management"}]
+
+
+def test_prompt_asks_for_job_titles_industries_and_buying_behaviour():
+    from app.agents.jane_ads.audience_targeting import _extraction_prompt
+    prompt = _extraction_prompt("anyone")
+    assert "job_title_keywords" in prompt
+    assert "industry_keywords" in prompt
+    assert "BUYING behaviour" in prompt
