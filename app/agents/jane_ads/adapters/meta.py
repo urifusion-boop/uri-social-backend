@@ -158,13 +158,29 @@ def _raise_for_error(data: dict, context: str) -> None:
 
 
 def _wants_multi_destination(destination_type, is_followers_goal: bool) -> bool:
-    """Whether this campaign gets the manual campaign's multi-inbox messaging format.
+    """Whether this campaign gets the multi-inbox messaging format (Messenger,
+    Instagram and WhatsApp on one ad). Never, now.
 
-    Any campaign whose tap opens a chat. A followers campaign opens nothing, and a
-    website or custom link is not a conversation.
+    Live-reported 2026-11-30: a client picked WhatsApp only and the ad set came out
+    with all three inboxes ticked — and on the Page's default WhatsApp number, since
+    that format carries no number of its own. The client chooses ONE destination, so
+    the ad runs to that one: WhatsApp on the client's own number, or Instagram DMs.
     """
-    return (not is_followers_goal
-            and destination_type in (DestinationType.WHATSAPP, DestinationType.INSTAGRAM_DM))
+    return False
+
+
+# Meta's "customer lifecycle strategy" on a Sales ad set: ad_set_goal type 0 (BROAD)
+# is Ads Manager's "Get conversions from all audiences". Left unset, the ad set shows
+# an empty choice there (live-reported 2026-11-30).
+_ALL_AUDIENCES_GOAL = {"type": 0}
+# Meta saying ad_set_goal is not available for this account/objective, or not as sent.
+_AD_SET_GOAL_REFUSALS = {1870252, 1870253, 1870258}
+
+
+def _ad_set_goal_refused(data: dict) -> bool:
+    err = data.get("error") or {}
+    return (err.get("error_subcode") in _AD_SET_GOAL_REFUSALS
+            or "ad_set_goal" in str(err.get("message") or ""))
 
 
 # Words Meta uses when it refuses a messaging DESTINATION rather than the ad set.
@@ -510,6 +526,8 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                     })),
                     "regional_regulated_categories": ["VOLUNTARY_VERIFICATION"],
                     "status": "PAUSED",
+                    **({"ad_set_goal": _ALL_AUDIENCES_GOAL}
+                       if meta_objective(plan.objective) == "OUTCOME_SALES" else {}),
                     "start_time": start_time.isoformat(),
                     "end_time": end_time.isoformat(),
                 }
@@ -604,6 +622,20 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                     else:
                         adset_payload, adset_data = multi_payload, multi_data
                 if adset_data is None:
+                    adset_resp = await client.post(
+                        f"{self._graph_base}/act_{self._ad_account_id}/adsets",
+                        params={"access_token": self._access_token},
+                        json=adset_payload,
+                    )
+                    adset_data = adset_resp.json()
+                # An ad account Meta hasn't opened the lifecycle setting to refuses the
+                # field itself. The ad set is still the one the client asked for, so it
+                # is created without it rather than failing the launch.
+                if "ad_set_goal" in adset_payload and _ad_set_goal_refused(adset_data):
+                    print(f"[MetaAds] customer lifecycle strategy refused "
+                          f"({(adset_data.get('error') or {}).get('message')}) — "
+                          f"creating the ad set without it", flush=True)
+                    adset_payload = {k: v for k, v in adset_payload.items() if k != "ad_set_goal"}
                     adset_resp = await client.post(
                         f"{self._graph_base}/act_{self._ad_account_id}/adsets",
                         params={"access_token": self._access_token},
