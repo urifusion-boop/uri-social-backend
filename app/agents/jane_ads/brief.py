@@ -166,6 +166,7 @@ def structure(plan: dict, req: dict, sibling_plans: int = 1) -> dict:
     elif n > 1:
         out["why"] = (f"{n} different ads share one ad set and its budget. Meta shows them to the same "
                       "audience and leans toward whichever is doing better, so it can favour one early.")
+    _in_platform_words(out, str(platforms[0].get("platform") or "meta"))
     if sibling_plans > 1:
         out["warnings"].append({
             "code": "split_budget", "level": "warning",
@@ -179,6 +180,31 @@ def structure(plan: dict, req: dict, sibling_plans: int = 1) -> dict:
                        f"{rec['max_by_daily_floor']} ad set{'s' if rec['max_by_daily_floor'] > 1 else ''}; "
                        "splitting further spreads it too thin to learn."})
     return out
+
+
+def _in_platform_words(out: dict, platform: str) -> None:
+    """Say the layout the way the platform does. "Ad set" and "Meta" are Meta's words:
+    Google and TikTok call the middle level an ad group, and a Google budget sits on
+    the campaign (live-reported 2026-11-30: a Google plan read "1 campaign · 1 ad set
+    · 1 ad"). `group_word` is what the plan panel prints between campaign and ad."""
+    platform = platform.lower()
+    if platform not in ("google", "tiktok"):
+        out["group_word"] = "ad set"
+        return
+    name = "Google" if platform == "google" else "TikTok"
+    out["group_word"] = "ad group"
+    if platform == "google":
+        out["budget_type"] = "daily, on the campaign"
+
+    def words(text: str) -> str:
+        return (text.replace("ad sets", "ad groups").replace("ad set", "ad group")
+                .replace("Meta", name))
+
+    out["why"] = words(out["why"])
+    rec = dict(out.get("recommended") or {})
+    if rec.get("why"):
+        rec["why"] = words(rec["why"])
+    out["recommended"] = rec
 
 
 def costs(req: dict, due_ngn: float, production_ngn: float = 0.0) -> dict:

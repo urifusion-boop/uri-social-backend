@@ -151,8 +151,9 @@ def describe(plan: CampaignPlan, req: CampaignRequest) -> list[dict[str, Any]]:
     platform = plan.platforms[0] if plan.platforms else None
     geo = plan.geo
     is_tiktok = bool(platform and platform.platform == Platform.TIKTOK)
+    is_google = bool(platform and platform.platform == Platform.GOOGLE)
     floor = _daily_floor_for(platform)
-    platform_name = "TikTok" if is_tiktok else "Meta"
+    platform_name = "TikTok" if is_tiktok else "Google" if is_google else "Meta"
 
     fields: list[dict[str, Any]] = [
         {
@@ -161,8 +162,10 @@ def describe(plan: CampaignPlan, req: CampaignRequest) -> list[dict[str, Any]]:
             "options": [c["value"] for c in OBJECTIVE_CHOICES],
             "option_labels": {c["value"]: c["label"] for c in OBJECTIVE_CHOICES},
             "editable": True,
-            "help": "What Meta optimises toward. The last chance to change it — Meta "
-                    "refuses to alter a campaign's objective once it has launched.",
+            "help": ("What Meta optimises toward. The last chance to change it — Meta "
+                     "refuses to alter a campaign's objective once it has launched."
+                     if platform_name == "Meta" else
+                     f"What {platform_name} optimises toward. Set it before you launch."),
         },
         {
             "key": "headline", "label": "Headline", "type": "text",
@@ -178,6 +181,41 @@ def describe(plan: CampaignPlan, req: CampaignRequest) -> list[dict[str, Any]]:
         },
     ]
 
+    if is_google:
+        # A Google campaign targets by keyword, its placement and one area. Meta's
+        # placement ("Let Meta choose (includes Audience Network)"), interests, age and
+        # gender were shown on Google plans (live-reported 2026-11-30) though the
+        # Google launch reads none of them — a line the client could edit to no effect.
+        fields += _google_lines(plan)
+    else:
+        fields += _audience_lines(plan, targeting, geo, is_tiktok)
+    return fields + _budget_lines(plan, req, platform, floor, platform_name)
+
+
+def _google_lines(plan: CampaignPlan) -> list[dict[str, Any]]:
+    """Where a Google campaign shows and the area it targets, as the launch reads them."""
+    from .adapters.google_visual import PLACEMENT_LABELS, normalize_placement
+
+    context = plan.google_keyword_context or {}
+    return [
+        {
+            "key": "google_placement", "label": "Where it shows", "type": "derived",
+            "value": PLACEMENT_LABELS[normalize_placement(context.get("placement"))],
+            "editable": False,
+            "help": "The Google placement you chose. Pick another in the Google placement step.",
+        },
+        {
+            "key": "google_area", "label": "Area", "type": "derived",
+            "value": context.get("geo") or "All of Nigeria",
+            "editable": False,
+            "help": "Google shows the ad to people in this area. It comes from your brief.",
+        },
+    ]
+
+
+def _audience_lines(plan: CampaignPlan, targeting: dict, geo, is_tiktok: bool) -> list[dict[str, Any]]:
+    """Locations, interests, placement, gender and age, for Meta and TikTok."""
+    fields: list[dict[str, Any]] = []
     fields += [
         {
             "key": "locations", "label": "Locations", "type": "list",
@@ -245,8 +283,13 @@ def describe(plan: CampaignPlan, req: CampaignRequest) -> list[dict[str, Any]]:
             "min": MIN_AGE, "max": MAX_AGE, "editable": True,
         },
     ]
+    return fields
 
-    fields += [
+
+def _budget_lines(plan: CampaignPlan, req: CampaignRequest, platform, floor: float,
+                  platform_name: str) -> list[dict[str, Any]]:
+    """Budget, duration, daily spend and where taps go — the same on every platform."""
+    return [
         {
             "key": "budget_ngn", "label": "Budget", "type": "number",
             "value": req.budget_ngn, "min": 1, "editable": True, "prefix": "₦",
@@ -276,7 +319,10 @@ def describe(plan: CampaignPlan, req: CampaignRequest) -> list[dict[str, Any]]:
             "help": "Set by your connection, not by this plan.",
         },
     ]
-    return fields
+
+
+# Plan-card lines a Google campaign has no use for.
+GOOGLE_IGNORED = ("locations", "interests", "placement", "gender", "age_min", "age_max")
 
 
 def _name_list(value: Any) -> list[str]:
@@ -423,7 +469,16 @@ async def apply_edits(
     req_update: dict[str, Any] = {}
     platform = plan.platforms[0] if plan.platforms else None
     is_tiktok = bool(platform and platform.platform == Platform.TIKTOK)
-    platform_name = "TikTok" if is_tiktok else "Meta"
+    is_google = bool(platform and platform.platform == Platform.GOOGLE)
+    platform_name = "TikTok" if is_tiktok else "Google" if is_google else "Meta"
+    if is_google:
+        # Google reads none of these (see _google_lines): saying "saved" would be the
+        # card agreeing to a change the launch then ignores.
+        ignored = [k for k in GOOGLE_IGNORED if k in edits]
+        if ignored:
+            rejections.append("Google campaigns target by keyword, placement and area — "
+                              "locations, interests, age, gender and Meta placement don't apply.")
+            edits = {k: v for k, v in edits.items() if k not in GOOGLE_IGNORED}
 
     # ── objective ─────────────────────────────────────────────────────────────
     # Before launch ONLY. Meta refuses to change a campaign's objective once it has an

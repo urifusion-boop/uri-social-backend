@@ -790,3 +790,50 @@ def test_nothing_is_nothing():
     assert _name_list("") == []
     assert _name_list([]) == []
     assert _name_list("  ,  ") == []
+
+
+# ── Live-reported 2026-11-30: a Google plan read like a Meta one ──
+
+def _google_plan(**over):
+    return _plan(
+        platforms=[PlatformPlan(platform=Platform.GOOGLE, budget_ngn=10800, days=7,
+                                variants=1, test_scope=ABTestScope.NONE)],
+        google_keyword_context={"placement": "pmax", "geo": "Lagos"}, **over)
+
+
+def test_a_google_plan_shows_its_own_placement_never_let_meta_choose():
+    fields = {f["key"]: f for f in describe(_google_plan(), _req())}
+    assert fields["google_placement"]["value"] == "Google — everywhere"
+    assert fields["google_area"]["value"] == "Lagos"
+    # Meta's lines, which the Google launch never reads, are not offered.
+    for meta_only in ("placement", "interests", "locations", "gender", "age_min", "age_max"):
+        assert meta_only not in fields
+    text = " ".join(str(f.get("help", "")) + str(f.get("value", "")) for f in fields.values())
+    assert "Meta" not in text
+    assert "Google" in fields["days"]["help"]
+
+
+def test_a_meta_plan_still_has_its_placement_and_audience_lines():
+    fields = {f["key"] for f in describe(_plan(), _req())}
+    assert {"placement", "interests", "locations", "gender", "age_min"} <= fields
+
+
+def test_editing_meta_lines_on_a_google_plan_is_refused_not_pretended():
+    plan, _, applied, rejections = _run(apply_edits(
+        _google_plan(), _req(), {"gender": "women", "caption": "New caption here."}))
+    assert applied == ["caption"]
+    assert rejections and "Google campaigns" in rejections[0]
+    assert plan.audience_targeting.get("genders") == [2]  # untouched
+
+
+def test_a_google_layout_says_ad_group_and_campaign_budget():
+    from app.agents.jane_ads.brief import structure
+    out = structure({"platforms": [{"platform": "google", "budget_ngn": 10800, "days": 7}]},
+                    {"budget_ngn": 10800})
+    assert out["group_word"] == "ad group"
+    assert out["budget_type"] == "daily, on the campaign"
+    assert "ad set" not in out["why"] and "ad group" in out["why"]
+    assert "ad set" not in (out["recommended"].get("why") or "")
+    meta = structure({"platforms": [{"platform": "meta", "budget_ngn": 10800, "days": 7}]},
+                     {"budget_ngn": 10800})
+    assert meta["group_word"] == "ad set" and "ad set" in meta["why"]
