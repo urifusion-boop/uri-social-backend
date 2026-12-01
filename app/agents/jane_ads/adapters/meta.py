@@ -181,13 +181,29 @@ def plain_message(e: MetaAPIError) -> str:
 
 
 def _wants_multi_destination(destination_type, is_followers_goal: bool) -> bool:
-    """Whether this campaign gets the manual campaign's multi-inbox messaging format.
+    """Whether this campaign gets the multi-inbox messaging format (Messenger,
+    Instagram and WhatsApp on one ad). Never, now.
 
-    Any campaign whose tap opens a chat. A followers campaign opens nothing, and a
-    website or custom link is not a conversation.
+    Live-reported 2026-11-30: a client picked WhatsApp only and the ad set came out
+    with all three inboxes ticked — and on the Page's default WhatsApp number, since
+    that format carries no number of its own. The client chooses ONE destination, so
+    the ad runs to that one: WhatsApp on the client's own number, or Instagram DMs.
     """
-    return (not is_followers_goal
-            and destination_type in (DestinationType.WHATSAPP, DestinationType.INSTAGRAM_DM))
+    return False
+
+
+# Meta's "customer lifecycle strategy" on a Sales ad set: ad_set_goal type 0 (BROAD)
+# is Ads Manager's "Get conversions from all audiences". Left unset, the ad set shows
+# an empty choice there (live-reported 2026-11-30).
+_ALL_AUDIENCES_GOAL = {"type": 0}
+# Meta saying ad_set_goal is not available for this account/objective, or not as sent.
+_AD_SET_GOAL_REFUSALS = {1870252, 1870253, 1870258}
+
+
+def _ad_set_goal_refused(data: dict) -> bool:
+    err = data.get("error") or {}
+    return (err.get("error_subcode") in _AD_SET_GOAL_REFUSALS
+            or "ad_set_goal" in str(err.get("message") or ""))
 
 
 # Words Meta uses when it refuses a messaging DESTINATION rather than the ad set.
@@ -543,6 +559,8 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                     })),
                     "regional_regulated_categories": ["VOLUNTARY_VERIFICATION"],
                     "status": "PAUSED",
+                    **({"ad_set_goal": _ALL_AUDIENCES_GOAL}
+                       if meta_objective(plan.objective) == "OUTCOME_SALES" else {}),
                     "start_time": start_time.isoformat(),
                     "end_time": end_time.isoformat(),
                 }
@@ -637,6 +655,20 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                     else:
                         adset_payload, adset_data = multi_payload, multi_data
                 if adset_data is None:
+                    adset_resp = await client.post(
+                        f"{self._graph_base}/act_{self._ad_account_id}/adsets",
+                        params={"access_token": self._access_token},
+                        json=adset_payload,
+                    )
+                    adset_data = adset_resp.json()
+                # An ad account Meta hasn't opened the lifecycle setting to refuses the
+                # field itself. The ad set is still the one the client asked for, so it
+                # is created without it rather than failing the launch.
+                if "ad_set_goal" in adset_payload and _ad_set_goal_refused(adset_data):
+                    print(f"[MetaAds] customer lifecycle strategy refused "
+                          f"({(adset_data.get('error') or {}).get('message')}) — "
+                          f"creating the ad set without it", flush=True)
+                    adset_payload = {k: v for k, v in adset_payload.items() if k != "ad_set_goal"}
                     adset_resp = await client.post(
                         f"{self._graph_base}/act_{self._ad_account_id}/adsets",
                         params={"access_token": self._access_token},
@@ -1001,13 +1033,70 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                                      params={"fields": "source", "access_token": token})).json()
             return data.get("source") or ""
 
+    async def _post_picture_url(self, plan, post: dict) -> str:
+        """The post's picture as Meta serves it right now ("" if it can't be read)."""
+        token = await self._page_token(plan.page_id)
+        if not token:
+            return ""
+        post_id = str(post.get("post_id") or "")
+        async with httpx.AsyncClient(timeout=20) as client:
+            if post.get("platform") == "instagram":
+                data = (await client.get(f"{self._graph_base}/{post_id}",
+                                         params={"fields": "media_type,media_url,thumbnail_url,"
+                                                           "children{media_type,media_url}",
+                                                 "access_token": token})).json()
+                if data.get("media_type") == "CAROUSEL_ALBUM":
+                    first = next((c for c in (data.get("children") or {}).get("data") or []
+                                  if c.get("media_type") == "IMAGE"), {})
+                    return first.get("media_url") or ""
+                return data.get("media_url") or data.get("thumbnail_url") or ""
+            story_id = post_id if "_" in post_id else f"{plan.page_id}_{post_id}"
+            data = (await client.get(f"{self._graph_base}/{story_id}",
+                                     params={"fields": "full_picture", "access_token": token})).json()
+            return data.get("full_picture") or ""
+
+    async def _post_picture_copy(self, plan, ad_creative) -> str:
+        """The post's picture copied onto our own storage, for a new ad to run on.
+
+        Fetched fresh from Meta first (the link saved with the plan may have expired by
+        launch time), then the saved link. Raises rather than launch an ad with no
+        picture."""
+        from app.utils.s3_upload import upload_bytes
+
+        candidates = []
+        try:
+            candidates.append(await self._post_picture_url(plan, ad_creative.existing_post or {}))
+        except Exception as e:
+            print(f"[MetaAds] couldn't read the post's current picture: {e}", flush=True)
+        candidates.append(ad_creative.image_url or "")
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+            for url in filter(None, candidates):
+                try:
+                    resp = await client.get(url)
+                except Exception as e:
+                    print(f"[MetaAds] post picture download failed: {e}", flush=True)
+                    continue
+                kind = resp.headers.get("content-type", "")
+                if resp.status_code == 200 and resp.content and kind.startswith("image/"):
+                    return await upload_bytes(resp.content, folder="jane-ads/existing-posts")
+                print(f"[MetaAds] post picture not usable (HTTP {resp.status_code}, {kind!r})",
+                      flush=True)
+        raise ValueError("Meta wouldn't run this post as it is, and its picture couldn't be "
+                         "fetched to run it as a new ad. Choose another post, or upload the "
+                         "picture instead.")
+
     async def _new_ad_from_post(self, plan, ad_creative):
         """The same post as a new ad: its own picture or video and its caption, nothing
         rewritten, so it can carry the campaign's button and goal. Returns the creative and,
         for a video, its uploaded video id and thumbnail."""
         fresh = ad_creative.model_copy(update={"existing_post": None})
         if not ad_creative.is_video:
-            return fresh, None, None
+            # The post's picture is a signed Instagram/Facebook CDN link that expires.
+            # Handed to Meta as the ad's picture, it came out as an ad with the caption
+            # and no image at all (live-reported 2026-11-30). A copy on our own storage
+            # is what every other ad runs on.
+            picture = await self._post_picture_copy(plan, ad_creative)
+            return fresh.model_copy(update={"image_url": picture}), None, None
         video_url = await self._post_video_url(plan, ad_creative.existing_post or {})
         if not video_url:
             raise ValueError(

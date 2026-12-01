@@ -53,16 +53,23 @@ class FakeMeta:
     """Answers by URL, records every call. `refuse_post_ad` refuses the ad that runs the
     post itself, the way Meta did for the chat ad."""
 
-    def __init__(self, refuse_post_ad=False, ig_media_url="https://cdn/ig.mp4"):
+    def __init__(self, refuse_post_ad=False, ig_media_url="https://cdn/ig.mp4",
+                 full_picture="https://scontent/fresh.jpg", pictures_ok=True):
         self.calls: list[tuple[str, str, dict]] = []
         self.refuse_post_ad = refuse_post_ad
         self.ig_media_url = ig_media_url
+        self.full_picture = full_picture
+        self.pictures_ok = pictures_ok
         self.creatives: dict[str, dict] = {}
 
-    def _r(self, data):
+    def _r(self, data, status=200, content=b"", kind="application/json"):
         class R:
+            status_code = status
+            headers = {"content-type": kind}
+
             def json(self_inner):
                 return data
+        R.content = content
         return R()
 
     async def post(self, url, params=None, json=None, **kw):
@@ -89,6 +96,12 @@ class FakeMeta:
             return self._r({"instagram_business_account": {"id": "ig1", "ig_id": "legacy1"}})
         if url.endswith("/ig_media_9"):
             return self._r({"media_url": self.ig_media_url})
+        if url.endswith("/pg123_555"):  # the Facebook post's current picture
+            return self._r({"full_picture": self.full_picture})
+        if url.endswith(".jpg"):  # downloading a picture
+            if not self.pictures_ok:
+                return self._r({}, status=403, kind="text/html")
+            return self._r({}, content=b"\xff\xd8jpeg:" + url.encode(), kind="image/jpeg")
         raise AssertionError(url)
 
     async def delete(self, url, params=None, **kw):
@@ -96,7 +109,7 @@ class FakeMeta:
         return self._r({"success": True})
 
 
-def launch(creative, meta: FakeMeta, uploads: list):
+def launch(creative, meta: FakeMeta, uploads: list, stored: list | None = None):
     db = Db()
     adapter = MetaAdPlatformAdapter(db, ad_account_id="123", access_token="tok")
 
@@ -104,8 +117,13 @@ def launch(creative, meta: FakeMeta, uploads: list):
         uploads.append(url)
         return "vid_1", "https://cdn/thumb.jpg"
 
+    async def fake_store(data, folder="", **kw):
+        (stored if stored is not None else []).append(data)
+        return f"https://uri-s3/{folder}/copy{len(stored or [])}.jpg"
+
     adapter._upload_video_to_meta = fake_upload
-    with patch("httpx.AsyncClient") as MockClient:
+    with patch("httpx.AsyncClient") as MockClient, \
+         patch("app.utils.s3_upload.upload_bytes", fake_store):
         MockClient.return_value.__aenter__.return_value = meta
         result = _run(adapter.launch_campaign(_plan(creative=creative), _auth()))
     return result, db
@@ -115,7 +133,7 @@ def creative_bodies(meta):
     return [body for method, url, body in meta.calls if method == "POST" and url.endswith("/adcreatives")]
 
 
-def test_a_chat_ad_from_a_facebook_post_carries_the_messenger_button():
+def test_a_chat_ad_from_a_facebook_post_carries_the_whatsapp_button():
     post = creative_from_existing_post("facebook", "555", "https://cdn/post.jpg", "Fresh bread daily")
     meta, uploads = FakeMeta(), []
     result, _ = launch(post, meta, uploads)
@@ -126,7 +144,8 @@ def test_a_chat_ad_from_a_facebook_post_carries_the_messenger_button():
     assert adset["optimization_goal"] == "CONVERSATIONS"  # still a chat ad
     [body] = creative_bodies(meta)
     assert body["object_story_id"] == "pg123_555"
-    assert body["call_to_action"]["value"]["app_destination"] == "MESSENGER"
+    # The campaign's own button: the client chose WhatsApp, so WhatsApp only.
+    assert body["call_to_action"] == {"type": "WHATSAPP_MESSAGE"}
     assert uploads == []
 
 
@@ -139,13 +158,14 @@ def test_when_meta_wont_run_the_post_the_same_content_runs_as_a_new_chat_ad():
     first, second = creative_bodies(meta)
     assert "object_story_id" in first
     # The refused creative is cleaned up, then the post's own picture and caption run
-    # as a chat ad: Messenger button, one button per inbox, welcome message.
+    # as a WhatsApp chat ad.
     assert any(m == "DELETE" and u.endswith("/cr_1") for m, u, _ in meta.calls)
     link = second["object_story_spec"]["link_data"]
-    assert link["picture"] == "https://cdn/post.jpg"
+    # Our own copy of the post's CURRENT picture, never the expiring CDN link.
+    assert link["picture"].startswith("https://uri-s3/jane-ads/existing-posts/")
     assert link["message"] == "Fresh bread daily"
-    assert link["call_to_action"]["value"]["app_destination"] == "MESSENGER"
-    assert second["asset_feed_spec"]["optimization_type"] == "DOF_MESSAGING_DESTINATION"
+    assert link["call_to_action"] == {"type": "WHATSAPP_MESSAGE"}
+    assert "asset_feed_spec" not in second
     record = db.records["cmp_1"]
     assert record["existing_posts_run_as_new_ads"] == [{"platform": "facebook", "post_id": "555"}]
     # The client is told, in the launch note, what ran and what it means.
@@ -162,7 +182,7 @@ def test_an_instagram_video_post_falls_back_with_its_real_video_never_its_thumbn
     assert result.ad_ids == {"b1": "ad_1"}
     first, second = creative_bodies(meta)
     assert first["source_instagram_media_id"] == "ig_media_9"
-    assert first["call_to_action"]["value"]["app_destination"] == "MESSENGER"
+    assert first["call_to_action"] == {"type": "WHATSAPP_MESSAGE"}
     # Only the fallback uploads, and it uploads the post's video, not the thumbnail.
     assert uploads == ["https://cdn/ig.mp4"]
     assert second["object_story_spec"]["video_data"]["video_id"] == "vid_1"
@@ -188,7 +208,7 @@ def test_an_instagram_post_without_a_linked_account_still_runs_as_a_chat_ad(monk
     result, db = launch(post, meta, uploads)
     assert result.ad_ids == {"b1": "ad_1"}
     [body] = creative_bodies(meta)
-    assert body["object_story_spec"]["link_data"]["picture"] == "https://cdn/p.jpg"
+    assert body["object_story_spec"]["link_data"]["picture"].startswith("https://uri-s3/")
     assert db.records["cmp_1"]["existing_posts_run_as_new_ads"]
 
 
@@ -212,3 +232,30 @@ def test_the_launch_endpoint_shows_the_plain_message():
     with pytest.raises(HTTPException) as caught:
         _raise_http_for_meta_error(e)
     assert "subcode" not in caught.value.detail and "ad creation" not in caught.value.detail
+
+
+# ── Live-reported 2026-11-30: a post run as a new ad came out with no image ──
+
+def test_the_new_ad_runs_on_our_copy_of_the_posts_current_picture():
+    post = creative_from_existing_post("facebook", "555", "https://cdn/expired.jpg", "Hi")
+    meta, uploads, stored = FakeMeta(refuse_post_ad=True), [], []
+    launch(post, meta, uploads, stored)
+    # Fetched fresh from Meta and copied: the link saved with the plan is not used.
+    assert stored == [b"\xff\xd8jpeg:https://scontent/fresh.jpg"]
+    second = creative_bodies(meta)[1]
+    assert second["object_story_spec"]["link_data"]["picture"].startswith("https://uri-s3/")
+
+
+def test_the_saved_picture_is_used_when_meta_has_no_current_one():
+    post = creative_from_existing_post("facebook", "555", "https://cdn/saved.jpg", "Hi")
+    meta, uploads, stored = FakeMeta(refuse_post_ad=True, full_picture=""), [], []
+    launch(post, meta, uploads, stored)
+    assert stored == [b"\xff\xd8jpeg:https://cdn/saved.jpg"]
+
+
+def test_a_post_whose_picture_cant_be_fetched_never_launches_without_one():
+    post = creative_from_existing_post("facebook", "555", "https://cdn/gone.jpg", "Hi")
+    meta, uploads = FakeMeta(refuse_post_ad=True, pictures_ok=False), []
+    with pytest.raises(ValueError, match="upload the picture instead"):
+        launch(post, meta, uploads)
+    assert len(creative_bodies(meta)) == 1  # only the refused post itself

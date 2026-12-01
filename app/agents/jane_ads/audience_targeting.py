@@ -47,7 +47,12 @@ from app.core.config import settings
 _MAX_INTERESTS = 10
 # Behaviours are far coarser than interests — a handful is plenty, and each one Meta
 # cannot resolve simply leaves the ad broader on this axis.
-_MAX_BEHAVIOURS = 4
+_MAX_BEHAVIOURS = 6
+# Job titles and industries: live-reported 2026-11-30 that a sales ad's detailed
+# targeting held only interests and behaviours — nothing on job titles, industries or
+# buying behaviour, which is where a B2B buyer is most precisely described.
+_MAX_JOB_TITLES = 6
+_MAX_INDUSTRIES = 3
 # Meta's own floor for any ads audience; also keeps a stray "13" from the model
 # (a plausible-sounding minimum a human might type, but usually meaning "everyone
 # old enough to buy this") from narrowing an ad only the youngest end wants.
@@ -74,7 +79,16 @@ def _extraction_prompt(audience_text: str) -> str:
         "     e.g. \"Small business owners\", \"Facebook Page admins\",\n"
         "     \"Frequent travellers\", \"New parents\". These are a DIFFERENT targeting\n"
         "     axis from interests: an interest is what someone likes, a behaviour is\n"
-        "     something they actually do. Empty list if the text implies none>]\n"
+        "     something they actually do. Include BUYING behaviour where it fits —\n"
+        "     e.g. \"Engaged shoppers\", \"Online buyers\", \"Business purchasers\".\n"
+        "     Empty list if the text implies none>],\n"
+        '  "job_title_keywords": [<0-6 job titles this audience actually holds, as\n'
+        "     people write them on their Facebook profile — e.g. \"Business owner\",\n"
+        "     \"Founder\", \"Chief executive officer\", \"Marketing manager\", \"Nurse\".\n"
+        "     Empty list if the audience is not defined by work>],\n"
+        '  "industry_keywords": [<0-3 industries this audience works in, in Meta\'s\n'
+        "     own industry names — e.g. \"Management\", \"Sales\", \"Business and\n"
+        "     finance\", \"Healthcare and medical services\". Empty list if none>]\n"
         "}\n\n"
         "Most audience descriptions ('small businesses launching their first online "
         "campaign', 'homeowners in new estates') imply NO age or gender skew — leave "
@@ -303,6 +317,43 @@ async def _drop_invalid_interests(client: httpx.AsyncClient, graph_base: str,
     return kept
 
 
+async def _resolve_job_title(client: httpx.AsyncClient, graph_base: str,
+                             access_token: str, keyword: str) -> Optional[dict]:
+    """A real Meta job-title id for `keyword` (`type=adworkposition`), or None.
+
+    Same strict match as interests and behaviours: a dropped title leaves the ad
+    broader, a wrong one spends on the wrong people."""
+    resp = await client.get(
+        f"{graph_base}/search",
+        params={"type": "adworkposition", "q": keyword, "limit": 15,
+                "access_token": access_token},
+    )
+    hits = [h for h in (resp.json().get("data") or []) if h.get("id")]
+    usable = [(_match_score(keyword, h.get("name", "")), h) for h in hits]
+    usable = [(sc, h) for sc, h in usable if sc >= 2]
+    if not usable:
+        return None
+    _, hit = max(usable, key=lambda sh: (sh[0], -len(sh[1].get("name", ""))))
+    return {"id": str(hit["id"]), "name": hit["name"], "_field": "work_positions"}
+
+
+async def _resolve_industry(client: httpx.AsyncClient, graph_base: str,
+                            access_token: str, keyword: str) -> Optional[dict]:
+    """A real Meta industry id for `keyword` (`class=industries`), or None."""
+    resp = await client.get(
+        f"{graph_base}/search",
+        params={"type": "adTargetingCategory", "class": "industries", "q": keyword,
+                "limit": 15, "access_token": access_token},
+    )
+    hits = [h for h in (resp.json().get("data") or []) if h.get("id")]
+    usable = [(_match_score(keyword, h.get("name", "")), h) for h in hits]
+    usable = [(sc, h) for sc, h in usable if sc >= 2]
+    if not usable:
+        return None
+    _, hit = max(usable, key=lambda sh: (sh[0], -len(sh[1].get("name", ""))))
+    return {"id": str(hit["id"]), "name": hit["name"], "_field": "industries"}
+
+
 async def resolve_audience_targeting(audience_text: str, access_token: str) -> dict:
     """Meta's targeting fields for this audience description, merge-ready alongside
     geo.meta_targeting_from_geo()'s geo_locations — {} (broad on this axis) for
@@ -368,6 +419,29 @@ async def resolve_audience_targeting(audience_text: str, access_token: str) -> d
         except Exception as e:
             print(f"[AudienceTargeting] behaviour resolution skipped: {e}", flush=True)
 
+    # Job titles and industries: who this audience IS at work. Same OR group as the
+    # rest, so each one widens reach within the audience rather than narrowing it.
+    resolvers = (
+        (_resolve_job_title, hints.get("job_title_keywords"), _MAX_JOB_TITLES),
+        (_resolve_industry, hints.get("industry_keywords"), _MAX_INDUSTRIES),
+    )
+    for resolve, words, limit in resolvers:
+        words = [str(k).strip() for k in (words or []) if str(k).strip()]
+        if not words:
+            continue
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                for keyword in words[:limit]:
+                    try:
+                        hit = await resolve(client, graph_base, access_token, keyword)
+                    except Exception as e:
+                        print(f"[AudienceTargeting] lookup skipped for {keyword!r}: {e}", flush=True)
+                        continue
+                    if hit:
+                        behaviours.append(hit)
+        except Exception as e:
+            print(f"[AudienceTargeting] work targeting skipped: {e}", flush=True)
+
     # One flexible_spec entry, so Meta ORs everything inside it — interests and
     # behaviours WIDEN each other rather than intersecting. Two separate entries would
     # AND them together ("likes small business AND is a small business owner"), which
@@ -377,7 +451,9 @@ async def resolve_audience_targeting(audience_text: str, access_token: str) -> d
         spec["interests"] = interests
     if behaviours:
         for hit in behaviours:
-            spec.setdefault(hit["_field"], []).append({"id": hit["id"], "name": hit["name"]})
+            bucket = spec.setdefault(hit["_field"], [])
+            if all(existing["id"] != hit["id"] for existing in bucket):
+                bucket.append({"id": hit["id"], "name": hit["name"]})
     if spec:
         targeting["flexible_spec"] = [spec]
 

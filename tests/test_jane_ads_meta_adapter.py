@@ -259,23 +259,17 @@ def test_launch_campaign_creates_full_chain_and_stores_record():
     # the fallback for when it rejects with subcode 1487246, not the default.
     campaign_json = mock_client.post.call_args_list[0].kwargs["json"]
     assert campaign_json["objective"] == "OUTCOME_ENGAGEMENT"
-    # The manual campaign's routing: one ad set covering Messenger, Instagram DMs and
-    # WhatsApp, Meta opening whichever inbox each person uses.
+    # WhatsApp only, on the client's own number — the one destination they chose.
     adset_json = mock_client.post.call_args_list[1].kwargs["json"]
     assert adset_json["optimization_goal"] == "CONVERSATIONS"
-    assert adset_json["destination_type"] == "MESSAGING_INSTAGRAM_DIRECT_MESSENGER_WHATSAPP"
-    assert adset_json["promoted_object"] == {"page_id": "pg123", "smart_pse_enabled": False}
+    assert adset_json["destination_type"] == "WHATSAPP"
+    assert adset_json["promoted_object"] == {"page_id": "pg123",
+                                             "whatsapp_phone_number": "2348031234567"}
     creative_json = mock_client.post.call_args_list[2].kwargs["json"]
     creative_spec = creative_json["object_story_spec"]
     assert creative_spec["page_id"] == "pg123"
-    # The button on the story routes to Messenger, as Ads Manager sets it; the asset
-    # feed carries one call-to-action per inbox.
-    assert creative_spec["link_data"]["call_to_action"]["value"]["app_destination"] == "MESSENGER"
-    assert "page_welcome_message" in creative_spec["link_data"]
-    assert creative_json["asset_feed_spec"]["optimization_type"] == "DOF_MESSAGING_DESTINATION"
-    assert creative_json["degrees_of_freedom_spec"]["creative_features_spec"][
-        "enhance_cta"] == {"enroll_status": "OPT_IN"}
-    assert creative_json["contextual_multi_ads"] == {"enroll_status": "OPT_IN"}
+    assert creative_spec["link_data"]["call_to_action"] == {"type": "WHATSAPP_MESSAGE"}
+    assert "asset_feed_spec" not in creative_json
     ad_json = mock_client.post.call_args_list[3].kwargs["json"]
     assert ad_json  # ad creation call still happens after creative
 
@@ -925,63 +919,58 @@ def test_widening_stops_at_the_country(monkeypatch):
     assert _run(widen_targeting({"geo_locations": {"countries": ["NG"]}}, "Ikeja")) is None
 
 
-# ── Multi-inbox messaging, and falling back from it ──────────────────────────
+# ── Live-reported 2026-11-30: a sales ad set up unlike what the client chose ──
 
-_MULTI_REFUSED = {"error": {"message": "Instagram account not connected to this Page",
-                            "code": 100, "error_subcode": 2490001}}
+def test_a_whatsapp_ad_runs_to_whatsapp_only_never_all_three_inboxes():
+    """The client picked WhatsApp and the ad set came out with Messenger, Instagram and
+    WhatsApp all ticked, on the Page's default number instead of theirs."""
+    responses = [{"id": "cmp_1"}, {"id": "adset_1"}, {"id": "creative_1"}, {"id": "ad_1"}]
+    with patch("httpx.AsyncClient") as MockClient:
+        mock_client = _mock_client(responses)
+        MockClient.return_value.__aenter__.return_value = mock_client
+        _run(_adapter().launch_campaign(_plan(), _auth()))
+    adsets = [c.kwargs["json"] for c in mock_client.post.call_args_list
+              if c.args and c.args[0].endswith("/adsets")]
+    assert len(adsets) == 1
+    assert adsets[0]["destination_type"] == "WHATSAPP"
+    assert adsets[0]["promoted_object"]["whatsapp_phone_number"] == "2348031234567"
 
 
-def test_a_refused_multi_inbox_ad_falls_back_to_the_whatsapp_only_ad_set():
-    """A Page that hasn't connected an inbox can't run the multi-inbox format. That
-    must degrade to the WhatsApp-only ad set that already worked, not fail the launch."""
-    responses = [{"id": "cmp_1"}, _MULTI_REFUSED, {"id": "adset_1"},
+def test_a_sales_ad_set_gets_conversions_from_all_audiences():
+    """Ads Manager showed the customer lifecycle strategy empty on a sales ad."""
+    responses = [{"id": "cmp_1"}, {"id": "adset_1"}, {"id": "creative_1"}, {"id": "ad_1"}]
+    with patch("httpx.AsyncClient") as MockClient:
+        mock_client = _mock_client(responses)
+        MockClient.return_value.__aenter__.return_value = mock_client
+        _run(_adapter().launch_campaign(_plan(objective=CampaignObjective.SALES), _auth()))
+    assert mock_client.post.call_args_list[0].kwargs["json"]["objective"] == "OUTCOME_SALES"
+    assert mock_client.post.call_args_list[1].kwargs["json"]["ad_set_goal"] == {"type": 0}
+
+
+def test_only_a_sales_ad_set_carries_the_lifecycle_strategy():
+    responses = [{"id": "cmp_1"}, {"id": "adset_1"}, {"id": "creative_1"}, {"id": "ad_1"}]
+    with patch("httpx.AsyncClient") as MockClient:
+        mock_client = _mock_client(responses)
+        MockClient.return_value.__aenter__.return_value = mock_client
+        _run(_adapter().launch_campaign(_plan(), _auth()))
+    assert "ad_set_goal" not in mock_client.post.call_args_list[1].kwargs["json"]
+
+
+def test_an_account_without_the_lifecycle_setting_still_launches():
+    """Meta refuses ad_set_goal where it isn't available (1870252). The ad set is
+    created again without it rather than failing the launch."""
+    refused = {"error": {"message": "ad_set_goal is not available", "code": 100,
+                         "error_subcode": 1870252}}
+    responses = [{"id": "cmp_1"}, refused, {"id": "adset_1"},
                  {"id": "creative_1"}, {"id": "ad_1"}]
     with patch("httpx.AsyncClient") as MockClient:
         mock_client = _mock_client(responses)
         MockClient.return_value.__aenter__.return_value = mock_client
-        result = _run(_adapter().launch_campaign(_plan(), _auth()))
+        result = _run(_adapter().launch_campaign(_plan(objective=CampaignObjective.SALES), _auth()))
     assert result.campaign_id == "cmp_1"
-    multi = mock_client.post.call_args_list[1].kwargs["json"]
-    fallback = mock_client.post.call_args_list[2].kwargs["json"]
-    assert multi["destination_type"] == "MESSAGING_INSTAGRAM_DIRECT_MESSENGER_WHATSAPP"
-    assert fallback["destination_type"] == "WHATSAPP"
-    creative = mock_client.post.call_args_list[3].kwargs["json"]
-    assert "asset_feed_spec" not in creative            # a WhatsApp-only ad, not half of one
-
-
-def test_a_non_routing_failure_on_the_multi_inbox_ad_surfaces_as_itself():
-    """A bad bid fails the WhatsApp-only create identically. Retrying would cost a call
-    and log a misleading reason — it surfaces, and the campaign is rolled back."""
-    responses = [{"id": "cmp_1"},
-                 {"error": {"message": "Invalid bid strategy", "code": 100,
-                            "error_subcode": 2490487}},
-                 {"success": True}]
-    with patch("httpx.AsyncClient") as MockClient:
-        mock_client = _mock_client(responses)
-        MockClient.return_value.__aenter__.return_value = mock_client
-        with pytest.raises(MetaAPIError, match="ad set creation"):
-            _run(_adapter().launch_campaign(_plan(), _auth()))
-    assert mock_client.post.await_count == 2              # campaign + ONE ad set attempt
-    assert mock_client.delete.await_count == 1
-
-
-def test_the_multi_inbox_video_creative_carries_a_headline_and_welcome_message():
-    plan = _plan(creative=AdCreative(image_url="https://cdn/ad.mp4", is_video=True,
-                                     headline="Book your spot", primary_text="p"))
-    responses = [
-        {"id": "vid_1"}, {"status": {"video_status": "ready"}},
-        {"data": [{"uri": "https://thumb/1.jpg", "is_preferred": True}]},
-        {"id": "cmp_1"}, {"id": "adset_1"}, {"id": "creative_1"}, {"id": "ad_1"},
-    ]
-    with patch("httpx.AsyncClient") as MockClient, \
-         patch("app.agents.jane_ads.adapters.meta.asyncio.sleep", new=AsyncMock()):
-        mock_client = _mock_client(responses)
-        MockClient.return_value.__aenter__.return_value = mock_client
-        _run(_adapter().launch_campaign(plan, _auth()))
-    video = mock_client.post.call_args_list[3].kwargs["json"]["object_story_spec"]["video_data"]
-    assert video["title"] == "Book your spot"
-    assert video["call_to_action"]["value"]["app_destination"] == "MESSENGER"
-    assert "ice_breakers" in video["page_welcome_message"]
+    retry = mock_client.post.call_args_list[2].kwargs["json"]
+    assert "ad_set_goal" not in retry
+    assert retry["destination_type"] == "WHATSAPP"
 
 
 def test_every_ad_is_launched_with_a_headline_and_a_description(whatsapp_only):
