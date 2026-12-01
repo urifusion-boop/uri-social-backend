@@ -6,6 +6,7 @@ Analyzes real captions written by the brand to extract concrete writing patterns
 This is more powerful than stated preferences - real examples beat preferences every time.
 """
 
+from app.core.ai_credit import is_out_of_credit
 import json
 from typing import List, Dict, Any
 from openai import AsyncOpenAI
@@ -83,7 +84,7 @@ Be specific and extract ACTUAL patterns from the captions, not generic descripti
             # Own independent OpenAI client, not AIService.py's — same gap as
             # image_content_service.py had, an out-of-credit account here
             # failed silently with no admin alert.
-            if "insufficient_quota" in str(e):
+            if is_out_of_credit(e):
                 from app.services.AIService import _alert_openai_out_of_credit
                 await _alert_openai_out_of_credit(str(e))
             return {}

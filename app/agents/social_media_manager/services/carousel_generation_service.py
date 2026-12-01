@@ -8,6 +8,7 @@ each with a headline and body copy.
 For story posts, generates a short punchy caption (max 125 chars).
 """
 
+from app.core.ai_credit import is_out_of_credit
 import json
 import re
 from typing import Any, Dict, List, Optional
@@ -327,7 +328,7 @@ This is a {content_analysis['type'].upper()} carousel. Build a cohesive narrativ
             print(f"⚠️ CarouselGenerationService.generate error: {e}")
             # Own independent OpenAI client, not AIService.py's — see
             # image_content_service.py's _call_dalle_api for why this matters.
-            if "insufficient_quota" in str(e):
+            if is_out_of_credit(e):
                 from app.services.AIService import _alert_openai_out_of_credit
                 await _alert_openai_out_of_credit(str(e))
             # Graceful fallback
@@ -383,7 +384,7 @@ This is a {content_analysis['type'].upper()} carousel. Build a cohesive narrativ
             print(f"⚠️ CarouselGenerationService.generate_story_caption error: {e}")
             # Own independent OpenAI client, not AIService.py's — see
             # image_content_service.py's _call_dalle_api for why this matters.
-            if "insufficient_quota" in str(e):
+            if is_out_of_credit(e):
                 from app.services.AIService import _alert_openai_out_of_credit
                 await _alert_openai_out_of_credit(str(e))
             return seed_content[:125]

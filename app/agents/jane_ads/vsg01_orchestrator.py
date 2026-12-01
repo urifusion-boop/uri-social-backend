@@ -99,6 +99,7 @@ on any of these, exactly like `generate_ad_image` already does.
 """
 from __future__ import annotations
 
+from app.core.ai_credit import is_out_of_credit
 import asyncio
 import json
 import re
@@ -486,7 +487,7 @@ async def _call_content_model(prompt: str) -> Optional[dict]:
         print(f"[VSG01] content model error: {e}", flush=True)
         # Own independent OpenAI client (jane_ads_openai_key) — never routed
         # through AIService.py's out-of-credit alert like every other caller.
-        if "insufficient_quota" in str(e):
+        if is_out_of_credit(e):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(e))
         return None
