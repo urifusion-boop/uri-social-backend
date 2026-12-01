@@ -12,6 +12,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+from app.core.ai_credit import unavailable_message
 from app.agents.brand_intel.html_read import read_page
 from app.agents.brand_intel.safe_fetch import FetchError, fetch, normalize_url
 from app.jobs import queue
@@ -108,7 +109,8 @@ async def discovery_job(db, job: dict, ctx) -> dict:
             candidates = await D.search(brief, exclude)
         except D.DiscoveryUnavailable as e:
             print(f"[competitors] search failed for {brand_id}: {e}", flush=True)
-            raise JobError("Jane couldn't search the web just now. Try again in a few minutes.",
+            raise JobError(await unavailable_message(
+                db, "Jane couldn't search the web just now. Try again in a few minutes.", error=e),
                            code="search_unavailable", retry=True)
         await ctx.step("search", "Searching the web for businesses like yours", "done",
                        f"{len(candidates)} possible matches")

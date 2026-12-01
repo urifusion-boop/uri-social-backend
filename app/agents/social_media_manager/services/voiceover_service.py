@@ -23,6 +23,7 @@ Three functions, each reusing an existing, proven pattern rather than inventing 
 """
 from __future__ import annotations
 
+from app.core.ai_credit import is_out_of_credit
 import asyncio
 import os
 import tempfile
@@ -100,7 +101,7 @@ async def generate_voiceover_script(
         return text or None
     except Exception as exc:
         print(f"[Voiceover] script generation failed: {exc}", flush=True)
-        if "insufficient_quota" in str(exc):
+        if is_out_of_credit(exc):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(exc))
         return None

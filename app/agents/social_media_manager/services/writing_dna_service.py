@@ -7,6 +7,7 @@ optional writing sample analysis, and aspirational writer lookup.
 The output is a 200-400 word directive prompt injected into every blog generation call.
 """
 
+from app.core.ai_credit import is_out_of_credit
 import json
 import re
 from datetime import datetime
@@ -526,7 +527,7 @@ class WritingDNAService:
             print(f"⚠️ Writing sample analysis failed: {e}")
             # Own independent OpenAI client, not AIService.py's — see
             # image_content_service.py's _call_dalle_api for why this matters.
-            if "insufficient_quota" in str(e):
+            if is_out_of_credit(e):
                 from app.services.AIService import _alert_openai_out_of_credit
                 await _alert_openai_out_of_credit(str(e))
             return {}
@@ -570,7 +571,7 @@ class WritingDNAService:
             print(f"⚠️ Aspirational writer analysis failed: {e}")
             # Own independent OpenAI client, not AIService.py's — see
             # image_content_service.py's _call_dalle_api for why this matters.
-            if "insufficient_quota" in str(e):
+            if is_out_of_credit(e):
                 from app.services.AIService import _alert_openai_out_of_credit
                 await _alert_openai_out_of_credit(str(e))
             return {}
@@ -810,7 +811,7 @@ class WritingDNAService:
             print(f"⚠️ learn_from_edits failed for brand={brand_id or user_id}: {e}")
             # Own independent OpenAI client, not AIService.py's — see
             # image_content_service.py's _call_dalle_api for why this matters.
-            if "insufficient_quota" in str(e):
+            if is_out_of_credit(e):
                 from app.services.AIService import _alert_openai_out_of_credit
                 await _alert_openai_out_of_credit(str(e))
 

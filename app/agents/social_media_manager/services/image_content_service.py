@@ -1,5 +1,6 @@
 # app/agents/social_media_manager/services/image_content_service.py
 
+from app.core.ai_credit import is_out_of_credit
 import asyncio
 from typing import Dict, List, Any, Optional
 from datetime import datetime
@@ -3791,7 +3792,7 @@ Answer with exactly one word: "yes" or "no"."""
             # through this separate file and was never connected to it, so an
             # exhausted OpenAI balance broke every image here with no alert
             # ever firing — confirmed live.
-            if "insufficient_quota" in str(e):
+            if is_out_of_credit(e):
                 from app.services.AIService import _alert_openai_out_of_credit
                 await _alert_openai_out_of_credit(str(e))
             return {"success": False, "error": str(e)}

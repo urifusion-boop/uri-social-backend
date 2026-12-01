@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from app.core.ai_credit import unavailable_message
 from app.jobs import queue
 from app.jobs.worker import JobError
 
@@ -112,7 +113,8 @@ async def read_site_job(db, job: dict, ctx) -> dict:
         fields = await extractor.extract(site)
     except extractor.ExtractionUnavailable as e:
         print(f"[brand_intel] extraction failed for {key}: {e}", flush=True)
-        raise JobError("We read your website but couldn't make sense of it just now. Try again shortly.",
+        raise JobError(await unavailable_message(
+            db, "We read your website but couldn't make sense of it just now. Try again shortly.", error=e),
                        code="ai_unavailable", retry=True)
     fields.update(_deterministic_fields(site, fields))
     logo = await find_logo(site.get("logo_candidates") or [], site["url"])
@@ -150,7 +152,8 @@ async def _read_social_job(db, job: dict, ctx, source: str) -> dict:
         fields = await extractor.extract(site)
     except extractor.ExtractionUnavailable as e:
         print(f"[brand_intel] extraction failed for {source}: {e}", flush=True)
-        raise JobError(f"We read your {name} but couldn't make sense of it just now. Try again shortly.",
+        raise JobError(await unavailable_message(
+            db, f"We read your {name} but couldn't make sense of it just now. Try again shortly.", error=e),
                        code="ai_unavailable", retry=True)
     fields.update(_deterministic_fields(site, fields))
     fields.pop("website", None)

@@ -22,6 +22,7 @@ so the list stays a true picture of what the owner wants now.
 """
 from __future__ import annotations
 
+from app.core.ai_credit import is_out_of_credit
 import json
 import re
 import uuid
@@ -498,7 +499,7 @@ async def instruct(db: AsyncIOMotorDatabase, user_id: str, brand_id: Optional[st
         proposal = await (ask or _ask_model)(text, profile)
     except Exception as e:  # model unavailable or returned garbage
         print(f"[PlaybookInstruct] model call failed: {e}")
-        if "insufficient_quota" in str(e):
+        if is_out_of_credit(e):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(e))
         raise InstructError("Jane couldn't read that just now — please try again in a minute.", status=503)

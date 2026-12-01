@@ -20,6 +20,7 @@ plan_defence.py).
 """
 from __future__ import annotations
 
+from app.core.ai_credit import is_out_of_credit
 import json
 import re
 from typing import Optional
@@ -295,7 +296,7 @@ async def generate_plan_variants(
     except Exception as e:
         print(f"[PlanVariants] generation error: {e}", flush=True)
         # Own independent AsyncOpenAI client — AIService.py's alerting never saw this.
-        if "insufficient_quota" in str(e):
+        if is_out_of_credit(e):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(e))
         raise PlanVariantsUnavailableError(str(e)) from e

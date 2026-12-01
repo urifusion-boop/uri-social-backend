@@ -18,6 +18,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from app.core.ai_credit import unavailable_message
 from app.jobs import queue
 from app.jobs.worker import JobError
 
@@ -247,11 +248,14 @@ async def preview_job(db, job: dict, ctx) -> dict:
         raise JobError("Those ads were deleted.", code="gone")
     last_attempt = int(job.get("attempts", 1)) >= int(job.get("max_attempts", 1))
 
-    async def give_up(change: Optional[dict] = None) -> None:
+    async def give_up(change: Optional[dict] = None, error=None) -> str:
+        # Out of OpenAI credit reads as "paused on our side", not "try again shortly".
+        message = await unavailable_message(db, _UNAVAILABLE, error=error, not_charged=True)
         # Until the last attempt it stays "running": a retry follows.
         if last_attempt:
-            await db[PREVIEWS].update_one({"preview_id": pid}, {"$set": {"status": "failed", "error": _UNAVAILABLE,
+            await db[PREVIEWS].update_one({"preview_id": pid}, {"$set": {"status": "failed", "error": message,
                                                                          **(change or {})}})
+        return message
 
     redo = job["payload"].get("redo_index")
     if redo is not None:
@@ -264,6 +268,7 @@ async def preview_job(db, job: dict, ctx) -> dict:
         angle, style = plan_for(doc, index)
         restyled = bool(style and style != (old.get("vsg01_format_id") or ""))
         await ctx.step(f"redo{index}", f"Making ad {index + 1} again")
+        failure = None
         try:
             made = await _make_one(db, doc, old.get("concept") or angle,
                                    avoid="" if restyled else (old.get("headline") or ""), style=style,
@@ -271,10 +276,10 @@ async def preview_job(db, job: dict, ctx) -> dict:
                                                 if i != index))
         except Exception as e:
             print(f"[ad preview] {pid} redo {index + 1} failed: {e!r}", flush=True)
-            made = None
+            made, failure = None, e
         if not made:
-            await give_up({f"results.{index}.redoing": False})
-            raise JobError(_UNAVAILABLE, code="ai_unavailable", retry=True)
+            message = await give_up({f"results.{index}.redoing": False}, failure)
+            raise JobError(message, code="ai_unavailable", retry=True)
         await _keep(db, doc, *made, index=index)
         await db[PREVIEWS].update_one({"preview_id": pid}, {"$set": {"status": "done", "error": ""}})
         await ctx.step(f"redo{index}", f"Making ad {index + 1} again", "done", made[0].headline)
@@ -284,6 +289,7 @@ async def preview_job(db, job: dict, ctx) -> dict:
     await db[PREVIEWS].update_one({"preview_id": pid}, {"$set": {"status": "running", "error": ""}})
     for i in range(done, doc["count"]):
         await ctx.step(f"ad{i}", f"Making ad {i + 1} of {doc['count']}")
+        failure = None
         try:
             angle, style = plan_for(doc, i)
             made = await _make_one(db, doc, angle, style=style,
@@ -292,10 +298,10 @@ async def preview_job(db, job: dict, ctx) -> dict:
                                                 .get("results") or []))
         except Exception as e:
             print(f"[ad preview] {pid} ad {i + 1} failed: {e!r}", flush=True)
-            made = None
+            made, failure = None, e
         if not made:
-            await give_up()
-            raise JobError(_UNAVAILABLE, code="ai_unavailable", retry=True)
+            message = await give_up(error=failure)
+            raise JobError(message, code="ai_unavailable", retry=True)
         await _keep(db, doc, *made)
         await ctx.step(f"ad{i}", f"Making ad {i + 1} of {doc['count']}", "done", made[0].headline)
     await db[PREVIEWS].update_one({"preview_id": pid}, {"$set": {"status": "done"}})

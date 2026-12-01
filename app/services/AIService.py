@@ -1,3 +1,4 @@
+from app.core.ai_credit import is_out_of_credit
 from openai import OpenAI
 from app.core.config import settings
 from app.domain.models.chat_model import (
@@ -122,7 +123,7 @@ class AIService:
             # this service could never actually report "out of credit" even
             # though it tried to — every failure of either kind came out as the
             # same generic "temporarily unavailable" message.
-            if "insufficient_quota" in error_message:
+            if is_out_of_credit(error_message):
                 print("⚠️ OpenAI quota insufficient - credits exhausted")
                 await _alert_openai_out_of_credit(error_message)
                 return {"error": "AI service is temporarily unavailable due to quota limits. Please contact support."}
@@ -170,7 +171,7 @@ class AIService:
             # See chat_completion's matching comment: insufficient_quota must be
             # checked before the generic RateLimitError/429 branch, since OpenAI
             # raises the same exception class and status for both.
-            if "insufficient_quota" in error_message:
+            if is_out_of_credit(error_message):
                 print("⚠️ OpenAI quota insufficient - credits exhausted")
                 await _alert_openai_out_of_credit(error_message)
                 return {"error": "AI service is temporarily unavailable due to quota limits. Please contact support."}

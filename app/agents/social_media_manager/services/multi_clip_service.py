@@ -5,6 +5,7 @@ Pipeline: Upload clips → probe + quality check → Whisper transcription per c
 """
 from __future__ import annotations
 
+from app.core.ai_credit import is_out_of_credit
 import asyncio
 import base64
 import json
@@ -295,7 +296,7 @@ async def _detect_subject_position(path: str) -> str:
         print(f"[MultiClip] subject position detection error: {e}", flush=True)
         # Own independent OpenAI client, not AIService.py's — see
         # image_content_service.py's _call_dalle_api for why this matters.
-        if "insufficient_quota" in str(e):
+        if is_out_of_credit(e):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(e))
     return "center"
@@ -407,7 +408,7 @@ async def _transcribe_clip(path: str) -> Dict[str, Any]:
         print(f"[MultiClip] transcription error: {e}", flush=True)
         # Own independent OpenAI client, not AIService.py's — see
         # image_content_service.py's _call_dalle_api for why this matters.
-        if "insufficient_quota" in str(e):
+        if is_out_of_credit(e):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(e))
         return {"text": "", "srt": "", "words": []}
@@ -482,7 +483,7 @@ Rules:
         print(f"[MultiClip] order suggestion error: {e}", flush=True)
         # Own independent OpenAI client, not AIService.py's — see
         # image_content_service.py's _call_dalle_api for why this matters.
-        if "insufficient_quota" in str(e):
+        if is_out_of_credit(e):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(e))
         return [c["clip_id"] for c in clips]
@@ -906,7 +907,7 @@ async def _refine_silence_cuts(
         print(f"[MultiClip/refine_cuts] GPT error: {exc} — passing all cuts through", flush=True)
         # Own independent OpenAI client, not AIService.py's — see
         # image_content_service.py's _call_dalle_api for why this matters.
-        if "insufficient_quota" in str(exc):
+        if is_out_of_credit(exc):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(exc))
         return silence_cuts
@@ -999,7 +1000,7 @@ async def _detect_transcript_repetitions(
         print(f"[MultiClip/repeat_pass] error: {exc}", flush=True)
         # Own independent OpenAI client, not AIService.py's — see
         # image_content_service.py's _call_dalle_api for why this matters.
-        if "insufficient_quota" in str(exc):
+        if is_out_of_credit(exc):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(exc))
         return []
@@ -1183,7 +1184,7 @@ async def _run_ai_analysis(clips_ordered: List[Dict], story_type: str) -> Dict:
         print(f"[MultiClip/_run_ai_analysis] GPT error: {exc}", flush=True)
         # Own independent OpenAI client, not AIService.py's — see
         # image_content_service.py's _call_dalle_api for why this matters.
-        if "insufficient_quota" in str(exc):
+        if is_out_of_credit(exc):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(exc))
 
@@ -1543,7 +1544,7 @@ Shot type guide:
         print(f"[MultiClip] vision describe error clip={clip_id}: {e}", flush=True)
         # Own independent OpenAI client, not AIService.py's — see
         # image_content_service.py's _call_dalle_api for why this matters.
-        if "insufficient_quota" in str(e):
+        if is_out_of_credit(e):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(e))
         return {"clip_id": clip_id, "shows": "product footage", "shot_type": "general", "role": "general"}
@@ -1595,7 +1596,7 @@ Return JSON only:
         print(f"[MultiClip] script draft error: {e}", flush=True)
         # Own independent OpenAI client, not AIService.py's — see
         # image_content_service.py's _call_dalle_api for why this matters.
-        if "insufficient_quota" in str(e):
+        if is_out_of_credit(e):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(e))
         return {"draft": "", "lines": []}
