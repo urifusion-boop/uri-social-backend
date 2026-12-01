@@ -21,6 +21,7 @@ auto-reply is URI speaking for the business to a real customer with nobody check
 """
 from __future__ import annotations
 
+from app.core.ai_credit import is_out_of_credit
 import asyncio
 import json
 import re
@@ -151,7 +152,7 @@ async def openai_json(system: str, user: str) -> dict:
             timeout=20,
         )
     except Exception as e:
-        if "insufficient_quota" in str(e):
+        if is_out_of_credit(e):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(e))
         raise

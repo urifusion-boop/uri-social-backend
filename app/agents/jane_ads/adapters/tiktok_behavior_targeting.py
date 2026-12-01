@@ -22,6 +22,7 @@ None of it is allowed to cost a launch. Every lookup that fails or finds nothing
 caller retries the ad group without these fields if TikTok rejects them. The RESPONSE shapes of the lookups are not in
 the SDK, so they are read loosely (any {id, name} entries, however nested).
 """
+from app.core.ai_credit import is_out_of_credit
 import json
 import re
 from dataclasses import dataclass, field
@@ -179,7 +180,7 @@ async def _choose_categories(names: list[str], scoped: list[dict], limit: int) -
         picked = [str(i) for i in (data.get("ids") or [])]
     except Exception as e:
         print(f"[TikTokAdsAdapter] category choice failed: {e}", flush=True)
-        if "insufficient_quota" in str(e):
+        if is_out_of_credit(e):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(e))
         return []

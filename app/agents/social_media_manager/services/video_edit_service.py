@@ -1,3 +1,4 @@
+from app.core.ai_credit import is_out_of_credit
 import asyncio
 import glob
 import json
@@ -468,7 +469,7 @@ class VideoEditService:
             # Sync method (no event loop of its own to await on) — fire-and-forget
             # onto whatever loop is running the request, never raising if there
             # isn't one (e.g. called from a plain thread/CLI context).
-            if "insufficient_quota" in str(e):
+            if is_out_of_credit(e):
                 try:
                     import asyncio
                     from app.services.AIService import _alert_openai_out_of_credit

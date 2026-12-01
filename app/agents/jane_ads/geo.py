@@ -19,6 +19,7 @@ unit-testable now; the LLM proposer and Google geocoder are the production impls
 """
 from __future__ import annotations
 
+from app.core.ai_credit import is_out_of_credit
 import json
 import os
 import re
@@ -163,7 +164,7 @@ class LLMPinProposer(PinProposer):
             print(f"[Geo] LLM proposer error: {e}", flush=True)
             # This proposer's one and only OpenAI call — its own independent
             # AsyncOpenAI client, so AIService.py's alerting never saw it.
-            if "insufficient_quota" in str(e):
+            if is_out_of_credit(e):
                 from app.services.AIService import _alert_openai_out_of_credit
                 await _alert_openai_out_of_credit(str(e))
             return []
