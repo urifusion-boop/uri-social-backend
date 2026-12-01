@@ -9,6 +9,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
+from app.core.primary_db import primary
 from app.dependencies import get_active_brand_context, get_db_dependency
 
 from . import ai_tools, alerts, availability, events, importer, items, reports, reservations, schedule, stock
@@ -20,12 +21,16 @@ from .models import (
 router = APIRouter(prefix="/catalog", tags=["Catalog & Availability"])
 
 
+def _db(db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> AsyncIOMotorDatabase:
+    return primary(db)
+
+
 class Ctx(dict):
     pass
 
 
 async def _ctx(brand_ctx: dict = Depends(get_active_brand_context),
-               db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> Ctx:
+               db: AsyncIOMotorDatabase = Depends(_db)) -> Ctx:
     await ensure_indexes(db)
     role = "owner"
     if brand_ctx.get("agency_id"):
@@ -71,7 +76,7 @@ async def upload_image(body: dict = Body(...), ctx: Ctx = Depends(_ctx)) -> dict
 
 @router.post("/items", status_code=201)
 async def create_item(body: dict = Body(...), ctx: Ctx = Depends(_ctx),
-                      db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                      db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     _manager(ctx)
     try:
         doc = await items.create_item(db, ctx["business_id"], body, ctx["user_id"])
@@ -83,13 +88,13 @@ async def create_item(body: dict = Body(...), ctx: Ctx = Depends(_ctx),
 @router.get("/items")
 async def list_items(q: str = "", status: str = "", item_type: str = "", category: str = "",
                      limit: int = Query(50, le=200), skip: int = 0, ctx: Ctx = Depends(_ctx),
-                     db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                     db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     return await items.list_items(db, ctx["business_id"], q, status, item_type, category, limit, skip,
                                   items.view_for(ctx["role"]))
 
 
 @router.get("/items/{item_id}")
-async def get_item(item_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+async def get_item(item_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     try:
         return await items.detail(db, ctx["business_id"], item_id, items.view_for(ctx["role"]))
     except CatalogError as e:
@@ -98,7 +103,7 @@ async def get_item(item_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatab
 
 @router.patch("/items/{item_id}")
 async def update_item(item_id: str, body: dict = Body(...), ctx: Ctx = Depends(_ctx),
-                      db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                      db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     _manager(ctx)
     try:
         await items.update_item(db, ctx["business_id"], item_id, body, ctx["user_id"])
@@ -108,9 +113,13 @@ async def update_item(item_id: str, body: dict = Body(...), ctx: Ctx = Depends(_
 
 
 @router.delete("/items/{item_id}")
-async def archive_item(item_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+async def archive_item(item_id: str, permanent: bool = False, ctx: Ctx = Depends(_ctx),
+                       db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     _manager(ctx)
     try:
+        if permanent:
+            await items.delete_item(db, ctx["business_id"], item_id, ctx["user_id"])
+            return {"deleted": True}
         return _ser(await items.archive_item(db, ctx["business_id"], item_id, ctx["user_id"]))
     except CatalogError as e:
         _fail(e)
@@ -118,7 +127,7 @@ async def archive_item(item_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorD
 
 @router.post("/items/{item_id}/variants", status_code=201)
 async def create_variant(item_id: str, body: dict = Body(...), ctx: Ctx = Depends(_ctx),
-                         db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                         db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     _manager(ctx)
     try:
         return _ser(await items.create_variant(db, ctx["business_id"], item_id, body, ctx["user_id"]))
@@ -128,7 +137,7 @@ async def create_variant(item_id: str, body: dict = Body(...), ctx: Ctx = Depend
 
 @router.patch("/items/{item_id}/variants/{variant_id}")
 async def update_variant(item_id: str, variant_id: str, body: dict = Body(...), ctx: Ctx = Depends(_ctx),
-                         db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                         db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     _manager(ctx)
     try:
         return _ser(await items.update_variant(db, ctx["business_id"], item_id, variant_id, body, ctx["user_id"]))
@@ -138,7 +147,7 @@ async def update_variant(item_id: str, variant_id: str, body: dict = Body(...), 
 
 @router.post("/items/{item_id}/manual-availability")
 async def manual_availability(item_id: str, body: dict = Body(...), ctx: Ctx = Depends(_ctx),
-                              db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                              db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     _manager(ctx)
     try:
         return _ser(await items.set_manual_availability(db, ctx["business_id"], item_id, bool(body.get("available")),
@@ -149,7 +158,7 @@ async def manual_availability(item_id: str, body: dict = Body(...), ctx: Ctx = D
 
 @router.post("/items/{item_id}/sync")
 async def external_sync(item_id: str, body: dict = Body(...), ctx: Ctx = Depends(_ctx),
-                        db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                        db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     """What a provider integration reports; marks the item as externally sourced with the sync time."""
     _manager(ctx)
     try:
@@ -165,7 +174,7 @@ async def external_sync(item_id: str, body: dict = Body(...), ctx: Ctx = Depends
 
 @router.post("/items/{item_id}/slots", status_code=201)
 async def create_slot(item_id: str, body: dict = Body(...), ctx: Ctx = Depends(_ctx),
-                      db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                      db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     _manager(ctx)
     try:
         item = await items.get_item(db, ctx["business_id"], item_id)
@@ -186,7 +195,7 @@ async def create_slot(item_id: str, body: dict = Body(...), ctx: Ctx = Depends(_
 
 @router.patch("/slots/{slot_id}")
 async def update_slot(slot_id: str, body: dict = Body(...), ctx: Ctx = Depends(_ctx),
-                      db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                      db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     _manager(ctx)
     slot = await db[SLOTS].find_one({"_id": slot_id, "business_id": ctx["business_id"]})
     if not slot:
@@ -215,7 +224,7 @@ async def update_slot(slot_id: str, body: dict = Body(...), ctx: Ctx = Depends(_
 @router.get("/availability/check")
 async def check(item_id: str, variant_id: Optional[str] = None, quantity: int = 1, start_at: Optional[str] = None,
                 end_at: Optional[str] = None, ctx: Ctx = Depends(_ctx),
-                db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     try:
         await reservations.expire_due(db, ctx["business_id"], item_id=item_id)
         return await availability.check(db, ctx["business_id"], item_id, variant_id, quantity, start_at, end_at)
@@ -225,7 +234,7 @@ async def check(item_id: str, variant_id: Optional[str] = None, quantity: int = 
 
 @router.get("/availability/calendar")
 async def calendar(item_id: str, start: Optional[str] = None, end: Optional[str] = None, quantity: int = 1,
-                   ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                   ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     """Dates and times that can be booked, for capacity and appointment items."""
     try:
         item = await items.get_item(db, ctx["business_id"], item_id)
@@ -245,7 +254,7 @@ async def calendar(item_id: str, start: Optional[str] = None, end: Optional[str]
 
 @router.post("/inventory/adjustments", status_code=201)
 async def adjust_stock(body: dict = Body(...), ctx: Ctx = Depends(_ctx),
-                       db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                       db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     _manager(ctx)
     biz, actor = ctx["business_id"], ctx["user_id"]
     try:
@@ -282,7 +291,7 @@ async def adjust_stock(body: dict = Body(...), ctx: Ctx = Depends(_ctx),
 
 @router.get("/inventory/movements")
 async def movements(item_id: str = "", variant_id: str = "", limit: int = Query(100, le=500), skip: int = 0,
-                    ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                    ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     flt: dict[str, Any] = {"business_id": ctx["business_id"]}
     if item_id:
         flt["item_id"] = item_id
@@ -297,7 +306,7 @@ async def movements(item_id: str = "", variant_id: str = "", limit: int = Query(
 
 @router.get("/inventory/reconcile")
 async def reconcile(item_id: str, variant_id: Optional[str] = None, ctx: Ctx = Depends(_ctx),
-                    db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                    db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     _manager(ctx)
     return await stock.reconcile(db, ctx["business_id"], item_id, variant_id)
 
@@ -306,7 +315,7 @@ async def reconcile(item_id: str, variant_id: Optional[str] = None, ctx: Ctx = D
 
 @router.post("/reservations", status_code=201)
 async def reserve(body: dict = Body(...), ctx: Ctx = Depends(_ctx),
-                  db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                  db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     try:
         res = await reservations.reserve(
             db, ctx["business_id"], body.get("item_id", ""), body.get("quantity", 1), body.get("variant_id") or None,
@@ -320,7 +329,7 @@ async def reserve(body: dict = Body(...), ctx: Ctx = Depends(_ctx),
 @router.get("/reservations")
 async def list_reservations(status: str = "", item_id: str = "", order_id: str = "", limit: int = Query(100, le=200),
                             skip: int = 0, ctx: Ctx = Depends(_ctx),
-                            db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                            db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     await reservations.expire_due(db, ctx["business_id"])
     out = await reservations.list_reservations(db, ctx["business_id"], status, item_id, order_id, limit, skip)
     names = {i["_id"]: i["name"] for i in await db["catalog_items"].find(
@@ -331,7 +340,7 @@ async def list_reservations(status: str = "", item_id: str = "", order_id: str =
 
 @router.get("/reservations/{reservation_id}")
 async def get_reservation(reservation_id: str, ctx: Ctx = Depends(_ctx),
-                          db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                          db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     try:
         return _ser(await reservations.get_reservation(db, ctx["business_id"], reservation_id))
     except CatalogError as e:
@@ -340,7 +349,7 @@ async def get_reservation(reservation_id: str, ctx: Ctx = Depends(_ctx),
 
 @router.post("/reservations/{reservation_id}/extend")
 async def extend(reservation_id: str, body: dict = Body(...), ctx: Ctx = Depends(_ctx),
-                 db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                 db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     try:
         return _ser(await reservations.extend(db, ctx["business_id"], reservation_id, body.get("minutes"), ctx["user_id"]))
     except CatalogError as e:
@@ -349,7 +358,7 @@ async def extend(reservation_id: str, body: dict = Body(...), ctx: Ctx = Depends
 
 @router.post("/reservations/{reservation_id}/release")
 async def release(reservation_id: str, body: dict = Body(default={}), ctx: Ctx = Depends(_ctx),
-                  db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                  db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     try:
         return _ser(await reservations.release(db, ctx["business_id"], reservation_id, str(body.get("reason") or ""), ctx["user_id"]))
     except CatalogError as e:
@@ -358,7 +367,7 @@ async def release(reservation_id: str, body: dict = Body(default={}), ctx: Ctx =
 
 def _transition(name: str):
     async def handler(reservation_id: str, body: dict = Body(default={}), ctx: Ctx = Depends(_ctx),
-                      db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                      db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
         _manager(ctx)
         biz, actor = ctx["business_id"], ctx["user_id"]
         try:
@@ -384,19 +393,19 @@ for _name, _path in (("confirm", "confirm"), ("approve", "approve"), ("decline",
 # ── alerts, reports, events, import and export ───────────────────────────────
 
 @router.get("/alerts")
-async def get_alerts(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+async def get_alerts(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     await reservations.expire_due(db, ctx["business_id"])
     return {"alerts": await alerts.compute_alerts(db, ctx["business_id"])}
 
 
 @router.get("/reports/summary")
-async def report(days: int = 30, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+async def report(days: int = 30, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     return await reports.summary(db, ctx["business_id"], days)
 
 
 @router.get("/events")
 async def list_events(limit: int = Query(50, le=200), ctx: Ctx = Depends(_ctx),
-                      db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                      db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     _manager(ctx)
     rows = await db[EVENTS].find({"business_id": ctx["business_id"]}).sort("created_at", -1).limit(limit).to_list(limit)
     return {"events": [{k: (iso(v) if hasattr(v, "isoformat") else v) for k, v in r.items() if k != "dedupe_key"}
@@ -404,7 +413,7 @@ async def list_events(limit: int = Query(50, le=200), ctx: Ctx = Depends(_ctx),
 
 
 @router.get("/export")
-async def export_catalog(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> Response:
+async def export_catalog(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> Response:
     _manager(ctx)
     return Response(content=await importer.export_csv(db, ctx["business_id"]), media_type="text/csv",
                     headers={"Content-Disposition": "attachment; filename=products-and-services.csv"})
@@ -412,7 +421,7 @@ async def export_catalog(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = De
 
 @router.post("/import")
 async def import_catalog(body: dict = Body(...), ctx: Ctx = Depends(_ctx),
-                         db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                         db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     _manager(ctx)
     text = str(body.get("csv") or "")
     if not text.strip():
@@ -426,12 +435,12 @@ async def import_catalog(body: dict = Body(...), ctx: Ctx = Depends(_ctx),
 # ── the AI sales agent's tools ───────────────────────────────────────────────
 
 @router.get("/ai/search")
-async def ai_search(q: str, limit: int = 5, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+async def ai_search(q: str, limit: int = 5, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     return {"items": await ai_tools.ai_search(db, ctx["business_id"], q, limit)}
 
 
 @router.get("/ai/items/{item_id}")
-async def ai_item(item_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+async def ai_item(item_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     try:
         return await ai_tools.ai_details(db, ctx["business_id"], item_id)
     except CatalogError as e:
@@ -441,7 +450,7 @@ async def ai_item(item_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDataba
 @router.get("/ai/check")
 async def ai_check(item_id: str, variant_id: Optional[str] = None, quantity: int = 1, start_at: Optional[str] = None,
                    end_at: Optional[str] = None, ctx: Ctx = Depends(_ctx),
-                   db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                   db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     try:
         return await ai_tools.ai_check(db, ctx["business_id"], item_id, variant_id, quantity, start_at, end_at)
     except CatalogError as e:
@@ -449,7 +458,7 @@ async def ai_check(item_id: str, variant_id: Optional[str] = None, quantity: int
 
 
 @router.post("/ai/compare")
-async def ai_compare(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+async def ai_compare(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     try:
         return {"items": await ai_tools.ai_compare(db, ctx["business_id"], list(body.get("item_ids") or []))}
     except CatalogError as e:
@@ -457,7 +466,7 @@ async def ai_compare(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: Async
 
 
 @router.get("/ai/alternatives/{item_id}")
-async def ai_alternatives(item_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+async def ai_alternatives(item_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     try:
         return {"items": await ai_tools.ai_alternatives(db, ctx["business_id"], item_id)}
     except CatalogError as e:
@@ -466,7 +475,7 @@ async def ai_alternatives(item_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMot
 
 @router.post("/ai/draft-orders", status_code=201)
 async def ai_draft_order(body: dict = Body(...), ctx: Ctx = Depends(_ctx),
-                         db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                         db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     try:
         return _ser(await ai_tools.create_draft_order(db, ctx["business_id"], list(body.get("lines") or []),
                                                       body.get("customer") or {}))
@@ -476,7 +485,7 @@ async def ai_draft_order(body: dict = Body(...), ctx: Ctx = Depends(_ctx),
 
 @router.post("/ai/draft-orders/{draft_id}/reserve")
 async def ai_reserve(draft_id: str, body: dict = Body(...), ctx: Ctx = Depends(_ctx),
-                     db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+                     db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     try:
         return _ser(await ai_tools.reserve_draft_order(db, ctx["business_id"], draft_id, body.get("customer_confirmed")))
     except CatalogError as e:
@@ -484,7 +493,7 @@ async def ai_reserve(draft_id: str, body: dict = Body(...), ctx: Ctx = Depends(_
 
 
 @router.post("/ai/draft-orders/{draft_id}/release")
-async def ai_release(draft_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+async def ai_release(draft_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     try:
         return _ser(await ai_tools.release_draft_order(db, ctx["business_id"], draft_id))
     except CatalogError as e:
