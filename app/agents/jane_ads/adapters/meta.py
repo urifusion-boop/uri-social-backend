@@ -994,13 +994,70 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                                      params={"fields": "source", "access_token": token})).json()
             return data.get("source") or ""
 
+    async def _post_picture_url(self, plan, post: dict) -> str:
+        """The post's picture as Meta serves it right now ("" if it can't be read)."""
+        token = await self._page_token(plan.page_id)
+        if not token:
+            return ""
+        post_id = str(post.get("post_id") or "")
+        async with httpx.AsyncClient(timeout=20) as client:
+            if post.get("platform") == "instagram":
+                data = (await client.get(f"{self._graph_base}/{post_id}",
+                                         params={"fields": "media_type,media_url,thumbnail_url,"
+                                                           "children{media_type,media_url}",
+                                                 "access_token": token})).json()
+                if data.get("media_type") == "CAROUSEL_ALBUM":
+                    first = next((c for c in (data.get("children") or {}).get("data") or []
+                                  if c.get("media_type") == "IMAGE"), {})
+                    return first.get("media_url") or ""
+                return data.get("media_url") or data.get("thumbnail_url") or ""
+            story_id = post_id if "_" in post_id else f"{plan.page_id}_{post_id}"
+            data = (await client.get(f"{self._graph_base}/{story_id}",
+                                     params={"fields": "full_picture", "access_token": token})).json()
+            return data.get("full_picture") or ""
+
+    async def _post_picture_copy(self, plan, ad_creative) -> str:
+        """The post's picture copied onto our own storage, for a new ad to run on.
+
+        Fetched fresh from Meta first (the link saved with the plan may have expired by
+        launch time), then the saved link. Raises rather than launch an ad with no
+        picture."""
+        from app.utils.s3_upload import upload_bytes
+
+        candidates = []
+        try:
+            candidates.append(await self._post_picture_url(plan, ad_creative.existing_post or {}))
+        except Exception as e:
+            print(f"[MetaAds] couldn't read the post's current picture: {e}", flush=True)
+        candidates.append(ad_creative.image_url or "")
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+            for url in filter(None, candidates):
+                try:
+                    resp = await client.get(url)
+                except Exception as e:
+                    print(f"[MetaAds] post picture download failed: {e}", flush=True)
+                    continue
+                kind = resp.headers.get("content-type", "")
+                if resp.status_code == 200 and resp.content and kind.startswith("image/"):
+                    return await upload_bytes(resp.content, folder="jane-ads/existing-posts")
+                print(f"[MetaAds] post picture not usable (HTTP {resp.status_code}, {kind!r})",
+                      flush=True)
+        raise ValueError("Meta wouldn't run this post as it is, and its picture couldn't be "
+                         "fetched to run it as a new ad. Choose another post, or upload the "
+                         "picture instead.")
+
     async def _new_ad_from_post(self, plan, ad_creative):
         """The same post as a new ad: its own picture or video and its caption, nothing
         rewritten, so it can carry the campaign's button and goal. Returns the creative and,
         for a video, its uploaded video id and thumbnail."""
         fresh = ad_creative.model_copy(update={"existing_post": None})
         if not ad_creative.is_video:
-            return fresh, None, None
+            # The post's picture is a signed Instagram/Facebook CDN link that expires.
+            # Handed to Meta as the ad's picture, it came out as an ad with the caption
+            # and no image at all (live-reported 2026-11-30). A copy on our own storage
+            # is what every other ad runs on.
+            picture = await self._post_picture_copy(plan, ad_creative)
+            return fresh.model_copy(update={"image_url": picture}), None, None
         video_url = await self._post_video_url(plan, ad_creative.existing_post or {})
         if not video_url:
             raise ValueError(
