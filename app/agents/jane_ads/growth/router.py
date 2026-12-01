@@ -10,6 +10,7 @@ from typing import Optional
 from fastapi import APIRouter, Body, Depends, HTTPException
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
+from app.core.ai_credit import unavailable_message
 from app.dependencies import get_active_brand_context, get_db_dependency
 
 
@@ -463,7 +464,8 @@ async def make_variation(campaign_id: str, payload: dict = Body(...),
         destination_type=r.get("destination_type") or "whatsapp",
         destination_cta=r.get("destination_cta") or "")
     if not ad.image_url:
-        raise HTTPException(status_code=503, detail="We couldn't make that ad just now. Please try again.")
+        raise HTTPException(status_code=503, detail=await unavailable_message(
+            db, "We couldn't make that ad just now. Please try again.", not_charged=True))
     if any(v.severity == Severity.BLOCK for v in review_ad_creative(ad.headline, ad.primary_text).violations):
         raise HTTPException(status_code=400, detail="That version didn't pass the ad policy check. Please try again.")
     try:

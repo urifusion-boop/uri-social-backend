@@ -16,6 +16,7 @@ deterministic decision engine for a hypothetical change and diff the real result
 """
 from __future__ import annotations
 
+from app.core.ai_credit import is_out_of_credit
 import json
 from typing import Literal, Optional
 
@@ -108,7 +109,7 @@ async def classify_followup(message: str, current_budget_ngn: Optional[float] = 
     except Exception as e:
         print(f"[PlanDefence] classify error: {e}", flush=True)
         # Own independent AsyncOpenAI client — AIService.py's alerting never saw this.
-        if "insufficient_quota" in str(e):
+        if is_out_of_credit(e):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(e))
         return FollowupIntent(kind="new_campaign")
@@ -217,7 +218,7 @@ async def explain_plan(
     except Exception as e:
         print(f"[PlanDefence] explain error: {e}", flush=True)
         # Own independent AsyncOpenAI client — AIService.py's alerting never saw this.
-        if "insufficient_quota" in str(e):
+        if is_out_of_credit(e):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(e))
         raise NlUnavailableError(str(e)) from e

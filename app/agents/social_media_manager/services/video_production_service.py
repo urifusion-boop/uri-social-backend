@@ -4,6 +4,7 @@ Pipeline: Upload → FFmpeg audio cleanup → Reap transcription → GPT-4o edit
 """
 from __future__ import annotations
 
+from app.core.ai_credit import is_out_of_credit
 import asyncio
 import json
 import os
@@ -396,7 +397,7 @@ async def _generate_hook_text(transcript: str) -> Optional[str]:
         # Fails soft by design (see docstring) — but a soft failure from an
         # exhausted OpenAI balance still deserves the same admin alert every
         # other quota exhaustion triggers, not silent degradation.
-        if "insufficient_quota" in str(exc):
+        if is_out_of_credit(exc):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(exc))
         return None
@@ -548,7 +549,7 @@ async def _generate_broll_image(image_prompt: str) -> Optional[str]:
         return cdn
     except Exception as e:
         print(f"[B-roll:gen] error: {e}", flush=True)
-        if "insufficient_quota" in str(e):
+        if is_out_of_credit(e):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(e))
         return None
@@ -2406,7 +2407,7 @@ async def run_production_job(
         # The job's own last-resort handler — covers analyze_content()'s OpenAI
         # call above, which has no try/except of its own (only around the JSON
         # parse that follows a successful call).
-        if "insufficient_quota" in str(exc):
+        if is_out_of_credit(exc):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(exc))
         await db.video_production_jobs.update_one(

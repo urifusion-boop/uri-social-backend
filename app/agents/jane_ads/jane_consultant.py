@@ -16,6 +16,7 @@ new strategic fields (geo_mode/geo_areas) when the consultant has populated them
 """
 from __future__ import annotations
 
+from app.core.ai_credit import is_out_of_credit
 import json
 import re
 from typing import Optional
@@ -491,7 +492,7 @@ async def consult(message: str, business_name: str = "", category: str = "",
     except Exception as e:
         print(f"[Consultant] error: {e}", flush=True)
         # Own independent AsyncOpenAI client — AIService.py's alerting never saw this.
-        if "insufficient_quota" in str(e):
+        if is_out_of_credit(e):
             from app.services.AIService import _alert_openai_out_of_credit
             await _alert_openai_out_of_credit(str(e))
         raise NlUnavailableError(str(e)) from e

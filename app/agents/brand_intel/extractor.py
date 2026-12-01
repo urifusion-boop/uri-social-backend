@@ -8,6 +8,7 @@ invent it; prices, testimonials and numbers must be copied from the site, never 
 """
 from __future__ import annotations
 
+from app.core.ai_credit import is_out_of_credit
 import json
 from typing import Any
 
@@ -115,7 +116,7 @@ async def extract(site: dict) -> dict[str, dict[str, Any]]:
                 continue
             raise ExtractionUnavailable(str(e))
         except Exception as e:
-            if "insufficient_quota" in str(e):
+            if is_out_of_credit(e):
                 from app.services.AIService import _alert_openai_out_of_credit
                 await _alert_openai_out_of_credit(str(e))
             raise ExtractionUnavailable(str(e))

@@ -8,6 +8,7 @@ search found it on, loads and actually mentions it. Owners see only businesses t
 """
 from __future__ import annotations
 
+from app.core.ai_credit import is_out_of_credit
 import asyncio
 import json
 import re
@@ -102,7 +103,7 @@ async def search(brief: dict, exclude: list[str]) -> list[dict]:
                     break
                 continue  # this search tool name isn't supported: try the other
             except Exception as e:
-                if "insufficient_quota" in str(e):
+                if is_out_of_credit(e):
                     from app.services.AIService import _alert_openai_out_of_credit
                     await _alert_openai_out_of_credit(str(e))
                 raise DiscoveryUnavailable(str(e))

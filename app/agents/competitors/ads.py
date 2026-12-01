@@ -21,6 +21,7 @@ from typing import Any, Optional
 
 import openai
 
+from app.core.ai_credit import unavailable_message
 from app.core.config import settings
 from app.jobs import queue
 from app.jobs.worker import JobError
@@ -238,11 +239,12 @@ async def analysis_job(db, job: dict, ctx) -> dict:
         raise JobError("Jane couldn't read that picture. Try a clearer screenshot.", code="unreadable")
     except Exception as e:
         print(f"[competitor ads] analysis failed for {ad_id}: {e!r}", flush=True)
+        paused = await unavailable_message(db, "", error=e)
         if job.get("attempts", 1) >= job.get("max_attempts", 1):
             await db[ADS].update_one({"ad_id": ad_id}, {"$set": {"status": "failed",
-                                                                 "error": "Jane couldn't read this ad just now."}})
-        raise JobError("Jane couldn't read this ad just now. She'll try again shortly.", code="ai_unavailable",
-                       retry=True)
+                                                                 "error": paused or "Jane couldn't read this ad just now."}})
+        raise JobError(paused or "Jane couldn't read this ad just now. She'll try again shortly.",
+                       code="ai_unavailable", retry=True)
     await db[ADS].update_one({"ad_id": ad_id}, {"$set": {"status": "ready", "analysis": analysis, "error": ""}})
     await ctx.step("read", "Reading the ad", "done", ANGLE_LABELS[analysis["angle"]])
     return {"ad_id": ad_id}
@@ -413,11 +415,13 @@ async def recreate_job(db, job: dict, ctx) -> dict:
                 destination_type=look["destination_type"], destination_cta=look["destination_cta"])
         except Exception as e:
             print(f"[recreate] {rid} version {i + 1} failed: {e}", flush=True)
-            await _give_up(unavailable)
-            raise JobError(unavailable, code="ai_unavailable", retry=True)
+            message = await unavailable_message(db, unavailable, error=e, not_charged=True)
+            await _give_up(message)
+            raise JobError(message, code="ai_unavailable", retry=True)
         if not ad.image_url:
-            await _give_up(unavailable)
-            raise JobError(unavailable, code="ai_unavailable", retry=True)
+            message = await unavailable_message(db, unavailable, not_charged=True)
+            await _give_up(message)
+            raise JobError(message, code="ai_unavailable", retry=True)
         result = {"image_url": ad.image_url, "headline": ad.headline, "primary_text": ad.primary_text, "angle": a}
         result["draft_id"] = await _save_draft(db, rec, result)
         await db[RECREATIONS].update_one({"recreation_id": rid}, {"$push": {"results": result}})
@@ -577,9 +581,10 @@ async def _redo_one(db, rec: dict, index: int, ctx) -> dict:
         user_id=rec["user_id"], db=db, brand_id=rec["brand_id"], city=profile.get("customer_location") or "",
         image_layout=layout, destination_type=look["destination_type"], destination_cta=look["destination_cta"])
     if not ad.image_url:
+        message = await unavailable_message(db, "Jane couldn't make that one again just now.", not_charged=True)
         await db[RECREATIONS].update_one({"recreation_id": rid}, {"$set": {"status": "done", f"results.{index}.redoing": False,
-                                                                           "error": "Jane couldn't make that one again just now."}})
-        raise JobError("Jane couldn't make that one again just now.", code="ai_unavailable", retry=True)
+                                                                           "error": message}})
+        raise JobError(message, code="ai_unavailable", retry=True)
     new = {"image_url": ad.image_url, "headline": ad.headline, "primary_text": ad.primary_text, "angle": angle,
            "draft_id": old.get("draft_id", "")}
     if new["draft_id"]:
