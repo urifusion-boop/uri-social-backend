@@ -159,6 +159,9 @@ class SubscriptionTier(BaseModel):
     price_usd_3months: Optional[int] = Field(default=None, description="3-month price with 5% discount in USD")
     price_usd_6months: Optional[int] = Field(default=None, description="6-month price with 5% discount in USD")
     price_usd_12months: Optional[int] = Field(default=None, description="12-month price with 5% discount in USD")
+    # Custom credits only: one credit in USD (live rate + premium); a purchase costs
+    # ceil(quantity × this) whole dollars (app/services/fx_rate.usd_total).
+    price_usd_per_credit: Optional[float] = Field(default=None, description="Custom plan: one credit in USD")
 
     # Legacy fields for backward compatibility
     price_ngn: int = Field(..., description="Alias for price_ngn_monthly (backward compatibility)")
@@ -383,11 +386,13 @@ class PurchaseCustomCreditsRequest(BaseModel):
     Credits are added as bonus_credits (never expire) once payment verifies.
     """
     quantity: int = Field(..., ge=1, le=1000, description="Number of credits to purchase (1-1000)")
+    currency: Literal["NGN", "USD"] = Field(default="NGN", description="NGN or USD")
 
     class Config:
         schema_extra = {
             "example": {
-                "quantity": 10
+                "quantity": 10,
+                "currency": "NGN"
             }
         }
 

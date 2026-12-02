@@ -40,8 +40,8 @@ class PaymentService:
     """
 
     # Fixed price for the "buy N custom credits" flow — a one-off bonus-credit
-    # top-up, separate from the subscription tiers. NGN only (no USD pricing
-    # requested for this flow).
+    # top-up, separate from the subscription tiers. In dollars it's the live
+    # equivalent (custom_credit_usd_amount).
     # The Starter plan's rate (see SubscriptionService.CUSTOM_PRICE_PER_CREDIT), never a separate number.
     from app.services.SubscriptionService import SubscriptionService as _Sub
     CUSTOM_CREDIT_PRICE_NGN = _Sub.CUSTOM_PRICE_PER_CREDIT
@@ -252,11 +252,13 @@ class PaymentService:
         self,
         user_id: str,
         user_email: str,
-        quantity: int
+        quantity: int,
+        currency: str = "NGN",
     ) -> InitializePaymentResponse:
         """
         Initialize a SQUAD checkout for an arbitrary quantity of bonus credits
-        at a fixed price (CUSTOM_CREDIT_PRICE_NGN per credit). NGN only.
+        at a fixed price (CUSTOM_CREDIT_PRICE_NGN per credit), or in USD at the
+        live equivalent the billing page shows (custom_credit_usd_amount).
 
         Unlike initialize_payment (subscription tiers), this isn't tied to a
         tier/billing_cycle — it's a one-off top-up that adds `quantity`
@@ -268,9 +270,13 @@ class PaymentService:
         if quantity < 1:
             raise ValueError("quantity must be at least 1")
 
-        amount = quantity * self.CUSTOM_CREDIT_PRICE_NGN
-        currency = "NGN"
-        print(f"💰 Custom credit purchase: {quantity} credits × ₦{self.CUSTOM_CREDIT_PRICE_NGN} = ₦{amount:,} (user={user_id})")
+        if currency == "USD":
+            amount = await self.custom_credit_usd_amount(quantity)
+            print(f"💰 Custom credit purchase: {quantity} credits = ${amount:,} USD (user={user_id})")
+        else:
+            currency = "NGN"
+            amount = quantity * self.CUSTOM_CREDIT_PRICE_NGN
+            print(f"💰 Custom credit purchase: {quantity} credits × ₦{self.CUSTOM_CREDIT_PRICE_NGN} = ₦{amount:,} (user={user_id})")
 
         # Generate unique transaction reference (CREDITS-prefixed so it's
         # visually distinguishable from subscription refs in payment history/logs)
@@ -345,6 +351,15 @@ class PaymentService:
         except httpx.RequestError as e:
             await self._mark_payment_failed(transaction_ref, {"error": str(e)})
             raise Exception(f"Payment gateway connection failed: {str(e)}")
+
+    async def custom_credit_usd_amount(self, quantity: int) -> int:
+        """What `quantity` custom credits cost in whole dollars: the same per-credit dollar price the
+        billing page gets on the custom plan, so the checkout charges exactly what the button said."""
+        from app.services import fx_rate
+        tier = await subscription_service.get_tier_by_id("custom")
+        per_credit = (tier.price_usd_per_credit if tier else None) or fx_rate.usd_per_credit(
+            self.CUSTOM_CREDIT_PRICE_NGN, await fx_rate.usd_rate(self.db))
+        return fx_rate.usd_total(quantity, per_credit)
 
     async def initialize_onebox_payment(
         self, user_id: str, user_email: str, workspace_id: str, plan: dict
