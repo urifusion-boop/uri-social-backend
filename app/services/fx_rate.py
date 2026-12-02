@@ -31,6 +31,11 @@ PAIR = "USD_NGN"
 SOURCE = "open.er-api.com"
 SOURCE_URL = "https://open.er-api.com/v6/latest/USD"
 
+# Free market feeds track the official rate (₦1,367 on 2026-12-02; CBN ₦1,381), while a dollar in
+# Nigeria actually costs more (parallel market ₦1,455–1,477 the same day). Prices use the feed's
+# reading plus this margin, so the rate is always above the official one. Stored readings stay as the
+# feed gave them; the margin is applied only when prices are worked out.
+RATE_MARGIN = 0.07
 DEFAULT_NGN_PER_USD = 1550.0  # only before the first successful reading (Jane Ads uses the same figure)
 REFRESH_AFTER = timedelta(hours=24)
 RETRY_AFTER = timedelta(hours=1)  # after a failed or refused reading
@@ -104,7 +109,8 @@ async def refresh(db, now: Optional[datetime] = None) -> dict:
 
 
 async def usd_rate(db, now: Optional[datetime] = None) -> float:
-    """The naira-per-dollar rate dollar prices use, refreshed at most once a day. Never raises."""
+    """The naira-per-dollar rate dollar prices use (the feed's reading plus RATE_MARGIN), refreshed at
+    most once a day. Never raises."""
     now = now or datetime.utcnow()
     try:
         doc = await db[COLLECTION].find_one({"pair": PAIR}) or {}
@@ -118,7 +124,8 @@ async def usd_rate(db, now: Optional[datetime] = None) -> float:
                     doc = await refresh(db, now)
                 else:
                     doc = fresh
-        return float(doc.get("applied_rate") or DEFAULT_NGN_PER_USD)
+        applied = doc.get("applied_rate")
+        return round(float(applied) * (1 + RATE_MARGIN), 2) if applied else DEFAULT_NGN_PER_USD
     except Exception as e:  # noqa: BLE001 — a price page never fails over the rate
         print(f"[fx_rate] using the default rate: {e!r}", flush=True)
         return DEFAULT_NGN_PER_USD

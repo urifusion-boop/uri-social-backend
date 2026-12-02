@@ -9,6 +9,7 @@ day; prices only move on a real change; a wild reading is held back and the admi
 import asyncio
 from datetime import datetime, timedelta
 
+import pytest
 from mongomock_motor import AsyncMongoMockClient
 
 from app.services import fx_rate
@@ -47,6 +48,12 @@ def _service(db):
     return svc
 
 
+@pytest.fixture(autouse=True)
+def _no_margin(monkeypatch, request):
+    if "margin" not in request.node.name:
+        monkeypatch.setattr(fx_rate, "RATE_MARGIN", 0.0)
+
+
 def _usd(svc):
     return {t.tier_id: t.price_usd_monthly for t in _run(svc.get_all_tiers())}
 
@@ -61,6 +68,18 @@ def test_dollar_prices_are_the_naira_prices_at_the_live_rate(monkeypatch):
     assert (tiers["starter"].price_usd_3months, tiers["starter"].price_usd_12months) == (57, 228)
     # Custom credits are bought in naira only: left as stored.
     assert tiers["custom"].price_usd_monthly is None
+
+
+def test_the_rate_used_is_the_feeds_reading_plus_the_margin(monkeypatch):
+    monkeypatch.setattr(fx_rate, "fetch_live", Feed(1366.70))  # the real reading on 2026-12-02
+    svc = _service(_db())
+    assert _run(fx_rate.usd_rate(svc.db, T0)) == 1462.37  # ≈ the parallel market that day
+    # Stored as the feed gave it; the margin only comes in when pricing.
+    assert _run(svc.db[fx_rate.COLLECTION].find_one({}))["live_rate"] == 1366.70
+    assert _usd(svc) == {"starter": 21, "growth": 31, "pro": 51, "agency": 82, "custom": None}
+    # The naira prices are untouched.
+    assert {t.tier_id: t.price_ngn_monthly for t in _run(svc.get_all_tiers()) if t.tier_id != "custom"} == \
+        {"starter": 30000, "growth": 45000, "pro": 75000, "agency": 120000}
 
 
 def test_the_checkout_charges_what_the_page_shows(monkeypatch):
