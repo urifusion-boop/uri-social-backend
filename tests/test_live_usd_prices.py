@@ -49,9 +49,9 @@ def _service(db):
 
 
 @pytest.fixture(autouse=True)
-def _no_margin(monkeypatch, request):
-    if "margin" not in request.node.name:
-        monkeypatch.setattr(fx_rate, "RATE_MARGIN", 0.0)
+def _no_premium(monkeypatch, request):
+    if "premium" not in request.node.name:  # the other tests check the conversion and guard rails alone
+        monkeypatch.setattr(fx_rate, "USD_PREMIUM", 0.0)
 
 
 def _usd(svc):
@@ -70,16 +70,20 @@ def test_dollar_prices_are_the_naira_prices_at_the_live_rate(monkeypatch):
     assert tiers["custom"].price_usd_monthly is None
 
 
-def test_the_rate_used_is_the_feeds_reading_plus_the_margin(monkeypatch):
+def test_dollar_payers_pay_a_premium_over_the_naira_price(monkeypatch):
     monkeypatch.setattr(fx_rate, "fetch_live", Feed(1366.70))  # the real reading on 2026-12-02
     svc = _service(_db())
-    assert _run(fx_rate.usd_rate(svc.db, T0)) == 1462.37  # ≈ the parallel market that day
-    # Stored as the feed gave it; the margin only comes in when pricing.
-    assert _run(svc.db[fx_rate.COLLECTION].find_one({}))["live_rate"] == 1366.70
-    assert _usd(svc) == {"starter": 21, "growth": 31, "pro": 51, "agency": 82, "custom": None}
+    tiers = {t.tier_id: t for t in _run(svc.get_all_tiers())}
+    assert {k: t.price_usd_monthly for k, t in tiers.items()} == \
+        {"starter": 26, "growth": 38, "pro": 64, "agency": 101, "custom": None}
+    for t in tiers.values():
+        if t.tier_id != "custom":  # always at least the conversion + 15%
+            assert t.price_usd_monthly >= t.price_ngn_monthly / 1366.70 * 1.15
     # The naira prices are untouched.
-    assert {t.tier_id: t.price_ngn_monthly for t in _run(svc.get_all_tiers()) if t.tier_id != "custom"} == \
+    assert {k: t.price_ngn_monthly for k, t in tiers.items() if k != "custom"} == \
         {"starter": 30000, "growth": 45000, "pro": 75000, "agency": 120000}
+    # A round conversion isn't pushed up an extra dollar by float noise: $20 + 15% is $23.
+    assert fx_rate.usd_price(30000, 1500) == 23
 
 
 def test_the_checkout_charges_what_the_page_shows(monkeypatch):
@@ -87,7 +91,7 @@ def test_the_checkout_charges_what_the_page_shows(monkeypatch):
     svc = _service(_db())
     shown = {t.tier_id: t for t in _run(svc.get_all_tiers())}["growth"]
     charged = _run(svc.validate_tier_purchase("u1", "growth"))["tier"]  # what PaymentService prices from
-    assert charged.price_usd_monthly == shown.price_usd_monthly == 30
+    assert charged.price_usd_monthly == shown.price_usd_monthly == fx_rate.usd_price(45000, 1480.0)
     assert svc.calculate_price(charged.price_usd_monthly, "6_months") == shown.price_usd_6months
 
 
@@ -130,7 +134,7 @@ def test_when_the_source_is_down_the_last_rate_stays(monkeypatch):
 def test_with_no_rate_ever_read_the_default_is_used(monkeypatch):
     monkeypatch.setattr(fx_rate, "fetch_live", Feed(RuntimeError("down")))
     svc = _service(_db())
-    assert _usd(svc)["starter"] == round(30000 / fx_rate.DEFAULT_NGN_PER_USD)
+    assert _usd(svc)["starter"] == fx_rate.usd_price(30000, fx_rate.DEFAULT_NGN_PER_USD)
 
 
 def test_a_wild_jump_is_held_back_until_a_second_reading_confirms_it(monkeypatch):
