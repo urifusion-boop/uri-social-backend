@@ -128,6 +128,17 @@ async def usd_rate(db, now: Optional[datetime] = None) -> float:
         return DEFAULT_NGN_PER_USD
 
 
+def usd_per_credit(ngn_per_credit: float, ngn_per_usd: float) -> float:
+    """One custom credit in US dollars (to 4 decimals), with the same USD_PREMIUM as the plans. The
+    billing page shows usd_total() of it, and the checkout charges the same, so they always agree."""
+    return round(ngn_per_credit / ngn_per_usd * (1 + USD_PREMIUM), 4)
+
+
+def usd_total(quantity: int, per_credit_usd: float) -> int:
+    """What `quantity` custom credits cost in whole US dollars, rounded up (never below $1)."""
+    return max(1, math.ceil(round(quantity * per_credit_usd, 6)))
+
+
 def usd_price(ngn: float, ngn_per_usd: float) -> int:
     """A naira price in whole US dollars for someone paying in dollars: the straight conversion plus
     USD_PREMIUM, rounded up (never below $1)."""

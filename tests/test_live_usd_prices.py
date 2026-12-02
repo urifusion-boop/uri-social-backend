@@ -155,3 +155,76 @@ def test_an_impossible_reading_is_refused(monkeypatch):
     _run(fx_rate.usd_rate(db, T0))
     assert _run(fx_rate.usd_rate(db, T0 + timedelta(days=1))) == 1500.0
     assert _run(db["platform_alerts"].find_one({"kind": fx_rate.ALERT_KIND}))
+
+
+# ── Custom credits in dollars (2026-12-02: the box only ever showed naira) ──
+
+class _Squad:
+    """Stands in for Squad's checkout API; records what we asked it to charge."""
+
+    def __init__(self):
+        self.sent = []
+
+    def __call__(self, *a, **kw):
+        squad = self
+
+        class Client:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def post(self, url, json=None, **kw):
+                squad.sent.append(json)
+
+                class R:
+                    status_code = 200
+
+                    def json(self_inner):
+                        return {"success": True, "data": {"checkout_url": "https://squad/checkout"}}
+                return R()
+        return Client()
+
+
+def _checkout(monkeypatch, quantity, currency):
+    from app.services import PaymentService as PS
+    db = _db()
+    svc = _service(db)
+    monkeypatch.setattr(PS, "subscription_service", svc)
+    pay = PS.PaymentService()
+    pay._db = db
+    squad = _Squad()
+    monkeypatch.setattr(PS.httpx, "AsyncClient", squad)
+
+    async def creds():
+        return {"secret_key": "sk", "public_key": "pk", "api_url": "https://squad", "mode": "sandbox"}
+    monkeypatch.setattr(pay, "_get_squad_credentials", creds)
+    out = _run(pay.initialize_custom_credit_payment("u1", "a@b.c", quantity, currency=currency))
+    stored = _run(db["payment_transactions"].find_one({}))
+    return svc, out, squad.sent[0], stored
+
+
+def test_custom_credits_have_a_dollar_price_with_the_same_premium(monkeypatch):
+    monkeypatch.setattr(fx_rate, "fetch_live", Feed(1366.70))
+    custom = {t.tier_id: t for t in _run(_service(_db()).get_all_tiers())}["custom"]
+    assert custom.price_usd_per_credit == round(667 / 1366.70 * 1.15, 4)  # $0.5612
+    assert custom.price_ngn_monthly == 667  # naira untouched
+    assert fx_rate.usd_total(10, custom.price_usd_per_credit) == 6
+    assert fx_rate.usd_total(1, custom.price_usd_per_credit) == 1
+
+
+def test_buying_custom_credits_in_dollars_charges_what_the_button_shows_with_premium(monkeypatch):
+    monkeypatch.setattr(fx_rate, "fetch_live", Feed(1366.70))
+    svc, out, sent, stored = _checkout(monkeypatch, 10, "USD")
+    shown = fx_rate.usd_total(10, {t.tier_id: t for t in _run(svc.get_all_tiers())}["custom"].price_usd_per_credit)
+    assert out.currency == sent["currency"] == stored["currency"] == "USD"
+    assert out.amount == stored["amount"] == shown == 6 and sent["amount"] == 600  # cents
+    assert stored["credit_quantity"] == 10
+
+
+def test_buying_custom_credits_in_naira_is_unchanged(monkeypatch):
+    monkeypatch.setattr(fx_rate, "fetch_live", Feed(1366.70))
+    _, out, sent, stored = _checkout(monkeypatch, 10, "NGN")
+    assert out.currency == sent["currency"] == "NGN"
+    assert out.amount == stored["amount"] == 6670 and sent["amount"] == 667000  # kobo

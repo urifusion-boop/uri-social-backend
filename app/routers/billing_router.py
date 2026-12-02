@@ -99,7 +99,8 @@ async def purchase_custom_credits(
     user_email: str = Depends(get_user_email)
 ):
     """
-    Buy an arbitrary quantity of bonus credits (₦800/credit, NGN only).
+    Buy an arbitrary quantity of bonus credits, in naira (the Starter plan's rate per credit) or
+    in dollars at the live equivalent the billing page shows.
     Credits are added as bonus_credits (never expire) once payment verifies —
     see PaymentService.initialize_custom_credit_payment / _complete_custom_credit_purchase.
     Reuses the same SQUAD checkout + verify/webhook flow as subscription payments.
@@ -108,7 +109,8 @@ async def purchase_custom_credits(
         result = await payment_service.initialize_custom_credit_payment(
             user_id=user_id,
             user_email=user_email,
-            quantity=body.quantity
+            quantity=body.quantity,
+            currency=body.currency,
         )
         return result
     except ValueError as e:

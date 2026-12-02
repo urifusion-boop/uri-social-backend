@@ -249,11 +249,14 @@ class SubscriptionService:
         """Each plan's dollar prices from its naira price at the live rate (app/services/fx_rate.py),
         in whole dollars, with the same 5% multi-month discount as naira. The billing page and the
         checkout both read plans through here, so the price shown is the price charged. Custom
-        credits are bought in naira only, so they keep what's stored."""
+        credits get a dollar price per credit (a purchase is that × quantity, rounded up)."""
         from app.services import fx_rate
         rate = await fx_rate.usd_rate(self.db)
         for tier in tiers:
-            if tier.tier_id == "custom" or not tier.price_ngn_monthly:
+            if not tier.price_ngn_monthly:
+                continue
+            if tier.tier_id == "custom":
+                tier.price_usd_per_credit = fx_rate.usd_per_credit(tier.price_ngn_monthly, rate)
                 continue
             monthly = fx_rate.usd_price(tier.price_ngn_monthly, rate)
             tier.price_usd_monthly = monthly
