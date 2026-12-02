@@ -230,7 +230,7 @@ class SubscriptionService:
             doc["_id"] = str(doc["_id"])
             tiers.append(SubscriptionTier(**doc))
 
-        return tiers
+        return await self.with_live_usd_prices(tiers)
 
     async def get_tier_by_id(self, tier_id: str) -> Optional[SubscriptionTier]:
         """
@@ -242,7 +242,25 @@ class SubscriptionService:
             return None
 
         tier_doc["_id"] = str(tier_doc["_id"])
-        return SubscriptionTier(**tier_doc)
+        [tier] = await self.with_live_usd_prices([SubscriptionTier(**tier_doc)])
+        return tier
+
+    async def with_live_usd_prices(self, tiers: List[SubscriptionTier]) -> List[SubscriptionTier]:
+        """Each plan's dollar prices from its naira price at the live rate (app/services/fx_rate.py),
+        in whole dollars, with the same 5% multi-month discount as naira. The billing page and the
+        checkout both read plans through here, so the price shown is the price charged. Custom
+        credits are bought in naira only, so they keep what's stored."""
+        from app.services import fx_rate
+        rate = await fx_rate.usd_rate(self.db)
+        for tier in tiers:
+            if tier.tier_id == "custom" or not tier.price_ngn_monthly:
+                continue
+            monthly = fx_rate.usd_price(tier.price_ngn_monthly, rate)
+            tier.price_usd_monthly = monthly
+            tier.price_usd_3months = self.calculate_price(monthly, "3_months")
+            tier.price_usd_6months = self.calculate_price(monthly, "6_months")
+            tier.price_usd_12months = self.calculate_price(monthly, "12_months")
+        return tiers
 
     # ==================== PRD 6.1: Subscription Management ====================
 
