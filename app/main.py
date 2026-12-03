@@ -237,6 +237,13 @@ async def startup_event():
     except Exception as e:
         print(f"⚠️  Warning: Failed to create notification_daily_claims TTL index: {e}")
 
+    # Jane's website knowledge: its own try, so an index problem can never stop the job worker.
+    try:
+        from app.database import get_db
+        from app.agents.inbox import site_knowledge as _site_knowledge
+        await _site_knowledge.ensure_indexes(get_db())
+    except Exception as e:
+        print(f"⚠️  Warning: website knowledge indexes not created: {e}", flush=True)
     # Durable background jobs (app/jobs): indexes, then this process's worker. Jobs live in
     # Mongo with a lease, so work started before a deploy is picked up by another server.
     try:
@@ -245,8 +252,6 @@ async def startup_event():
         from app.agents.brand_intel import service as _brand_intel
         await _job_queue.ensure_indexes(get_db())
         await _brand_intel.ensure_indexes(get_db())
-        from app.agents.inbox import site_knowledge as _site_knowledge
-        await _site_knowledge.ensure_indexes(get_db())
         _job_worker.register(_brand_intel.JOB_TYPE, _brand_intel.read_site_job)
         from app.agents.competitors import service as _competitors
         await _competitors.ensure_indexes(get_db())
