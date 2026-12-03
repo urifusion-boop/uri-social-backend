@@ -611,7 +611,7 @@ async def site_knowledge_status(
     from . import site_knowledge
     ws = brand_ctx.get("brand_id")
     out = await site_knowledge.status(db, ws)
-    out["website"] = site_knowledge.website_of(await agent._brand_profile(db, ws))
+    out["website"] = site_knowledge.website_of(await agent._brand_profile(db, ws), await agent.load_settings(db, ws))
     return out
 
 
@@ -623,7 +623,7 @@ async def site_knowledge_refresh(
     """Read the business's website again now (after the site changed). Runs in the background."""
     from . import site_knowledge
     ws = brand_ctx.get("brand_id")
-    url = site_knowledge.website_of(await agent._brand_profile(db, ws))
+    url = site_knowledge.website_of(await agent._brand_profile(db, ws), await agent.load_settings(db, ws))
     if not url:
         raise HTTPException(status_code=400, detail="Add your website to your Brand Playbook first.")
     meta = await site_knowledge.status(db, ws)
