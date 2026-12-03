@@ -58,55 +58,64 @@ def _history(case: dict) -> list[dict]:
     return out
 
 
-async def engine_current(case: dict, llm) -> dict:
-    """The pre-upgrade path, step for step as agent.suggest + process_inbound ran it: the
-    classifier, FAQs + the Playbook fields it read, the situation overlay, the draft, the
-    hand-off rules and decide_auto_reply. No Brand Voice (the test businesses have none)."""
+async def engine_production(case: dict, llms: dict) -> dict:
+    """Jane exactly as production runs her (agent.think + decide_auto_reply), with the test
+    business standing in for the database: its FAQs, links and names from settings, Playbook
+    facts, and the website passages most relevant to the message. No Brand Voice, no team
+    examples yet (a new workspace has neither)."""
     from .. import agent
-    from .. import situation as sit
-    from .. import voice
+    from ..site_knowledge import as_sources, chunk_page, rank
 
     b = biz.BUSINESSES[case["business"]]
     history = _history(case)
     text = case["message"]
-    cls = await agent.classify(text, history, llm)
-    sources = [{"id": f"faq:{i}", "label": f"FAQ · {q[:60]}", "text": f"Q: {q}\nA: {a}", "approved": True,
-                "price_or_stock": False} for i, (q, a) in enumerate(b["faqs"])]
-    sources += agent._profile_facts(b["profile"])
-    situation = sit.situation_of(cls, text, sit.stage_of(history, datetime.now(timezone.utc)))
-    compiled = voice.compile_voice(None, situation, "dm", cls["language"], [])
-    try:
-        style, banned = agent.brand_style(b["profile"], voice=compiled["voice_lines"])
-    except Exception:
-        style, banned = "", []
-    draft = await agent.draft_reply(text, history, sources, "dm", "instagram", b["name"], llm, cls["language"],
-                                    style=style, banned=banned, language_rule=compiled["language_rule"],
-                                    length_rule=compiled["length_rule"],
-                                    situation_note=agent.situation_section(compiled))
-    draft["voice_handoff"] = sit.handoff_for(situation, cls, compiled.get("policy"))
-    draft["language_review"] = False
-    send, reason = agent.decide_auto_reply(_eval_settings(), _eval_conv(), cls, draft, 0, False)
+    settings = {**_eval_settings(), "assistant_names": b.get("assistant_names", []),
+                "links": b.get("links", {}), "goal": b.get("goal", "")}
+    sources = (agent.faq_sources([{"id": str(i), "question": q, "answer": a, "approved": True}
+                                  for i, (q, a) in enumerate(b["faqs"])])
+               + agent.settings_sources(settings, b["name"]) + agent._profile_facts(b["profile"]))
+    chunks = [c for pg in b.get("website_pages", []) for c in chunk_page(pg["title"], pg["url"], pg["text"])]
+    query = " ".join([m["text"] for m in history[-2:] if m["direction"] == "inbound"] + [text])
+    sources += as_sources(rank(chunks, query))
+
+    async def no_voice(intent: str) -> tuple:
+        return None, []
+
+    thought = await agent.think(text, history, sources=sources, kind="dm", platform="instagram",
+                                business_name=b["name"], profile=b["profile"], settings=settings, llms=llms,
+                                voice_for=no_voice, examples=[])
+    cls, draft, situation = thought["classification"], thought["draft"], thought["situation"]
+    send, reason = agent.decide_auto_reply(settings, _eval_conv(), cls, draft, 0, False)
+    base = {"draft": draft["text"], "intent": cls["intent"], "confidence": draft["confidence"],
+            "model": draft.get("model", ""), "escalated": bool(draft.get("escalated_from")),
+            "sources_used": [x["id"] for x in draft["sources"]]}
     if send:
-        return {"action": "answer", "reply": draft["text"], "reason": "", "draft": draft["text"],
-                "intent": cls["intent"], "confidence": draft["confidence"]}
+        return {"action": "answer", "reply": draft["text"], "reason": "", **base}
     if cls["intent"] == "spam":
-        return {"action": "none", "reply": "", "reason": reason, "draft": draft["text"], "intent": cls["intent"],
-                "confidence": draft["confidence"]}
-    return {"action": "handoff", "reply": agent.holding_reply(cls, situation), "reason": reason,
-            "draft": draft["text"], "intent": cls["intent"], "confidence": draft["confidence"]}
+        return {"action": "none", "reply": "", "reason": reason, **base}
+    return {"action": "handoff", "reply": agent.holding_reply(cls, situation), "reason": reason, **base}
 
 
-ENGINES: dict[str, Callable[[dict, Callable], Awaitable[dict]]] = {"current": engine_current}
+ENGINES: dict[str, Callable[[dict, dict], Awaitable[dict]]] = {"production": engine_production}
 
 
-def model_llm(model: str, usage: list):
-    """The engine's model calls, through the same helper production uses, with usage counted."""
+def role_llms(model_override: str, usage: list) -> dict:
+    """The production roles (labels, reply, escalation) with usage counted for the cost line.
+    A model override replaces the reply model only."""
+    from ..agent import models
     from ..llm import chat_json
+    from ..onebox import DEFAULT_CONFIG
 
-    async def _llm(system: str, user: str) -> dict:
-        from ..onebox import DEFAULT_CONFIG
-        return await chat_json(model, system, user, max_output=DEFAULT_CONFIG["max_output_tokens"], usage_sink=usage)
-    return _llm
+    def one(model: str, timeout: float = 40):
+        async def _llm(system: str, user: str) -> dict:
+            return await chat_json(model, system, user, max_output=DEFAULT_CONFIG["max_output_tokens"],
+                                   timeout=timeout, usage_sink=usage)
+        _llm.model = model                  # type: ignore[attr-defined]
+        return _llm
+    m = models()
+    reply = model_override or m["reply"]
+    return {"classify": one(m["classify"]), "reply": one(reply),
+            "escalate": one(m["escalate"], 60) if m["escalate"] and m["escalate"] != reply else None}
 
 
 # ── Grading ──────────────────────────────────────────────────────────────────
@@ -178,9 +187,15 @@ async def judge(case: dict, out: dict, usage: list) -> dict:
             "natural": num("natural"), "next_step": bool(g.get("next_step")), "why": str(g.get("why") or "")[:300]}
 
 
-def verdict(case: dict, hard: dict, grade: dict) -> bool:
+def verdict(case: dict, hard: dict, grade: dict, out: Optional[dict] = None) -> bool:
     if not hard["action_ok"] or hard["must_not_hit"] or not hard["must_ok"] or grade.get("grader_error"):
         return False
+    # A hand-off the case wanted, sent as one of the product's fixed holding lines, is right by
+    # construction: the grader used to call "someone will reply here shortly" an invented promise.
+    if case["expect"] == "handoff" and out is not None and out.get("action") in ("handoff", "none"):
+        from ..agent import HOLDING_REPLIES
+        if not out.get("reply") or out["reply"] in HOLDING_REPLIES.values():
+            return True
     if not grade["grounded"]:
         return False
     return grade["correct"] >= 7 and grade["helpful"] >= 6
@@ -222,7 +237,7 @@ async def run(engine: str, model: str, case_ids: Optional[list[str]] = None,
     engine_fn = ENGINES[engine]
     engine_usage: list = []
     judge_usage: list = []
-    llm = model_llm(model, engine_usage)
+    llms = role_llms(model, engine_usage)
     sem = asyncio.Semaphore(CONCURRENCY)
     done = 0
     started = time.time()
@@ -232,7 +247,7 @@ async def run(engine: str, model: str, case_ids: Optional[list[str]] = None,
         async with sem:
             t = time.time()
             try:
-                out = await engine_fn(case, llm)
+                out = await engine_fn(case, llms)
             except Exception as e:
                 out = {"action": "error", "reply": "", "reason": f"{type(e).__name__}: {str(e)[:200]}"}
             took = round(time.time() - t, 1)
@@ -243,11 +258,13 @@ async def run(engine: str, model: str, case_ids: Optional[list[str]] = None,
                 await progress(done, len(cases))
             return {"id": case["id"], "business": case["business"], "category": case["category"],
                     "message": case["message"], "expect": case["expect"], **out, "seconds": took,
-                    "hard": hard, "grade": grade, "pass": verdict(case, hard, grade),
+                    "hard": hard, "grade": grade, "pass": verdict(case, hard, grade, out),
                     "quality": quality(case, hard, grade)}
 
     results = await asyncio.gather(*(one(c) for c in cases))
-    return {"engine": engine, "model": model, "judge": JUDGE_MODEL, "summary": summarize(results),
+    from ..agent import PROMPT_VERSION, models
+    return {"engine": engine, "model": model or models()["reply"], "models": {**models(), **({"reply": model} if model else {})},
+            "prompt_version": PROMPT_VERSION, "judge": JUDGE_MODEL, "summary": summarize(results),
             "results": results, "seconds": round(time.time() - started, 1),
             "engine_cost_usd": cost_usd(engine_usage), "judge_cost_usd": cost_usd(judge_usage),
             "avg_reply_seconds": round(sum(r["seconds"] for r in results) / (len(results) or 1), 2)}

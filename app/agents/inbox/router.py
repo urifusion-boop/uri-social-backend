@@ -592,6 +592,49 @@ async def delete_automation_rule(
     return {"deleted": True}
 
 
+@router.get("/knowledge/gaps")
+async def knowledge_gaps(
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """Questions Jane couldn't answer from the sources lately, most asked first, with the team's
+    own reply when there was one: one click turns each into an approved FAQ."""
+    from . import learning
+    return {"gaps": await learning.gaps(db, brand_ctx.get("brand_id"))}
+
+
+@router.get("/site-knowledge")
+async def site_knowledge_status(
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    from . import site_knowledge
+    ws = brand_ctx.get("brand_id")
+    out = await site_knowledge.status(db, ws)
+    out["website"] = site_knowledge.website_of(await agent._brand_profile(db, ws))
+    return out
+
+
+@router.post("/site-knowledge/refresh")
+async def site_knowledge_refresh(
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """Read the business's website again now (after the site changed). Runs in the background."""
+    from . import site_knowledge
+    ws = brand_ctx.get("brand_id")
+    url = site_knowledge.website_of(await agent._brand_profile(db, ws))
+    if not url:
+        raise HTTPException(status_code=400, detail="Add your website to your Brand Playbook first.")
+    meta = await site_knowledge.status(db, ws)
+    if meta["status"] == "reading":
+        return meta
+    await db[site_knowledge.META].update_one({"workspace_id": ws}, {"$set": {"status": "reading", "url": url,
+                                                                         "started_at": now()}}, upsert=True)
+    agent.schedule(site_knowledge.refresh(db, ws, url))
+    return await site_knowledge.status(db, ws)
+
+
 @router.get("/knowledge")
 async def list_knowledge(
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),

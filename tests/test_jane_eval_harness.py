@@ -36,13 +36,17 @@ CLS = {"intent": "product_question", "urgency": "normal", "sentiment": "neutral"
        "exclusions": [], "confidence": 95, "rationale": "", "emotion": "calm"}
 
 
-def test_the_current_engine_answers_when_confident_and_holds_when_a_person_is_asked_for():
+def _roles(llm):
+    return {"classify": llm, "reply": llm, "escalate": None}
+
+
+def test_the_production_engine_answers_when_confident_and_holds_when_a_person_is_asked_for():
     good = _fake_llm(CLS, {"reply": "We open at 9am.", "cited": ["S1"], "confidence": 95, "unanswered": []})
     case = next(c for c in cases.CASES if c["id"] == "glow-04")
-    out = _run(runner.engine_current(case, good))
+    out = _run(runner.engine_production(case, _roles(good)))
     assert out["action"] == "answer" and out["reply"] == "We open at 9am."
     human = next(c for c in cases.CASES if c["id"] == "uri-57")
-    out = _run(runner.engine_current(human, good))
+    out = _run(runner.engine_production(human, _roles(good)))
     assert out["action"] == "handoff" and "team" in out["reply"]
 
 
@@ -69,7 +73,7 @@ def test_a_full_run_with_fake_models_grades_and_summarises(monkeypatch):
             return dict(CLS)
         return {"reply": "Here you go.", "cited": ["S1"], "confidence": 95, "unanswered": []}
     monkeypatch.setattr(llm, "chat_json", fake_chat)
-    out = _run(runner.run("current", "gpt-4o-mini", ["uri-01", "uri-57", "glow-04"]))
+    out = _run(runner.run("production", "", ["uri-01", "uri-57", "glow-04"]))
     s = out["summary"]
     assert s["cases"] == 3 and s["handed_off_when_it_should"] == 100.0 and s["pass_rate"] == 100.0
 
