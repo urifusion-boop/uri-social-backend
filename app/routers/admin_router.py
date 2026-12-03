@@ -1392,8 +1392,15 @@ async def account_deletion_resume(
 # (live 2026-12-03: the Uri test workspace's trial expired while its ad was running).
 
 async def _onebox_workspaces(user_id: str, db: AsyncIOMotorDatabase) -> list[dict]:
-    """The user's workspaces: their personal one, then any brand they own."""
+    """The user's workspaces: their personal one, then any brand they own.
+
+    user_id is the users._id the admin pages pass; workspaces are keyed by users.userId, so it
+    is resolved first, as the credit and plan actions do. Using the _id as-is put a grant on a
+    workspace that doesn't exist (found testing on staging, 2026-12-03)."""
     from app.models.brand_account import BrandAccount
+    from bson import ObjectId
+    if ObjectId.is_valid(user_id):
+        user_id = await _resolve_billing_id(user_id, db)
     out = [{"workspace_id": BrandAccount.personal_brand_id(user_id), "name": "Personal workspace"}]
     async for b in db["brand_accounts"].find({"owner_user_id": user_id, "status": {"$ne": "deleted"}},
                                              {"brand_id": 1, "name": 1}):
