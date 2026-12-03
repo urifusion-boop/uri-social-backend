@@ -77,6 +77,7 @@ async def engine_production(case: dict, llms: dict) -> dict:
     chunks = [c for pg in b.get("website_pages", []) for c in chunk_page(pg["title"], pg["url"], pg["text"])]
     query = " ".join([m["text"] for m in history[-2:] if m["direction"] == "inbound"] + [text])
     sources += as_sources(rank(chunks, query))
+    sources = agent.prune_price_range(sources, query)
 
     async def no_voice(intent: str) -> tuple:
         return None, []
