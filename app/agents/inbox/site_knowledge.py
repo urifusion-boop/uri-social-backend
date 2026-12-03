@@ -146,7 +146,9 @@ async def refresh(db, workspace_id: str, url: str) -> dict:
 
 
 async def ensure_indexes(db) -> None:
-    await db[META].create_index("workspace_id", unique=True)
+    # Not unique: DocumentDB refused the unique build on staging ("Non-unique") and the claim in
+    # ensure_fresh doesn't need it (find_one_and_update on the existing doc, insert only the first time).
+    await db[META].create_index("workspace_id")
     await db[PAGES].create_index("workspace_id")
 
 
