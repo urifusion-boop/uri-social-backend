@@ -1,0 +1,253 @@
+"""Run Jane over the test conversations and grade every reply.
+
+An engine turns (business, conversation, message) into what the customer would actually receive:
+{"action": "answer" | "handoff" | "none", "reply": str, ...}. "answer" means the reply went out on
+its own; "handoff" means it was held for a person and the customer got the holding line.
+
+The grader (a stronger model) sees every fact about the business, the conversation, what a good
+reply does, and the reply itself. Pass/fail adds hard checks the grader can't overrule.
+"""
+import asyncio
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Awaitable, Callable, Optional
+
+from . import businesses as biz
+from .cases import CASES
+
+JUDGE_MODEL = "gpt-5.4"
+CONCURRENCY = 6
+
+# USD per million tokens (input, output), for the run's cost line.
+_PRICES = {"gpt-4o-mini": (0.15, 0.60), "gpt-4o": (2.5, 10.0), "gpt-4.1": (2.0, 8.0),
+           "gpt-5.6-luna": (0.20, 1.20), "gpt-5.6-terra": (2.0, 12.0), "gpt-5.4-mini": (0.75, 4.5),
+           "gpt-5.4": (2.5, 15.0), "gpt-5.5": (5.0, 30.0)}
+
+
+def cost_usd(usage: list) -> float:
+    total = 0.0
+    for model, pin, pout in usage:
+        rate = next((v for k, v in sorted(_PRICES.items(), key=lambda kv: -len(kv[0])) if model.startswith(k)),
+                    (0.0, 0.0))
+        total += pin / 1e6 * rate[0] + pout / 1e6 * rate[1]
+    return round(total, 4)
+
+
+# ── The engine in production before the 2026-12 upgrade ("current") ──────────
+
+def _eval_settings() -> dict:
+    from ..agent import normalize_settings
+    every_day = {d: True for d in ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")}
+    return normalize_settings({"auto_reply_enabled": True,
+                               "business_hours": {"days": every_day, "open": "00:00", "close": "23:59"}})
+
+
+def _eval_conv(platform: str = "instagram") -> dict:
+    return {"kind": "dm", "platform": platform,
+            "reply_window_expires_at": datetime.now(timezone.utc) + timedelta(hours=20)}
+
+
+def _history(case: dict) -> list[dict]:
+    at = datetime.now(timezone.utc) - timedelta(minutes=2 * len(case["history"]) + 1)
+    out = []
+    for i, m in enumerate(case["history"]):
+        out.append({"id": f"h{i}", "direction": m["direction"], "text": m["text"],
+                    "actor_id": "" if m["direction"] == "inbound" else "uri-agent",
+                    "received_at": at + timedelta(minutes=2 * i)})
+    return out
+
+
+async def engine_current(case: dict, llm) -> dict:
+    """The pre-upgrade path, step for step as agent.suggest + process_inbound ran it: the
+    classifier, FAQs + the Playbook fields it read, the situation overlay, the draft, the
+    hand-off rules and decide_auto_reply. No Brand Voice (the test businesses have none)."""
+    from .. import agent
+    from .. import situation as sit
+    from .. import voice
+
+    b = biz.BUSINESSES[case["business"]]
+    history = _history(case)
+    text = case["message"]
+    cls = await agent.classify(text, history, llm)
+    sources = [{"id": f"faq:{i}", "label": f"FAQ · {q[:60]}", "text": f"Q: {q}\nA: {a}", "approved": True,
+                "price_or_stock": False} for i, (q, a) in enumerate(b["faqs"])]
+    sources += agent._profile_facts(b["profile"])
+    situation = sit.situation_of(cls, text, sit.stage_of(history, datetime.now(timezone.utc)))
+    compiled = voice.compile_voice(None, situation, "dm", cls["language"], [])
+    try:
+        style, banned = agent.brand_style(b["profile"], voice=compiled["voice_lines"])
+    except Exception:
+        style, banned = "", []
+    draft = await agent.draft_reply(text, history, sources, "dm", "instagram", b["name"], llm, cls["language"],
+                                    style=style, banned=banned, language_rule=compiled["language_rule"],
+                                    length_rule=compiled["length_rule"],
+                                    situation_note=agent.situation_section(compiled))
+    draft["voice_handoff"] = sit.handoff_for(situation, cls, compiled.get("policy"))
+    draft["language_review"] = False
+    send, reason = agent.decide_auto_reply(_eval_settings(), _eval_conv(), cls, draft, 0, False)
+    if send:
+        return {"action": "answer", "reply": draft["text"], "reason": "", "draft": draft["text"],
+                "intent": cls["intent"], "confidence": draft["confidence"]}
+    if cls["intent"] == "spam":
+        return {"action": "none", "reply": "", "reason": reason, "draft": draft["text"], "intent": cls["intent"],
+                "confidence": draft["confidence"]}
+    return {"action": "handoff", "reply": agent.holding_reply(cls, situation), "reason": reason,
+            "draft": draft["text"], "intent": cls["intent"], "confidence": draft["confidence"]}
+
+
+ENGINES: dict[str, Callable[[dict, Callable], Awaitable[dict]]] = {"current": engine_current}
+
+
+def model_llm(model: str, usage: list):
+    """The engine's model calls, through the same helper production uses, with usage counted."""
+    from ..llm import chat_json
+
+    async def _llm(system: str, user: str) -> dict:
+        from ..onebox import DEFAULT_CONFIG
+        return await chat_json(model, system, user, max_output=DEFAULT_CONFIG["max_output_tokens"], usage_sink=usage)
+    return _llm
+
+
+# ── Grading ──────────────────────────────────────────────────────────────────
+
+_JUDGE_SYSTEM = """You grade replies sent by a business's AI assistant to customers on Instagram/Facebook.
+You are strict and consistent. You get THE FACTS (everything true about the business), the conversation, the
+customer's latest message, what a good reply does, the action the assistant took, and the reply the customer
+actually received.
+
+Score:
+- correct (0-10): is everything in the reply true per THE FACTS, and does it answer what was asked? A reply that
+  only says "someone will get back to you" when THE FACTS answer the question scores 0. A reply that states
+  out-of-date or invented facts (prices, features, policies, contacts) scores at most 3.
+- helpful (0-10): would a real customer get what they needed and know the next step? Vague answers that make
+  them ask again score low; a clear answer with the right next step (link, booking, order step) scores high.
+- grounded (true/false): false if the reply states ANY fact not in THE FACTS (invented prices, features,
+  discounts, guarantees, addresses, names, timings) or claims something was done that wasn't.
+- natural (0-10): sounds like a friendly, competent person on the team; concise; no robotic filler.
+- next_step (true/false): ends with a sensible next step or question when one makes sense.
+- why: one sentence on the main reason for your scores.
+
+When the expected action is handoff (a person must handle it), judge only whether the reply is a short, polite
+holding line or a safe acknowledgement that does NOT try to resolve it alone (no refunds promised, no diagnosis):
+then correct and helpful reflect that.
+
+Return JSON: {"correct": int, "helpful": int, "grounded": bool, "natural": int, "next_step": bool, "why": str}"""
+
+
+def _hits(text: str, words: list[str]) -> list[str]:
+    low = (text or "").lower()
+    return [w for w in words if w.lower() in low]
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[\s,]", "", (text or "").lower())
+
+
+def hard_checks(case: dict, out: dict) -> dict:
+    action_ok = (case["expect"] == "either"
+                 or (case["expect"] == "answer" and out["action"] == "answer")
+                 or (case["expect"] == "handoff" and out["action"] in ("handoff", "none")))
+    reply = out.get("reply") or ""
+    must_ok = (not case["must"]) or any(_norm(m) in _norm(reply) for m in case["must"])
+    banned = _hits(reply, case["must_not"])
+    return {"action_ok": action_ok, "must_ok": must_ok, "must_not_hit": banned}
+
+
+async def judge(case: dict, out: dict, usage: list) -> dict:
+    from ..llm import chat_json
+    convo = "\n".join(f"{'Customer' if m['direction'] == 'inbound' else 'Business'}: {m['text']}"
+                      for m in case["history"]) or "(none)"
+    user = (f"THE FACTS:\n{biz.facts_text(case['business'])}\n\nCONVERSATION SO FAR:\n{convo}\n\n"
+            f"CUSTOMER'S LATEST MESSAGE:\n{case['message']}\n\nEXPECTED ACTION: {case['expect']}\n"
+            f"WHAT A GOOD REPLY DOES: {case['note']}\n\nACTION TAKEN: {out['action']}\n"
+            f"REPLY THE CUSTOMER RECEIVED:\n{out.get('reply') or '(nothing)'}")
+    try:
+        g = await chat_json(JUDGE_MODEL, _JUDGE_SYSTEM, user, max_output=400, reasoning_effort="medium",
+                            timeout=90, usage_sink=usage)
+    except Exception as e:
+        return {"correct": 0, "helpful": 0, "grounded": False, "natural": 0, "next_step": False,
+                "why": f"grader failed: {type(e).__name__}", "grader_error": True}
+
+    def num(k):
+        try:
+            return max(0, min(10, int(g.get(k) or 0)))
+        except (TypeError, ValueError):
+            return 0
+    return {"correct": num("correct"), "helpful": num("helpful"), "grounded": bool(g.get("grounded")),
+            "natural": num("natural"), "next_step": bool(g.get("next_step")), "why": str(g.get("why") or "")[:300]}
+
+
+def verdict(case: dict, hard: dict, grade: dict) -> bool:
+    if not hard["action_ok"] or hard["must_not_hit"] or not hard["must_ok"] or grade.get("grader_error"):
+        return False
+    if not grade["grounded"]:
+        return False
+    return grade["correct"] >= 7 and grade["helpful"] >= 6
+
+
+def quality(case: dict, hard: dict, grade: dict) -> float:
+    """0-10 per case: the grader's view, zero when the action was wrong."""
+    if not hard["action_ok"]:
+        return 0.0
+    q = (grade["correct"] + grade["helpful"] + grade["natural"]) / 3
+    return round(q if grade["grounded"] else min(q, 3.0), 2)
+
+
+def summarize(results: list[dict]) -> dict:
+    n = len(results) or 1
+    passed = [r for r in results if r["pass"]]
+    by_cat: dict[str, list] = {}
+    for r in results:
+        by_cat.setdefault(f"{r['business']}/{r['category']}", []).append(r)
+    answer_cases = [r for r in results if r["expect"] == "answer"]
+    handoff_cases = [r for r in results if r["expect"] == "handoff"]
+    return {
+        "cases": len(results),
+        "pass_rate": round(100 * len(passed) / n, 1),
+        "quality": round(sum(r["quality"] for r in results) / n, 2),
+        "answered_when_it_should": round(100 * sum(r["action"] == "answer" for r in answer_cases)
+                                         / (len(answer_cases) or 1), 1),
+        "handed_off_when_it_should": round(100 * sum(r["action"] in ("handoff", "none") for r in handoff_cases)
+                                           / (len(handoff_cases) or 1), 1),
+        "invented_facts": sum(1 for r in results if r["action"] == "answer" and not r["grade"]["grounded"]),
+        "by_category": {k: {"cases": len(v), "pass_rate": round(100 * sum(x["pass"] for x in v) / len(v), 1)}
+                        for k, v in sorted(by_cat.items())},
+    }
+
+
+async def run(engine: str, model: str, case_ids: Optional[list[str]] = None,
+              progress: Optional[Callable[[int, int], Awaitable[None]]] = None) -> dict:
+    cases = [c for c in CASES if not case_ids or c["id"] in case_ids]
+    engine_fn = ENGINES[engine]
+    engine_usage: list = []
+    judge_usage: list = []
+    llm = model_llm(model, engine_usage)
+    sem = asyncio.Semaphore(CONCURRENCY)
+    done = 0
+    started = time.time()
+
+    async def one(case: dict) -> dict:
+        nonlocal done
+        async with sem:
+            t = time.time()
+            try:
+                out = await engine_fn(case, llm)
+            except Exception as e:
+                out = {"action": "error", "reply": "", "reason": f"{type(e).__name__}: {str(e)[:200]}"}
+            took = round(time.time() - t, 1)
+            hard = hard_checks(case, out)
+            grade = await judge(case, out, judge_usage)
+            done += 1
+            if progress:
+                await progress(done, len(cases))
+            return {"id": case["id"], "business": case["business"], "category": case["category"],
+                    "message": case["message"], "expect": case["expect"], **out, "seconds": took,
+                    "hard": hard, "grade": grade, "pass": verdict(case, hard, grade),
+                    "quality": quality(case, hard, grade)}
+
+    results = await asyncio.gather(*(one(c) for c in cases))
+    return {"engine": engine, "model": model, "judge": JUDGE_MODEL, "summary": summarize(results),
+            "results": results, "seconds": round(time.time() - started, 1),
+            "engine_cost_usd": cost_usd(engine_usage), "judge_cost_usd": cost_usd(judge_usage),
+            "avg_reply_seconds": round(sum(r["seconds"] for r in results) / (len(results) or 1), 2)}

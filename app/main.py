@@ -405,6 +405,8 @@ app.include_router(inbox_router)
 app.include_router(inbox_voice_router)
 from app.agents.inbox.onebox_router import router as inbox_onebox_router
 app.include_router(inbox_onebox_router)
+from app.agents.inbox.evals.router import router as inbox_evals_router
+app.include_router(inbox_evals_router)
 from app.agents.inbox.workdesk import router as inbox_desk_router
 app.include_router(inbox_desk_router)
 from app.agents.catalog.router import router as catalog_router
