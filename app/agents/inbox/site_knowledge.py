@@ -169,14 +169,17 @@ async def ensure_indexes(db) -> None:
     await db[PAGES].create_index("workspace_id")
 
 
-def website_of(profile: Optional[dict]) -> str:
-    url = str((profile or {}).get("website") or (profile or {}).get("default_link") or "").strip()
+def website_of(profile: Optional[dict], settings: Optional[dict] = None) -> str:
+    """The site Jane reads: the website link the owner gave in What Jane knows, else the Playbook's.
+    (Uri's Playbook says www.urisocial.com, which our servers can't reach; urisocial.com works.)"""
+    url = str(((settings or {}).get("links") or {}).get("website") or (profile or {}).get("website")
+              or (profile or {}).get("default_link") or "").strip()
     return url if re.search(r"[a-z0-9-]+\.[a-z]{2,}", url, re.I) else ""
 
 
-async def ensure_fresh(db, workspace_id: str, profile: Optional[dict]) -> None:
+async def ensure_fresh(db, workspace_id: str, profile: Optional[dict], settings: Optional[dict] = None) -> None:
     """Start a background read when the site was never read, changed, or is a week old."""
-    url = website_of(profile)
+    url = website_of(profile, settings)
     if not url:
         return
     meta = await db[META].find_one({"workspace_id": workspace_id}) or {}

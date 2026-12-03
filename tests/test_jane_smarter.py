@@ -303,3 +303,9 @@ def test_the_playbook_price_range_only_answers_a_price_question_nothing_else_ans
 def test_return_policy_questions_and_injections_are_spelled_out_in_the_prompts():
     assert "is not a refund request" in agent._CLASSIFY_SYSTEM
     assert "say plainly and politely that you can't" in agent._DRAFT_SYSTEM
+
+
+def test_the_owners_website_link_wins_over_the_playbook():
+    profile = {"website": "www.urisocial.com"}
+    assert site_knowledge.website_of(profile) == "www.urisocial.com"
+    assert site_knowledge.website_of(profile, {"links": {"website": "https://urisocial.com"}}) == "https://urisocial.com"

@@ -917,7 +917,7 @@ async def suggest(db, workspace_id: str, conversation_id: str, llm: Llm = openai
     query = " ".join([m["text"] for m in earlier[-2:] if m["direction"] == Direction.INBOUND.value] + [target["text"]])
     try:        # the business's own website: refreshed weekly in the background, never awaited here
         from . import site_knowledge
-        await site_knowledge.ensure_fresh(db, workspace_id, profile)
+        await site_knowledge.ensure_fresh(db, workspace_id, profile, settings)
         sources = sources + await site_knowledge.relevant(db, workspace_id, query)
     except Exception as e:                      # the website must never stop a reply
         print(f"[Inbox] website knowledge skipped for {conversation_id}: {e}", flush=True)
