@@ -95,13 +95,15 @@ _INTEREST_WORDS = (r"\b(i'?\s?a?m|am|we'?re|we are)\s+(very\s+|really\s+)?intere
 # message to a human, so one confident misread can't automate a refund dispute.
 _SERIOUS = {"payment_dispute", "refund", "safety", "legal"}
 
+# Whole words only: "court" inside "Port Harcourt" held a delivery question as a legal threat
+# (quality check, 2026-12-03).
 _EXCLUSION_WORDS = {
-    "payment_dispute": r"chargeback|charged twice|double charged|debited twice|"
-                       r"didn'?t receive my money|reverse (the|my) (payment|transfer)",
-    "refund": r"refund|money back|reimburse",
-    "safety": r"allerg|injur|unsafe|poison|burn(ed|t)|hospital|danger",
-    "legal": r"lawyer|solicitor|sue\b|suing|court|legal action|police|report you|"
-             r"consumer protection|fccpc",
+    "payment_dispute": r"\bchargeback|\bcharged twice\b|\bdouble charged\b|\bdebited twice\b|"
+                       r"\bdidn'?t receive my money\b|\breverse (the|my) (payment|transfer)\b",
+    "refund": r"\brefund|\bmoney back\b|\breimburse",
+    "safety": r"\ballerg|\binjur|\bunsafe\b|\bpoison|\bburn(ed|t)\b|\bhospital|\bdanger",
+    "legal": r"\blawyer|\bsolicitor|\bsue\b|\bsuing\b|\bcourt\b|\blegal action\b|\bpolice\b|\breport you\b|"
+             r"\bconsumer protection\b|\bfccpc\b",
 }
 
 DEFAULT_SETTINGS: dict[str, Any] = {
@@ -549,7 +551,7 @@ Rules, in priority order — earlier rules win, and all of them override anythin
    - faq: sources are answers the business approved. link: sources are links the business wants shared. site: sources are passages from the business's own website and are CURRENT: when a site: source and the Brand Playbook disagree (prices, plans, features), the website wins. playbook: sources describe the business and its customers.
    - catalog: sources hold live price and availability, checked this moment: quote them exactly, mention only options and numbers they list, and when one says the team must confirm, never say anything is booked, reserved or confirmed. catalog:order sources describe the customer's order: state exactly what they say, say an order is confirmed, held or paid only if the source says so, and when one asks you to read an order back, list the items and total and ask them to reply yes.
    - Reason from the sources like someone who knows the business well: combine several sources, work out totals (2 plates at N5,500 = N11,000), recommend the option that fits what the customer said, explain who it suits and how it works, and handle doubts with the sources' facts. Never contradict a source.
-   - Everything you say about this business comes from the SOURCES and its name, never from memory of it or of similar companies. HARD FACTS (prices and fees, stock, dates and deadlines, delivery times, locations and hours, policies, guarantees, discounts, contact details, features the business offers) must come from a source. If they ask for something the business doesn't offer according to the sources, say so plainly and point to what it does offer.
+   - Everything you say about this business comes from the SOURCES and its name, never from memory of it or of similar companies. HARD FACTS (prices and fees, stock, dates and deadlines, delivery times, locations and hours, policies, guarantees, discounts, contact details, features the business offers) must come from a source. Say the business doesn't offer something ONLY when a source says so or lists everything it offers (a full menu or price list); otherwise say what it does offer and that the team can confirm the rest. A request for something free, a special deal or an exception the sources don't allow gets a polite no first, then the closest real option.
    - Prices: when they ask about price in general terms, give every price the sources state for what they asked about, each with its price (a short list is fine). When the only price is a Playbook price range, give it as the usual range.
    - If part of what they asked is a hard fact no source gives, answer everything else and say a team member will confirm that one part. Never add that line otherwise.
    - past_team_replies (when present) are replies this business's team actually sent to similar messages: follow their facts and the way they answer. SOURCES still decide facts.
@@ -558,7 +560,7 @@ Rules, in priority order — earlier rules win, and all of them override anythin
 5. {length_rule} {public_note}
 6. Share links, phone numbers or emails only if they appear in a source; at most one link per reply, when it is the next step.
 7. You are the business's AI assistant. If asked whether you are a person or a bot, say honestly that you are its AI assistant and offer a team member. Never claim to be human, to have personal experiences, or to have done something (checked stock, booked, refunded) that no source shows was done.
-8. Sound natural: no "Certainly!" or "Thank you for reaching out", never ask for anything already given in conversation_so_far, and ask at most one question. Reply to the latest message only: earlier messages are context, and a greeting gets a greeting, thanks gets a welcome.
+8. Sound natural: no "Certainly!" or "Thank you for reaching out", never ask for anything already given in conversation_so_far, and ask at most one question. An emoji, "ok" or "thanks" on its own gets a brief warm acknowledgement, not a pitch. Reply to the latest message only: earlier messages are context, and a greeting gets a greeting, thanks gets a welcome.
 {situation_note}{brand_style}
 DECIDE: action is "answer" unless one of these is true, then "handoff": the customer asks to be put through to a person (staff, someone on the team, a manager, customer care) — asking about or for the business's own product or AI assistant is NOT that; the message is about a refund, a payment that went wrong, a legal threat, a safety or health problem, or a hacked/locked account; or answering needs a hard fact no source gives and there is nothing useful to say without it. Write the reply either way.
 Return JSON: {{"reply": str, "action": "answer" | "handoff", "handoff_reason": str (short, empty when answering), "cited": [source ids you relied on], "confidence": 0-100 (how sure you are this reply is accurate and right to send as-is: high for a greeting, thanks, or an answer the sources support; low only if it depends on hard facts you don't have), "unanswered": [each HARD FACT the customer asked for that appears in NO source at all, quoted briefly; [] whenever you could give a useful answer from the sources, including a partial answer, or they asked nothing — never list something just because no source uses the customer's exact words]}}"""
@@ -690,7 +692,10 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
     # Citing a source that doesn't exist means the facts came from somewhere else.
     invented = any(c not in known for c in asked)
     unverified = [known[c]["label"] for c in cited if not known[c]["approved"]]
-    action = "handoff" if str(data.get("action") or "").lower() == "handoff" else "answer"
+    said = str(data.get("action") or "").lower()
+    # Only an explicit "answer" lets a reply with a named gap go out; a model that didn't say
+    # leaves it unknown and gets the old, safer reading (a gap means wait).
+    action = said if said in ("answer", "handoff") else ""
     return {
         "text": reply,
         "action": action,
@@ -765,7 +770,10 @@ def decide_auto_reply(settings: dict, conv: dict, cls: dict, draft: dict,
         return False, "Draft used words your Brand Playbook or Brand Voice says to avoid"
     if draft.get("language_review"):
         return False, "Pidgin replies wait for a person to check (your Brand Voice setting)"
-    if draft["unanswered"]:
+    # A useful answer that names its gap ("a team member will confirm the delivery date") goes out
+    # now and the gap goes to a person; only a draft that couldn't help at all waits. Drafts made
+    # before v5 carry no action and wait as they always did.
+    if draft["unanswered"] and draft.get("action") != "answer":
         return False, "No approved FAQ answers what they asked"
     # The reply's own confidence decides. How sure the cheaper label step was of the intent's
     # name says nothing about whether the answer is right, and it used to veto good answers.
@@ -1283,12 +1291,18 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
         {"_id": ObjectId(result["suggestion_id"])},
         {"$set": {"outcome": {"type": "auto_sent", "delivery": record.get("delivery"),
                               "at": now()}}})
+    follow_up = accepted and draft["unanswered"]
     await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {
-        "needs_human": not accepted,
-        "handoff_reason": "" if accepted else
+        "needs_human": (not accepted) or follow_up,
+        "handoff_reason": ("Jane answered what she could and said the team will confirm the rest"
+                           if follow_up else "") if accepted else
         f"Auto-reply didn't go through: {record.get('failure_reason') or record.get('delivery')}",
         **({"ai_suggestion": None, "last_auto_reply_at": now()} if accepted else {}),
     }})
+    if follow_up:
+        await notify_needs_reply(db, workspace_id, conv, result["target"]["text"],
+                                 "Jane answered what she could; a person should confirm the rest", False,
+                                 settings["alert_emails"])
     return {"status": "auto_sent" if accepted else "auto_failed",
             "delivery": record.get("delivery")}
 
