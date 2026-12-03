@@ -187,3 +187,80 @@ def test_a_retry_that_fails_for_another_reason_is_not_swallowed(refusals):
 def test_a_refused_start_image_counts_as_worth_retrying_on_any_model():
     assert V.is_retryable(RuntimeError(IMAGE))
     assert not V.is_retryable(RuntimeError("content_policy_violation: prompt refused"))
+
+
+# ── speech that flows: sized clips, an off-screen voiceover, a line carried on from the one before ─────────────────
+
+def test_a_scene_with_nobody_in_it_gets_an_off_screen_voiceover_not_a_person_on_camera():
+    out = V.with_spoken_line("A plain handbag on a simple table, slow push-in", "Your product might not be the problem.",
+                             on_camera=False)
+    assert 'saying exactly: "Your product might not be the problem."' in out
+    assert "off-screen narrator" in out and "no speaker is shown" in out
+    assert "person on camera" not in out and "lips" not in out
+
+
+def test_the_speech_starts_at_once_and_runs_at_an_even_pace():
+    assert "no pause before the first word" in V.with_spoken_line("A woman at her desk", "Hello")
+
+
+def test_a_line_after_another_is_said_as_its_continuation():
+    out = V.with_spoken_line("x", "Sometimes, the way you're presenting it is.", on_camera=False,
+                             previous_line="Your product might not be the problem.")
+    assert '("Your product might not be the problem.", already said; do not say it again)' in out
+    assert "continuation" in out
+    assert "continuation" not in V.with_spoken_line("x", "Hello", previous_line="  ")
+
+
+@pytest.mark.parametrize("line, scene_seconds, expected", [
+    ("Your product might not be the problem.", 5, 4),      # 7 words: 2.8s + 1s room
+    ("Hi", 5, 3),                                           # never under the model's 3s minimum
+    ("one two three four five six seven eight nine ten eleven twelve thirteen", 5, 5),  # never over the scene
+    ("one two three four five six seven eight nine ten eleven twelve thirteen", 10, 7),
+])
+def test_a_spoken_clip_is_as_long_as_its_line_needs_and_never_longer_than_the_scene(line, scene_seconds, expected):
+    assert V.spoken_clip_seconds(line, scene_seconds, shortest=3) == expected
+
+
+@pytest.mark.parametrize("model", [V._WAN_3, V._OMNI_FLASH])
+def test_the_two_speech_models_get_a_clip_sized_to_the_line(sent, model):
+    _clip(model, "Your product might not be the problem.", {})
+    assert sent[-1][1]["duration"] == 4
+
+
+@pytest.mark.parametrize("model", [V._WAN_3, V._OMNI_FLASH])
+def test_a_scene_nobody_speaks_in_keeps_its_full_length(sent, model):
+    _clip(model, None, {})
+    assert sent[-1][1]["duration"] == 5
+
+
+def test_a_product_only_scene_is_sent_as_a_voiceover(sent):
+    scene = {"scene_number": 1, "frame_image_url": "https://img/f.png", "duration_seconds": 5,
+             "video_prompt": "A plain handbag on a simple table", "dialogue": "Your product might not be the problem."}
+    with pytest.raises(_Stop):
+        _run(V.VideoGenerationService._generate_scene_fal(scene, V._WAN_3, V.DEFAULT_AVATAR_VOICE, "job1"))
+    prompt = sent[-1][1]["prompt"]
+    assert "off-screen narrator" in prompt and "person on camera" not in prompt
+
+
+def test_each_scene_is_given_the_line_spoken_before_it(monkeypatch):
+    seen = []
+
+    class Col:
+        async def update_one(self, flt, update):
+            pass
+
+    async def fake_scene(scene, model, voice, job_id, notes=None):
+        seen.append(scene.get("previous_line"))
+        return "https://cdn/clip.mp4", 0.5
+
+    monkeypatch.setattr(V, "_jobs_collection", lambda: Col())
+    monkeypatch.setattr(V.VideoGenerationService, "_generate_scene_fal", staticmethod(fake_scene))
+    story = {"scenes": [
+        {"scene_number": 1, "duration_seconds": 5, "video_prompt": "x", "dialogue": "First line.", "frame_image_url": "u"},
+        {"scene_number": 2, "duration_seconds": 5, "video_prompt": "x", "dialogue": "Second line.", "frame_image_url": "u"},
+        {"scene_number": 3, "duration_seconds": 5, "video_prompt": "x", "dialogue": None, "frame_image_url": "u"},
+        {"scene_number": 4, "duration_seconds": 5, "video_prompt": "x", "dialogue": "Last.", "frame_image_url": "u"},
+    ]}
+    _run(V.VideoGenerationService.run_job("J1", story, [], "complex_cinematic"))
+    assert seen == ["", "First line.", "Second line.", ""]
+    assert "previous_line" not in story["scenes"][0]           # the stored storyboard is not changed

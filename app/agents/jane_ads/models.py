@@ -230,7 +230,11 @@ class CampaignPlan(BaseModel):
     # The other concepts being tested beside `creative`, one ad set each (concepts.py).
     concepts: list["AdCreative"] = Field(default_factory=list)
     # single_ad_set: every ad in one ad set. abo: one ad set each, budget split equally.
+    # grouped: ad_set_count ad sets, the ads spread across them (PRD WS5 budget table).
     ad_layout: str = "single_ad_set"
+    ad_set_count: int = 0
+    # The owner picked the layout themselves: the budget table no longer re-decides it.
+    ad_layout_chosen: bool = False
     # How many ads Jane is still working up to. One request can't make them all before
     # the connection times out, so the rest are added one at a time after the plan.
     concepts_wanted: int = 0
@@ -369,6 +373,15 @@ class AdCreative(BaseModel):
     DRAFT and RECOMPOSITE can carry either — `is_video` says which."""
     image_url: str = ""             # final creative media URL, hosted on Cloudinary
     is_video: bool = False           # True when image_url is actually a video
+    # Google video ads (google_video.py): a video already on YouTube (a pasted link) runs by
+    # this id; image_url is then only its thumbnail. video_still_url is the picture Display and
+    # Everywhere show beside a video (a still from it, or the owner's photo).
+    youtube_video_id: str = ""
+    video_still_url: str = ""
+    # Set when the ad promotes a post the owner already published, by hand or through
+    # URI: {"platform": "instagram"|"facebook", "post_id": "..."}. The ad then runs the
+    # post itself (keeping its likes and comments); image_url is only its preview.
+    existing_post: Optional[dict] = None
     # TikTok-only, additive: 2+ extra photos for a Carousel Ad (TikTok's real image-ad
     # format — a single bare static image isn't a valid TikTok ad unit at all, per
     # TikTok's own Carousel Ads docs). Empty for every Meta plan and every TikTok video
@@ -466,3 +479,5 @@ class LaunchResult(BaseModel):
     ad_ids: dict[str, str]
     platforms: list[Platform]
     launched: bool = True
+    # Things the client should know about how it launched (shown with the launch note).
+    notes: list[str] = []

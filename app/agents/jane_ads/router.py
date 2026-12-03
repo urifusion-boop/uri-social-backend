@@ -68,6 +68,26 @@ def _google_connection_message(state: str) -> str:
     return connection_message(state)
 
 
+def _said(e: Exception, status: int = 502) -> str:
+    """Any failure from Meta, TikTok or Google in plain words, never codes or raw replies.
+    The original is printed for the logs."""
+    from app.core.plain_errors import is_technical, plain
+    from .adapters.meta import MetaAPIError, plain_message
+    from .adapters.tiktok import TikTokAdsAPIError
+    print(f"[JaneAds] {type(e).__name__}: {e}", flush=True)
+    if isinstance(e, MetaAPIError):
+        return plain_message(e)
+    if isinstance(e, TikTokAdsAPIError):
+        said = (e.user_message or "").strip()
+        if said and not is_technical(said):
+            return f"TikTok didn't accept this: {said.rstrip('.')}."
+        return "TikTok didn't accept this. Please try again; if it keeps happening, contact support."
+    from .google_flow import GoogleAdsAPIError, friendly_error
+    if isinstance(e, GoogleAdsAPIError):
+        return friendly_error(e)
+    return plain(str(e), status)
+
+
 def _raise_http_for_meta_error(e: "MetaAPIError") -> None:
     """Meta's ad-account-level rate limit ("too many calls to this ad-account")
     is shared across every caller of that account — heavy testing/usage can trip
@@ -82,7 +102,10 @@ def _raise_http_for_meta_error(e: "MetaAPIError") -> None:
     from .adapters.meta import WhatsAppNotLinked
     if isinstance(e, WhatsAppNotLinked):
         raise HTTPException(status_code=409, detail=whatsapp_not_linked_message(e.whatsapp_number))
-    raise HTTPException(status_code=502, detail=str(e))
+    # Meta's full reply (step, codes) is for the logs; the client gets plain words.
+    from .adapters.meta import plain_message
+    print(f"[MetaAds] launch refused: {e}", flush=True)
+    raise HTTPException(status_code=502, detail=plain_message(e))
 
 
 def whatsapp_not_linked_message(number: str) -> str:
@@ -103,7 +126,7 @@ def _raise_http_for_tiktok_error(e: "TikTokAdsAPIError") -> None:
     signal exists yet for TikTok's Marketing API the way Meta's is_rate_limited
     flag does — every failure surfaces as a plain 502 until a real account shows
     which `code` values deserve the same special-cased treatment."""
-    raise HTTPException(status_code=502, detail=str(e))
+    raise HTTPException(status_code=502, detail=_said(e))
 
 
 class PlanRequestBody(BaseModel):
@@ -435,6 +458,119 @@ class CreativeForBrandBody(BaseModel):
     # works exactly as before; Day 1 -> Day 30 itself simply never has content to
     # build without it (fail-open, same as every other format's missing input).
     reference_image_url_2: str = ""
+    # source=existing_post: run a post the owner already published. reference_image_url
+    # is the post's picture (preview only) and description its caption.
+    post_platform: str = ""            # instagram | facebook
+    post_id: str = ""
+
+
+# ── The wizard's Ads step: the ads before the plan (ad_previews.py) ───────────
+
+class AdPreviewBody(BaseModel):
+    count: int = 1
+    description: str                 # what is advertised, and to whom (the Audience step)
+    city: str = ""
+    objective: str = ""              # the Goal step's objective (sales, leads, traffic, …)
+    destination_type: str = ""       # whatsapp | website | instagram_dm; blank = the brand's own
+    budget_ngn: float = 0
+    vsg01_format_id: str = ""        # the Style step's pick, for a single ad
+    platform: str = "meta"
+    # Several ads: what each says (an angle) and its style ("" = Jane's pick). Sets the count.
+    ads: list[dict] = []
+
+
+class AdPreviewRedoBody(BaseModel):
+    vsg01_format_id: str = ""        # make it again in this style; "" keeps the ad's style
+
+
+class AdPreviewEditBody(BaseModel):
+    headline: str = ""
+    primary_text: str = ""
+
+
+def _preview_error(e: Exception) -> HTTPException:
+    if isinstance(e, PermissionError):
+        return HTTPException(status_code=402, detail=str(e))
+    if isinstance(e, LookupError):
+        return HTTPException(status_code=404, detail=str(e))
+    return HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/ad-previews")
+async def start_ad_preview(body: AdPreviewBody, brand_ctx: dict = Depends(get_active_brand_context),
+                           db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+    """Jane starts making the campaign's ads; GET the preview to see each as it arrives."""
+    from . import ad_previews
+    try:
+        inputs = ad_previews.clean_inputs(
+            description=body.description, city=body.city, objective=body.objective,
+            destination_type=body.destination_type, budget_ngn=body.budget_ngn,
+            vsg01_format_id=body.vsg01_format_id, platform=body.platform, ads=body.ads)
+        return await ad_previews.start(db, brand_id=brand_ctx.get("brand_id") or "",
+                                       user_id=brand_ctx["user_id"], count=body.count, inputs=inputs)
+    except (PermissionError, LookupError, ValueError) as e:
+        raise _preview_error(e)
+
+
+@router.get("/ad-previews/{preview_id}")
+async def get_ad_preview(preview_id: str, brand_ctx: dict = Depends(get_active_brand_context),
+                         db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+    from . import ad_previews
+    doc = await ad_previews.get(db, brand_ctx.get("brand_id") or "", preview_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Those ads weren't found.")
+    return doc
+
+
+@router.patch("/ad-previews/{preview_id}/ads/{index}")
+async def edit_ad_preview(preview_id: str, index: int, body: AdPreviewEditBody,
+                          brand_ctx: dict = Depends(get_active_brand_context),
+                          db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+    from . import ad_previews
+    try:
+        return await ad_previews.edit(db, brand_id=brand_ctx.get("brand_id") or "", preview_id=preview_id,
+                                      index=index, headline=body.headline, primary_text=body.primary_text)
+    except (LookupError, ValueError) as e:
+        raise _preview_error(e)
+
+
+@router.delete("/ad-previews/{preview_id}/ads/{index}")
+async def remove_ad_preview(preview_id: str, index: int, brand_ctx: dict = Depends(get_active_brand_context),
+                            db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+    from . import ad_previews
+    try:
+        return await ad_previews.remove(db, brand_id=brand_ctx.get("brand_id") or "", preview_id=preview_id,
+                                        index=index)
+    except (LookupError, ValueError) as e:
+        raise _preview_error(e)
+
+
+@router.post("/ad-previews/{preview_id}/ads/{index}/redo")
+async def redo_ad_preview(preview_id: str, index: int, body: Optional[AdPreviewRedoBody] = None,
+                          brand_ctx: dict = Depends(get_active_brand_context),
+                          db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> dict:
+    from . import ad_previews
+    try:
+        return await ad_previews.redo(db, brand_id=brand_ctx.get("brand_id") or "", user_id=brand_ctx["user_id"],
+                                      preview_id=preview_id, index=index,
+                                      vsg01_format_id=(body.vsg01_format_id if body else ""))
+    except (PermissionError, LookupError, ValueError) as e:
+        raise _preview_error(e)
+
+
+@router.get("/existing-posts")
+async def existing_posts(
+    platform: str = Query("instagram"),
+    brand_ctx: dict = Depends(get_active_brand_context),
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+) -> dict:
+    """The owner's own recent posts on the connected account, to run as an ad."""
+    from . import existing_posts as posts
+    try:
+        return {"posts": await posts.list_posts(
+            db, brand_ctx["user_id"], brand_ctx.get("brand_id"), platform)}
+    except posts.PostsError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
 
 
 @router.post("/creative/for-brand")
@@ -457,7 +593,14 @@ async def creative_for_brand(
     destination_type = _destination["destination_type"]
     destination_cta = _destination["destination_cta"]
 
-    if body.source == "upload":
+    if body.source == "existing_post":
+        if body.post_platform not in ("instagram", "facebook") or not body.post_id:
+            raise HTTPException(status_code=400, detail="post_platform and post_id are required for source=existing_post")
+        from .creative import creative_from_existing_post
+        ad = creative_from_existing_post(
+            body.post_platform, body.post_id, body.reference_image_url, body.description,
+            is_video=body.is_video, destination_type=destination_type, destination_cta=destination_cta)
+    elif body.source == "upload":
         if not body.reference_image_url:
             raise HTTPException(status_code=400, detail="reference_image_url is required for source=upload")
         ad = await creative_from_upload(
@@ -605,8 +748,40 @@ async def suggest_ad_format(
         for s in ranked if s.strategy_id in by_id
     ]
     if not serialized:
-        return {"suggested": None, "alternatives": []}
-    return {"suggested": serialized[0], "alternatives": serialized[1:]}
+        return {"suggested": None, "alternatives": [], "needs_in_brief": {}}
+    # Fact-led styles this brief can't support (no event date, no offer, no price...): still listed so
+    # the picker can show them greyed with the reason, never suggested.
+    from .creative import get_brand_context
+    from .vsg01_orchestrator import brief_unmet_needs
+    user_id = brand_ctx.get("user_id") or ""
+    try:
+        brand_context = await get_brand_context(user_id, db, brand_ctx.get("brand_id")) if user_id else {}
+    except Exception:
+        brand_context = {}
+    needs = await brief_unmet_needs(
+        body.description or "", (brand_context or {}).get("brand_name", ""),
+        (brand_context or {}).get("industry", ""), brand_context,
+        only={f["format_id"] for f in serialized},
+    )
+    ready = [f for f in serialized if f["format_id"] not in needs]
+    suggested = ready[0] if ready else None
+    from . import ad_image_billing
+    from . import concepts as concepts_mod
+    listed_ids = {f["format_id"] for f in serialized}
+    return {
+        # Several ads: the styles that best carry each angle (what each ad says), best first. Ones this
+        # brief can't support yet are included (the picker shows them greyed, with what's missing);
+        # Jane's pick takes the first one this brief supports that no other ad is using.
+        "for_angles": {a: [f for f in concepts_mod.ANGLE_STYLES.get(a, []) if f in listed_ids]
+                       for a in concepts_mod.angle_keys()},
+        "suggested": suggested,
+        "alternatives": [f for f in serialized if f is not suggested],
+        "needs_in_brief": needs,
+        # What each style costs, and whether that's what's charged yet ("on"); in "shadow" the flat
+        # 1 credit is still charged and the picker shows no price.
+        "credits": {f["format_id"]: ad_image_billing.price(f["format_id"]) for f in serialized},
+        "billing_mode": ad_image_billing.mode(),
+    }
 
 
 @router.get("/creative/drafts")
@@ -654,7 +829,10 @@ async def list_wizard_drafts(
                 "payload": d.get("payload"),
                 "updated_at": d["updated_at"].isoformat() if d.get("updated_at") else None,
             }
-            for d in docs
+            # A draft saved by the old one-slot-per-brand version has no draft_id; it can't be resumed or
+            # deleted by id, and reading it crashed this whole list (500), so drafts from another device
+            # never loaded. It's skipped.
+            for d in docs if d.get("draft_id")
         ]
     }
 
@@ -786,6 +964,29 @@ async def creative_upload(
     return {"url": url, "is_video": is_video}
 
 
+class VideoCheckBody(BaseModel):
+    video_url: str = ""              # a video uploaded through /creative/upload or saved in Uri
+    youtube_link: str = ""           # or a video already on YouTube
+    placement: str = "demand_gen"    # display | demand_gen | pmax
+
+
+@router.post("/video/check")
+async def check_ad_video(body: VideoCheckBody, brand_ctx: dict = Depends(get_active_brand_context)) -> dict:
+    """What Google will make of a video before it's used (google_video.py): its length against this
+    placement's rules, its shape, its sound, and stills for placements that also show a picture."""
+    from . import google_video
+    from .adapters.google_visual import normalize_placement
+    placement = normalize_placement(body.placement)
+    try:
+        if body.youtube_link.strip():
+            return await google_video.check_youtube(body.youtube_link, placement)
+        if not body.video_url.strip():
+            raise ValueError("Add a video first.")
+        return await google_video.check_upload(body.video_url.strip(), placement)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 _VIDEO_MIME_EXT = {
     "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm",
     "video/x-matroska": "mkv", "video/x-msvideo": "avi", "video/3gpp": "3gp",
@@ -833,7 +1034,7 @@ async def wallet_topup(
     except MinimumTopUpError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Could not start payment: {e}")
+        raise HTTPException(status_code=502, detail=f"We couldn't start the payment. {_said(e)}")
     return {"status": "checkout_created", **result}
 
 
@@ -1333,7 +1534,7 @@ async def jane_wallet_fund(
     except MinimumTopUpError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"Could not start payment: {e}")
+        raise HTTPException(status_code=502, detail=f"We couldn't start the payment. {_said(e)}")
     return {"status": "checkout_created", **result}
 
 
@@ -1629,7 +1830,7 @@ async def jane_google_ads_link_existing(
         raise HTTPException(status_code=400, detail=str(e))
     except GoogleAdsConnectionError as e:
         print(f"⚠️  Google Ads REST failure: {e}")
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_said(e))
 
     if result.get("manager_link_status") == "refused":
         return {
@@ -1663,7 +1864,7 @@ async def jane_google_ads_signin_start(
     try:
         url = await start_signin(db, brand_ctx.get("user_id"), brand_ctx.get("brand_id"), body.return_to)
     except GoogleAdsConnectionError as e:
-        raise HTTPException(status_code=503, detail=str(e))
+        raise HTTPException(status_code=503, detail=_said(e))
     return {"auth_url": url}
 
 
@@ -1706,7 +1907,7 @@ async def jane_google_ads_signin_select(
         raise HTTPException(status_code=400, detail=str(e))
     except GoogleAdsConnectionError as e:
         print(f"⚠️  Google Ads REST failure: {e}")
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_said(e))
 
 
 class GoogleModeBody(BaseModel):
@@ -1859,7 +2060,7 @@ async def jane_google_ads_create_account(
         raise HTTPException(status_code=409, detail="google_ads_mcc_not_eligible_to_create")
     except GoogleAdsConnectionError as e:
         print(f"⚠️  Google Ads REST failure: {e}")
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_said(e))
 
 
 @router.get("/google/connection/status")
@@ -2058,7 +2259,7 @@ async def admin_google_manager_accounts(
     try:
         return {"accounts": await manager_accounts(db)}
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"{friendly_error(e)} (Google said: {e})")
+        raise HTTPException(status_code=502, detail=_said(e))
 
 
 @router.post("/admin/google/uri-accounts")
@@ -2103,7 +2304,7 @@ async def admin_create_google_uri_account(
     except UriAccountError as e:
         raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
-        raise HTTPException(status_code=502, detail=f"{friendly_error(e)} (Google said: {e})")
+        raise HTTPException(status_code=502, detail=_said(e))
 
 
 @router.get("/admin/google/billing-options")
@@ -2119,7 +2320,7 @@ async def admin_google_billing_options(
         options = await billing_options(db)
     except Exception as e:
         # Admin-only: Google's exact words help more than a friendly summary here.
-        raise HTTPException(status_code=502, detail=f"{friendly_error(e)} (Google said: {e})")
+        raise HTTPException(status_code=502, detail=_said(e))
     return {"automatic_billing": bool(options), "payments_accounts": options}
 
 
@@ -2366,7 +2567,7 @@ async def google_test_launch(
     except AdsConnectionRequired as e:
         raise HTTPException(status_code=409, detail=_google_connection_message(e.state.value))
     except GoogleAdsConnectionError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_said(e))
 
     business_id = f"google_test_{uuid.uuid4().hex[:8]}"
     creative = None
@@ -2402,7 +2603,7 @@ async def google_test_launch(
     except LowClicksWarning as e:
         raise HTTPException(status_code=400, detail=str(e))
     except GoogleAdsAPIError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_said(e))
     except (ValueError, NotImplementedError) as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -2429,7 +2630,7 @@ async def _google_test_adapter(db, brand_ctx: dict, campaign_id: str):
     except AdsConnectionRequired as e:
         raise HTTPException(status_code=409, detail=_google_connection_message(e.state.value))
     except GoogleAdsConnectionError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_said(e))
     record = await db[GOOGLE_CAMPAIGNS].find_one({"campaign_id": campaign_id, "customer_id": conn["customer_id"]})
     if not record or not str(record.get("business_id", "")).startswith("google_test_"):
         raise HTTPException(status_code=404, detail="That isn't a test campaign created from here.")
@@ -2457,7 +2658,7 @@ async def google_test_launch_read(
         clicks = await adapter.poll_conversations(campaign_id)
         paused = await adapter.pause_ad(campaign_id, str(record.get("ad_id") or ""))
     except GoogleAdsAPIError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_said(e))
     return {
         **info,
         "checks": {
@@ -2481,7 +2682,7 @@ async def google_test_launch_remove(
     try:
         return await adapter.remove_campaign(campaign_id)
     except GoogleAdsAPIError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_said(e))
 
 
 class MetaLaunchFromMessageBody(BaseModel):
@@ -2502,6 +2703,10 @@ class MetaLaunchFromMessageBody(BaseModel):
     reference_image_url: str = ""         # required for creative_source=upload/recomposite (from
                                           # /creative/upload)
     is_video: bool = False                # is reference_image_url a video?
+    # Google video ads: a video already on YouTube (reference_image_url is then its thumbnail),
+    # and the picture shown beside a video on Display and Everywhere (google_video.py).
+    youtube_video_id: str = ""
+    video_still_url: str = ""
     # TikTok-only, additive: 2+ extra photos for a TikTok Carousel Ad, alongside (never
     # instead of) reference_image_url/is_video above — a lone static image isn't a valid
     # TikTok ad unit at all (TikTok is video OR carousel, never single-image), so this is
@@ -2515,6 +2720,14 @@ class MetaLaunchFromMessageBody(BaseModel):
     # Ignored for every other platform and for a video upload.
     extra_image_urls: list[str] = []
     draft_id: str = ""                    # required for creative_source=draft (from /creative/drafts)
+    # creative_source=preview: the ads the owner already saw and approved on the wizard's Ads step
+    # (POST /jane-ads/ad-previews). The plan runs exactly those; nothing is made or charged again.
+    preview_id: str = ""
+    # creative_source=existing_post: a post already published on the brand's account.
+    # reference_image_url is its picture (preview only).
+    existing_post_platform: str = ""      # instagram | facebook
+    existing_post_id: str = ""
+    existing_post_caption: str = ""
     reuse_image_url: str = ""             # a refinement — keep the prior plan's image instead of
                                           # regenerating (a targeting/budget tweak shouldn't burn a
                                           # credit or swap the visual). Ignored for upload/draft.
@@ -2719,6 +2932,27 @@ async def _resolve_creative_path(body: MetaLaunchFromMessageBody, brand_ctx: dic
     return cp.provenance("ugc", ugc_kind=body.ugc_kind, rights_confirmed=body.ugc_rights_confirmed)
 
 
+async def _preview_creative(db, brand_ctx: dict, preview_id: str, plan, creative_platform: str,
+                            destination_type, destination_cta: str):
+    """The plan's ads, when the owner already saw them on the wizard's Ads step: the first is the
+    plan's ad and, on Meta, the rest are the others it tests. Nothing is made or charged here."""
+    from . import ad_previews
+    from .destination import coerce_type, cta_label
+    ready = await ad_previews.ads_for_plan(db, brand_ctx.get("brand_id") or "", preview_id)
+    if not ready:
+        raise HTTPException(status_code=400, detail="Those ads aren't ready yet. Go back to the Ads step and "
+                                                    "wait for Jane to finish them.")
+    # Made before the plan settled where the button goes: say what this plan's tap does.
+    cta = cta_label(coerce_type(getattr(destination_type, "value", destination_type)), destination_cta)
+    for ad in ready:
+        ad.cta = cta
+    creative = ready[0]
+    if creative_platform == Platform.META.value and len(ready) > 1:
+        creative.concept = creative.concept or "ad-1"
+        plan.concepts = ready[1:]
+    return creative
+
+
 def _listed_areas(names: list[str]) -> str:
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
@@ -2822,6 +3056,11 @@ async def _build_campaign_plan(
         raise HTTPException(status_code=400, detail=f"reference_image_url is required for creative_source={body.creative_source}")
     if body.creative_source == "draft" and not body.draft_id:
         raise HTTPException(status_code=400, detail="draft_id is required for creative_source=draft")
+    if body.creative_source == "existing_post" and (
+            body.existing_post_platform not in ("instagram", "facebook")
+            or not body.existing_post_id or not body.reference_image_url):
+        raise HTTPException(status_code=400, detail="existing_post_platform, existing_post_id and "
+                                                    "reference_image_url are required for creative_source=existing_post")
 
     # Tie the campaign to the caller's active brand so it shows up in their
     # campaign list; fall back to a random id only if there's no brand context.
@@ -3078,8 +3317,8 @@ async def _build_campaign_plan(
     # unrelated "sporteinstein.com" left over from an earlier campaign.
     if req.goal != Goal.FOLLOWERS and requested_destination not in ("", "ask"):
         from .destination import (
-            VALUE_FIELD_FOR_TYPE, cta_choice_list, options_for_platform, selected_for_objective,
-            set_brand_destination,
+            VALUE_FIELD_FOR_TYPE, cta_choice_list, get_brand_destination, options_for_platform,
+            selected_for_objective, set_brand_destination,
         )
         # The goal the client has picked so far (None until they have): a destination
         # their goal cannot use is never offered, so a Traffic campaign has no WhatsApp.
@@ -3110,6 +3349,12 @@ async def _build_campaign_plan(
 
         value = (body.destination_value or "").strip()
         field = VALUE_FIELD_FOR_TYPE[destination_type.value]
+        if not value and destination_type == DestinationType.WEBSITE and _typed_website:
+            # Website chosen with the box left blank: the address already saved wins (it may be the one
+            # just typed into the picker); the address written in the brief only when none is saved.
+            _saved = await get_brand_destination(db, brand_ctx.get("brand_id"))
+            if not (_saved.get("website_url") or "").strip():
+                value = _typed_website
         if destination_type == DestinationType.WHATSAPP and value:
             # The number lives in TWO places by existing design: the ads connection
             # (which the launch gate reads) and the brand settings (which the
@@ -3133,9 +3378,14 @@ async def _build_campaign_plan(
                 **({field: value} if value and field != "whatsapp_number" else {}),
             )
         except ValueError as e:
-            return _early_destination_error(str(e))
-        from .threads import mark_destination_answered
-        await mark_destination_answered(db, brand_ctx.get("brand_id"), body.thread_id)
+            if value:
+                return _early_destination_error(str(e))
+            # Nothing typed and nothing saved yet: not an error the client made. Leave it unsaved and
+            # unanswered; the destination question below asks for the address, pre-filled where we can.
+            brand_destination = await get_brand_destination(db, brand_ctx.get("brand_id"))
+        else:
+            from .threads import mark_destination_answered
+            await mark_destination_answered(db, brand_ctx.get("brand_id"), body.thread_id)
 
     # A budget that can't run is said before the client picks an audience, not after.
     budget_check = plan_campaign(req, funded_amount_ngn=req.budget_ngn, total_funded_wallets_ngn=req.budget_ngn)
@@ -3613,6 +3863,12 @@ async def _build_campaign_plan(
             geo_pockets=variant_geo_pockets, destination_type=destination_type.value,
             destination_cta=destination_cta,
         )
+    elif body.creative_source == "existing_post":
+        from .creative import creative_from_existing_post
+        creative = creative_from_existing_post(
+            body.existing_post_platform, body.existing_post_id, body.reference_image_url,
+            body.existing_post_caption, is_video=body.is_video,
+            destination_type=destination_type.value, destination_cta=destination_cta)
     elif body.creative_source == "upload":
         creative = await creative_from_upload(
             business_name, category, body.reference_image_url, req.goal.value, creative_brief,
@@ -3674,6 +3930,9 @@ async def _build_campaign_plan(
         )
         if creative is None:
             raise HTTPException(status_code=404, detail="Draft not found or has no image")
+    elif body.creative_source == "preview":
+        creative = await _preview_creative(db, brand_ctx, body.preview_id, plan, creative_platform,
+                                           destination_type, destination_cta)
     elif body.reuse_image_url:
         # Refinement of an existing plan (e.g. "target lagos and abuja", "make it ₦10k") —
         # keep the image from the prior plan. Copy is still rewritten to match any changed
@@ -3691,11 +3950,21 @@ async def _build_campaign_plan(
         # uploaded photo/video or a reused draft (PRD §5.1) doesn't touch this at all.
         from app.services.CreditService import credit_service
 
-        if not await credit_service.check_sufficient_credits(user_id, required=1):
+        from . import ad_image_billing
+        # The balance must cover the ad: the picked style's price once ad image billing is on (else the
+        # flat 1 credit). When Jane chooses, she leaves out styles the balance can't pay for.
+        _needed = ad_image_billing.credits_needed(body.vsg01_format_id)
+        if not await credit_service.check_sufficient_credits(user_id, required=_needed):
             raise HTTPException(
                 status_code=402,
-                detail="You're out of content credits — top up to generate a new ad image, or upload your own photo/video instead.",
+                detail=(f"This style takes {_needed} content credits — top up, or pick another style."
+                        if _needed > 1 else
+                        "You're out of content credits — top up to generate a new ad image, or upload your own photo/video instead."),
             )
+        _unaffordable: list[str] = []
+        if ad_image_billing.mode() == "on":  # also covers a fallback from a picked style
+            _wallet = await credit_service.get_user_wallet(user_id)
+            _unaffordable = ad_image_billing.styles_costing_more_than(_wallet.credits_remaining if _wallet else 0)
         n_concepts = min(max(1, body.concepts), _concepts_allowed(plan, creative_platform))
         if n_concepts > 1 and not await credit_service.check_sufficient_credits(user_id, required=n_concepts):
             raise HTTPException(
@@ -3718,25 +3987,52 @@ async def _build_campaign_plan(
                 # bails early, and the ad ships with corpus_coverage="none".
                 budget_ngn=float(parsed.budget_ngn or 0),
                 vsg01_format_id=None if angle else body.vsg01_format_id, platform=copy_platform,
+                exclude_format_ids=_unaffordable or None,
             )
 
-        if n_concepts > 1:
-            # The first ad now; the page adds the rest through POST /plan/{id}/ads.
-            first_angle = concepts_mod.ANGLES[0][0]
-            creative = await _one(first_angle)
-            creative.concept = first_angle
-            plan.concepts_wanted = n_concepts
-        else:
-            creative = await _one()
+        from app.utils.image_usage import counting as _counting_images
+        from . import ad_image_billing
+        with _counting_images() as _image_calls:
+            if n_concepts > 1:
+                # The first ad now; the page adds the rest through POST /plan/{id}/ads.
+                first_angle = concepts_mod.ANGLES[0][0]
+                creative = await _one(first_angle)
+                creative.concept = first_angle
+                plan.concepts_wanted = n_concepts
+            else:
+                creative = await _one()
         if creative.image_url:
             # "reason" is a strict Literal on CreditTransaction — "campaign_generation"
-            # (the function's own default) is the closest existing match.
-            await credit_service.deduct_credit(user_id, campaign_id=business_id, reason="campaign_generation")
+            # (the function's own default) is the closest existing match. The amount is the flat 1
+            # credit unless ad image billing is "on" (then the style's price — ad_image_billing.py).
+            _charged = ad_image_billing.credits_to_charge(creative.vsg01_format_id)
+            await credit_service.deduct_credit(user_id, campaign_id=business_id, reason="campaign_generation",
+                                               amount=_charged)
+            await ad_image_billing.record(
+                db, user_id=user_id, brand_id=brand_ctx.get("brand_id"), campaign_id=business_id,
+                format_id=creative.vsg01_format_id, image_calls=_image_calls.n, charged=_charged)
     if (not creative.headline) if (creative_platform == Platform.GOOGLE.value and not google_visual) \
             else (not creative.image_url):
         # Empty creative almost always means the image/copy model failed (often the
         # same quota/outage that breaks parsing), so give the same clear message.
         raise HTTPException(status_code=503, detail=_AI_DIFFICULTIES)
+
+    if google_visual and body.creative_source == "upload":
+        # Google video ads (google_video.py): a pasted YouTube video runs by its id; an uploaded
+        # video starts its trip to YouTube now, so it's ready (or nearly) by the time of launch.
+        if body.youtube_video_id:
+            from . import google_video
+            creative.youtube_video_id = google_video.youtube_id(body.youtube_video_id)
+        creative.video_still_url = body.video_still_url or creative.video_still_url
+        if creative.is_video and not creative.youtube_video_id:
+            try:
+                from . import google_flow, google_video
+                _adapter, _ = await google_flow.adapter_for_launch(db, brand_ctx)
+                _up = await google_video.prepare(db, _adapter, creative.image_url, creative.headline or business_name)
+                print(f"[google_video] plan {business_id}: video upload {_up.get('upload_id')} "
+                      f"is {_up.get('status')}", flush=True)
+            except Exception as e:   # the launch tries again; never fail a plan over this
+                print(f"[google_video] early upload not started: {e!r}", flush=True)
 
     if creative_prov:
         from .creative_paths import disclose
@@ -4080,6 +4376,8 @@ def _plan_response_dict(built: _PlanBuildResult) -> dict:
         "creative": plan.creative.model_dump(mode="json"),
         "concepts": [c.model_dump(mode="json") for c in plan.concepts],
         "ad_layout": plan.ad_layout,
+        "ad_set_count": _ad_set_total(plan),
+        "recommended_structure": _recommended_structure(plan),
         "concepts_wanted": plan.concepts_wanted,
         "can_split": bool(plan.platforms and _can_split_ads(plan)),
         "shoot_script": plan.shoot_script.model_dump(mode="json") if plan.shoot_script else None,
@@ -4134,9 +4432,15 @@ async def _do_launch(built: _PlanBuildResult, body_message: str, body_business_n
         adapter = TikTokAdsAdapter(db, advertiser_id=settings.TIKTOK_ADS_ADVERTISER_ID, access_token=settings.TIKTOK_ADS_ACCESS_TOKEN)
     else:
         adapter = MetaAdPlatformAdapter(db, access_token=settings.META_ADS_ACCESS_TOKEN)
+    from .google_video import VideoFailed, VideoNotReady
     try:
         launch = await adapter.launch_campaign(plan, auth)
     except LowClicksWarning as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except VideoNotReady as e:
+        # Still being processed by YouTube: the page waits and launches again (WizardReviewStep).
+        raise HTTPException(status_code=409, detail=str(e))
+    except VideoFailed as e:
         raise HTTPException(status_code=400, detail=str(e))
     except google_flow.GoogleAdsAPIError as e:
         google_flow.raise_http(e)
@@ -4198,6 +4502,8 @@ async def _do_launch(built: _PlanBuildResult, body_message: str, body_business_n
                        "press ▶ on this campaign.")
         if (await google_flow.get_mode(db, brand_ctx.get("brand_id"))) == "own":
             ads_manager_url = google_flow.ads_url(google_conn.get("customer_id", ""))
+    if launch.notes:
+        launch_note = " ".join(p for p in [*launch.notes, launch_note or ""] if p)
     return {
         "stage": "launched",
         "understood": built.understood,
@@ -4225,6 +4531,20 @@ async def _refund_undelivered_ad(brand_ctx: dict, business_id: str) -> None:
         await credit_service.refund_credit(brand_ctx.get("user_id") or "", campaign_id=business_id)
     except Exception as e:
         print(f"[credits] refund after dropped connection failed: {e}", flush=True)
+
+
+def _ad_set_total(plan) -> int:
+    from . import concepts as concepts_mod
+    return concepts_mod.ad_set_total(1 + len(plan.concepts), plan.ad_layout, plan.ad_set_count)
+
+
+def _recommended_structure(plan) -> Optional[dict]:
+    """The PRD budget table's ads/ad sets for this plan's daily budget (Meta only)."""
+    from . import concepts as concepts_mod
+    if not plan.platforms or plan.platforms[0].platform != Platform.META:
+        return None
+    p = plan.platforms[0]
+    return concepts_mod.budget_structure(p.budget_ngn / max(1, p.days))
 
 
 def _can_split_ads(plan) -> bool:
@@ -4487,15 +4807,29 @@ async def _pending_meta_plan(db, plan_id: str, brand_ctx: dict) -> tuple[dict, C
     return doc, plan
 
 
+def _apply_budget_layout(plan: CampaignPlan) -> None:
+    """Lay the plan's ads out the way the PRD's budget table says — unless the owner chose."""
+    from . import concepts as concepts_mod
+    p = plan.platforms[0]
+    ads = 1 + len(plan.concepts)
+    if not plan.ad_layout_chosen:
+        plan.ad_layout, plan.ad_set_count = concepts_mod.layout_for_budget(p.budget_ngn, p.days, ads)
+    elif plan.ad_layout == concepts_mod.ABO and not concepts_mod.can_split(p.budget_ngn, p.days, ads):
+        plan.ad_layout, plan.ad_set_count = concepts_mod.SINGLE_AD_SET, 1
+
+
 async def _save_plan_ads(db, plan_id: str, plan: CampaignPlan) -> dict:
     from . import concepts as concepts_mod
+    _apply_budget_layout(plan)
     await db["jane_ads_pending_plans"].update_one(
         {"plan_id": plan_id}, {"$set": {"plan": plan.model_dump(mode="json")}})
     p = plan.platforms[0]
     ads = 1 + len(plan.concepts)
     return {"plan_id": plan_id, "concepts": [c.model_dump(mode="json") for c in plan.concepts],
-            "ad_layout": plan.ad_layout, "concepts_wanted": plan.concepts_wanted,
-            "can_split": concepts_mod.can_split(p.budget_ngn, p.days, ads)}
+            "ad_layout": plan.ad_layout, "ad_set_count": concepts_mod.ad_set_total(ads, plan.ad_layout, plan.ad_set_count),
+            "concepts_wanted": plan.concepts_wanted,
+            "can_split": concepts_mod.can_split(p.budget_ngn, p.days, ads),
+            "recommended": concepts_mod.budget_structure(p.budget_ngn / max(1, p.days))}
 
 
 @router.post("/meta/plan/{plan_id}/ads")
@@ -4538,13 +4872,20 @@ async def meta_plan_add_ad(
     if body.source == "generate":
         if not await credit_service.check_sufficient_credits(user_id, required=1):
             raise HTTPException(status_code=402, detail="You're out of content credits. Top up, or add your own photo or video.")
+        from . import ad_image_billing
+        _wallet = await credit_service.get_user_wallet(user_id)
+        # Billing on: a style this balance can't pay for is never picked for the extra ad.
+        _unaffordable = ad_image_billing.styles_costing_more_than(_wallet.credits_remaining if _wallet else 0)
         angle = concepts_mod.next_angle([c.concept for c in [plan.creative, *plan.concepts]])
-        ad = await generate_ad_creative(
-            name, req.category, req.goal.value, concepts_mod.brief_for(clean_brief, angle),
-            behaviour=plan.behaviour.value, budget_ngn=req.budget_ngn,
-            exclude_format_ids=[c.vsg01_format_id for c in [plan.creative, *plan.concepts] if c.vsg01_format_id],
-            image_layout=concepts_mod.layout_for(angle),
-            **shared)
+        from app.utils.image_usage import counting as _counting_images
+        with _counting_images() as _added_image_calls:
+            ad = await generate_ad_creative(
+                name, req.category, req.goal.value, concepts_mod.brief_for(clean_brief, angle),
+                behaviour=plan.behaviour.value, budget_ngn=req.budget_ngn,
+                exclude_format_ids=[c.vsg01_format_id for c in [plan.creative, *plan.concepts] if c.vsg01_format_id]
+                + _unaffordable,
+                image_layout=concepts_mod.layout_for(angle),
+                **shared)
         ad.concept = angle
     else:
         path_body = MetaLaunchFromMessageBody(
@@ -4568,13 +4909,16 @@ async def meta_plan_add_ad(
     if blocking:
         raise HTTPException(status_code=400, detail=f"Can't use this ad — {blocking[0].guidance}")
     if body.source == "generate":
-        await credit_service.deduct_credit(user_id, campaign_id=doc["business_id"], reason="campaign_generation")
+        from . import ad_image_billing
+        _charged = ad_image_billing.credits_to_charge(ad.vsg01_format_id)
+        await credit_service.deduct_credit(user_id, campaign_id=doc["business_id"], reason="campaign_generation",
+                                           amount=_charged)
+        await ad_image_billing.record(
+            db, user_id=user_id, brand_id=brand_ctx.get("brand_id"), campaign_id=doc["business_id"],
+            format_id=ad.vsg01_format_id, image_calls=_added_image_calls.n, charged=_charged)
     plan.concepts.append(ad)
     if 1 + len(plan.concepts) >= plan.concepts_wanted:
         plan.concepts_wanted = 0
-    p = plan.platforms[0]
-    if not concepts_mod.can_split(p.budget_ngn, p.days, 1 + len(plan.concepts)):
-        plan.ad_layout = concepts_mod.SINGLE_AD_SET
     saved = await _save_plan_ads(db, plan_id, plan)
     # Kept on the plan, but the client may never see it: don't charge for that.
     if body.source == "generate" and request is not None and await request.is_disconnected():
@@ -4665,17 +5009,23 @@ async def meta_plan_set_layout(
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
     brand_ctx: dict = Depends(get_active_brand_context),
 ) -> dict:
-    """All the ads in one ad set, or one ad set each with an equal budget."""
+    """All the ads in one ad set, one ad set each with an equal budget, or "auto": whatever the
+    PRD budget table recommends for this budget (which may group the ads into a few ad sets)."""
     from . import concepts as concepts_mod
-    if body.layout not in (concepts_mod.SINGLE_AD_SET, concepts_mod.ABO):
+    if body.layout not in (concepts_mod.SINGLE_AD_SET, concepts_mod.ABO, "auto"):
         raise HTTPException(status_code=400, detail="Unknown layout.")
     _, plan = await _pending_meta_plan(db, plan_id, brand_ctx)
     p = plan.platforms[0]
     ads = 1 + len(plan.concepts)
+    if body.layout == "auto":
+        plan.ad_layout_chosen = False
+        return await _save_plan_ads(db, plan_id, plan)
     if body.layout == concepts_mod.ABO and not concepts_mod.can_split(p.budget_ngn, p.days, ads):
         raise HTTPException(status_code=400, detail=f"Each ad set needs at least ₦{C.MIN_DAILY_SPEND_NGN:,.0f} a day. "
                                                     "Raise the budget or test fewer ads.")
     plan.ad_layout = body.layout
+    plan.ad_set_count = ads if body.layout == concepts_mod.ABO else 1
+    plan.ad_layout_chosen = True
     return await _save_plan_ads(db, plan_id, plan)
 
 
@@ -4732,6 +5082,7 @@ async def meta_plan_status(
         "campaign_id": doc.get("campaign_id") or "",
         "platform": (platforms[0] or {}).get("platform") or "",
         "last_launch_error": doc.get("last_launch_error") or "",
+        "launch_note": doc.get("launch_note") or "",
     }
 
 
@@ -4795,9 +5146,11 @@ async def meta_launch_plan(
     require_whatsapp = (
         plan.goal != Goal.FOLLOWERS and destination_type == DestinationType.WHATSAPP
     )
-    if plan.platforms and plan.platforms[0].platform == Platform.GOOGLE:
-        # Google runs in the brand's own Google Ads account — there is no Meta Page.
-        # Its own gate (linked account, re-checked with Google) runs in _do_launch.
+    if plan.platforms and plan.platforms[0].platform in (Platform.GOOGLE, Platform.TIKTOK):
+        # Google runs in the brand's own Google Ads account, TikTok under URI's own
+        # advertiser and identity — neither has a Meta Page, so a lapsed Facebook
+        # connection must not block them (plan time already skips it for TikTok).
+        # Google's own gate (linked account, re-checked with Google) runs in _do_launch.
         from .whatsapp import get_brand_whatsapp
         ads_conn = {"page_id": "", "whatsapp_number": await get_brand_whatsapp(db, brand_id) or ""}
     else:
@@ -4987,7 +5340,8 @@ async def meta_launch_plan(
         print(f"[launch] campaign {campaign_id} created but post-launch bookkeeping failed: {e}", flush=True)
         result["wallet"] = {"charged_ngn": 0.0, "charge_failed": True}
 
-    await gov.mark_launched(db, plan_id, actor, campaign_id, config_hash=config)
+    await gov.mark_launched(db, plan_id, actor, campaign_id, config_hash=config,
+                            launch_note=((result.get("launch") or {}).get("note") or ""))
     await gov.audit(db, brand_id, campaign_id, "campaign_published", actor, plan_id=plan_id,
                     status="paused", config_hash=config)
     return result
@@ -5491,6 +5845,23 @@ async def _ask_edit_ad(plan_id: str, doc: dict, plan: CampaignPlan, req: Campaig
         changed.append("caption is rewritten" if headline != cur_headline else f"caption now reads “{text}”")
     what = " and its ".join(changed) if changed else "words are unchanged — that's already how it reads"
     return await _say(f"Done — ad {n}'s {what}.", ad_number=n, **updated)
+
+
+@router.get("/budget-suggestions")
+async def budget_suggestions(platform: str = "meta", days: int = 7,
+                             brand_ctx: dict = Depends(get_active_brand_context)) -> dict:
+    """Suggested budgets for the campaign builder, each saying what it buys."""
+    from .budget_suggestions import suggest
+    return suggest(platform, days)
+
+
+@router.get("/budget-structure")
+async def budget_structure(budget_ngn: float = 0.0, days: int = 7,
+                           brand_ctx: dict = Depends(get_active_brand_context)) -> dict:
+    """How many ads, in how many ad sets, this Meta budget should test (PRD WS5 budget table)."""
+    from .concepts import budget_structure as structure_for
+    days = max(1, int(days or 1))
+    return {"days": days, **structure_for(float(budget_ngn or 0) / days)}
 
 
 @router.get("/meta/campaigns")
@@ -6064,7 +6435,8 @@ async def extend_quote(
     try:
         sched = await adapter.fetch_adset_schedule(campaign_id)
     except MetaAPIError as e:
-        raise HTTPException(status_code=502, detail=f"Could not read the campaign from Meta: {e}")
+        raise HTTPException(status_code=502, detail="We couldn't load this campaign from Meta just now. "
+                                                    f"{_said(e)}")
 
     markup = float(record.get("ad_spend_markup") or C.LEGACY_AD_SPEND_MARKUP)
     try:
@@ -6156,7 +6528,7 @@ async def extend_campaign(
         try:
             confirmed = await adapter.extend_adgroup(sched["adgroup_id"], new_budget, ends_at)
         except TikTokAdsAPIError as e:
-            raise HTTPException(status_code=502, detail=f"TikTok did not accept the new end date: {e}")
+            raise HTTPException(status_code=502, detail=f"The new end date wasn't saved. {_said(e)}")
 
         try:
             await wallet.charge_ad_spend(record["business_id"], q["total_due_ngn"],
@@ -6193,7 +6565,8 @@ async def extend_campaign(
     try:
         sched = await adapter.fetch_adset_schedule(campaign_id)
     except MetaAPIError as e:
-        raise HTTPException(status_code=502, detail=f"Could not read the campaign from Meta: {e}")
+        raise HTTPException(status_code=502, detail="We couldn't load this campaign from Meta just now. "
+                                                    f"{_said(e)}")
 
     markup = float(record.get("ad_spend_markup") or C.LEGACY_AD_SPEND_MARKUP)
     try:
@@ -6227,7 +6600,7 @@ async def extend_campaign(
                 detail="This campaign has been deleted on Meta, so it cannot be "
                        "continued. Describe it to Jane again to run a new one.",
             )
-        raise HTTPException(status_code=502, detail=f"Meta did not accept the new end date: {e}")
+        raise HTTPException(status_code=502, detail=f"The new end date wasn't saved. {_said(e)}")
 
     # Only now. Meta has confirmed the campaign runs longer, so the client is paying
     # for delivery that exists.
@@ -6349,7 +6722,8 @@ async def get_live_targeting(
     try:
         live = await adapter.fetch_adset_targeting(campaign_id)
     except MetaAPIError as e:
-        raise HTTPException(status_code=502, detail=f"Could not read the campaign from Meta: {e}")
+        raise HTTPException(status_code=502, detail="We couldn't load this campaign from Meta just now. "
+                                                    f"{_said(e)}")
 
     delivering = (live.get("effective_status") or "").upper() == "ACTIVE"
     return {
@@ -6467,7 +6841,8 @@ async def edit_live_targeting(
     try:
         live = await adapter.fetch_adset_targeting(campaign_id)
     except MetaAPIError as e:
-        raise HTTPException(status_code=502, detail=f"Could not read the campaign from Meta: {e}")
+        raise HTTPException(status_code=502, detail="We couldn't load this campaign from Meta just now. "
+                                                    f"{_said(e)}")
 
     current = live["targeting"]
     fingerprint = targeting_fingerprint(current)
@@ -7429,7 +7804,9 @@ async def corpus_upload(
         try:
             rows = read_records_sheet(tmp_path)
         except Exception as e:                       # noqa: BLE001 — a bad sheet is a 400
-            raise HTTPException(status_code=400, detail=f"Could not read that workbook: {e}")
+            print(f"[JaneAds] workbook unreadable: {e}", flush=True)
+            raise HTTPException(status_code=400, detail="We couldn't read that file. Upload the Excel "
+                                                        "workbook (.xlsx) exactly as it was exported, then try again.")
 
         store = MongoStrategyStore(db)
         if not dry_run:

@@ -10,6 +10,7 @@ from typing import Optional
 from fastapi import APIRouter, Body, Depends, HTTPException
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
+from app.core.ai_credit import unavailable_message
 from app.dependencies import get_active_brand_context, get_db_dependency
 
 
@@ -22,6 +23,14 @@ from . import creative, engine, evaluate, forecast, leads, metrics
 from . import policy as pol
 from . import stages
 from .detect import totals_for_ui
+
+
+from app.core.plain_errors import plain as _plain_text
+
+
+def _plain(e: Exception) -> str:
+    print(f"[Growth] {type(e).__name__}: {e}", flush=True)
+    return _plain_text(str(e), 502)
 
 router = APIRouter(prefix="/jane-ads/growth", tags=["Jane + Ads — Growth Intelligence"])
 
@@ -445,7 +454,7 @@ async def make_variation(campaign_id: str, payload: dict = Body(...),
     try:
         source = await variations.read_source(adapter, source_ad)
     except RuntimeError as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_plain(e))
     ad = await generate_ad_creative(
         r.get("display_name") or r.get("name") or "Your Business", r.get("category") or "",
         r.get("goal") or "messages",
@@ -455,7 +464,8 @@ async def make_variation(campaign_id: str, payload: dict = Body(...),
         destination_type=r.get("destination_type") or "whatsapp",
         destination_cta=r.get("destination_cta") or "")
     if not ad.image_url:
-        raise HTTPException(status_code=503, detail="We couldn't make that ad just now. Please try again.")
+        raise HTTPException(status_code=503, detail=await unavailable_message(
+            db, "We couldn't make that ad just now. Please try again.", not_charged=True))
     if any(v.severity == Severity.BLOCK for v in review_ad_creative(ad.headline, ad.primary_text).violations):
         raise HTTPException(status_code=400, detail="That version didn't pass the ad policy check. Please try again.")
     try:
@@ -463,7 +473,7 @@ async def make_variation(campaign_id: str, payload: dict = Body(...),
             adapter, source, ad.headline, ad.primary_text, ad.image_url,
             f"JaneAds-{r.get('business_id')}-ad-variation-{len(ad_ids) + 1}")
     except (RuntimeError, ValueError) as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=_plain(e))
     await credit_service.deduct_credit(user_id, campaign_id=campaign_id, reason="campaign_generation")
     await db["jane_ads_meta_campaigns"].update_one(
         {"campaign_id": campaign_id}, {"$set": {"ad_ids": [*ad_ids, new_ad]}})

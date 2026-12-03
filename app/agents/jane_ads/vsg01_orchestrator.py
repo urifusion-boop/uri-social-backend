@@ -178,8 +178,17 @@ NO_PHOTO_FORMAT_IDS = frozenset({
     # resolves to None and falls through, never actually auto-firing without
     # real human review (see that builder's own docstring).
     "SEED-089",
+    # Poster formats. Event Promo without a photo is a type-and-date poster; Offer Spotlight
+    # generates a situation photo; Problems vs Solution without a product lists outcomes.
+    "SEED-099", "SEED-100", "SEED-101",
+    # Second poster set: three generate a situation photo, the billboard generates a blank
+    # billboard (our renderer sets the words), AI Answer is drawn.
+    "SEED-102", "SEED-103", "SEED-104", "SEED-105", "SEED-106",
 })
 UPLOAD_PHOTO_FORMAT_IDS = frozenset({
+    # Event Promo with the host's own photo; Problems vs Solution with the real product;
+    # Portrait + Headline with the owner's own photo.
+    "SEED-099", "SEED-101", "SEED-102",
     "SEED-093", "SEED-082", "SEED-074", "SEED-096",
     # Censored Item / Day 1 -> Day 30 — same completeness/readiness note as
     # News Headline above: both are also pooled_account_safe=REQUIRES_ISOLATION,
@@ -223,6 +232,33 @@ _CANVAS_SIZE = (1080, 1080)
 # announcement ("we're opening a new branch in Yaba on 1 October, tell
 # people about it") still fell through to Problem/Solution's default.
 _CONTENT_FIT_SIGNALS: dict[str, tuple[str, ...]] = {
+    "SEED-099": (
+        "webinar", "workshop", "masterclass", "master class", "class on", "challenge", "bootcamp",
+        "training", "seminar", "register", "sign up", "join us on", "live session", "meetup",
+    ),
+    "SEED-100": (
+        "% off", "percent off", "discount", "promo", "sale", "anniversary", "deal", "slashed",
+        "half price", "buy one", "free delivery",
+    ),
+    "SEED-101": (
+        "tired of", "struggling", "frustrat", "stress of", "no more", "problem", "hassle",
+    ),
+    "SEED-102": (
+        "fresh", "farm", "made by", "handmade", "meet our", "our team", "we deliver", "home-grown",
+    ),
+    "SEED-103": (
+        "app", "dashboard", "software", "track your", "inventory", "manage your", "platform", "automat",
+    ),
+    "SEED-104": (
+        "enrol", "enroll", "admission", "apply now", "applications", "cohort", "intake", "sign up",
+        "register now", "membership", "join our", "secure your seat", "course",
+    ),
+    "SEED-105": (
+        "bold statement", "truth", "myth", "is not", "isn't", "stop thinking", "billboard", "mindset",
+    ),
+    "SEED-106": (
+        "ask ai", "chatgpt", "people ask", "how do i", "what should i", "question", "advice", "guide",
+    ),
     # Us vs Them — the brief itself frames a comparison.
     "SEED-075": (
         "vs ", "vs.", "versus", "unlike other", "unlike most", "compared to",
@@ -317,6 +353,89 @@ def _keyword_content_fit_boost(description: str) -> dict[str, float]:
     mechanism."""
     text = (description or "").lower()
     return {fid: 1.0 for fid, phrases in _CONTENT_FIT_SIGNALS.items() if any(p in text for p in phrases)}
+
+
+# Styles that may only state facts the brief itself gives (they never invent a date, offer, price or
+# quote), each with the fact it needs and how that's said to the client.
+FACT_NEEDS: dict[str, tuple[str, str]] = {
+    "SEED-099": ("event_with_date", "Needs an event with a date in your brief"),
+    "SEED-100": ("offer", "Needs a real offer or discount in your brief"),
+    "SEED-104": ("signup", "Needs a course, intake or registration in your brief"),
+    "SEED-096": ("price", "Needs a price in your brief"),
+    "SEED-081": ("item_prices", "Needs items with their prices in your brief"),
+    "SEED-093": ("customer_quote", "Needs a real customer quote in your brief"),
+    "SEED-074": ("customer_quote", "Needs a real customer quote in your brief"),
+}
+
+
+async def brief_unmet_needs(description: str, business_name: str = "", category: str = "",
+                            brand_context: Optional[dict] = None, only: Optional[set] = None,
+                            verify: bool = True) -> dict[str, str]:
+    """{format_id: reason} for the fact-led styles this brief can't support, asked BEFORE generation
+    so the Style step can say so up front (each style's own content step refuses the same briefs,
+    and the client only found out afterwards: "Couldn't build Event Promo for this one").
+    One content-model call; any failure returns {} so nothing is ever blocked by an outage."""
+    text = (description or "").strip()
+    if not text:
+        return {fid: reason for fid, (_, reason) in FACT_NEEDS.items()}
+    d = await _call_content_model(
+        f"A business wrote this ad brief:\n\n{text}\n\n"
+        "Answer ONLY from what the text actually states (never infer or assume):\n"
+        "- event_with_date: does it announce a real upcoming event (webinar, class, launch, meetup...) "
+        "WITH a stated date?\n"
+        "- offer: does it state a real offer (a discount, a price cut, a free extra, a bundle)?\n"
+        "- signup: is it about enrolling or registering (a course, admission, intake, cohort, membership)?\n"
+        "- price: does it state a specific price?\n"
+        "- item_prices: does it list items each with its own price or cost?\n"
+        "- customer_quote: does it contain an actual customer quote or review?\n"
+        'Return JSON: {"event_with_date": true|false, "offer": ..., "signup": ..., "price": ..., '
+        '"item_prices": ..., "customer_quote": ...}. Return ONLY the JSON.'
+    )
+    if not isinstance(d, dict):
+        return {}
+    unmet = {fid: reason for fid, (fact, reason) in FACT_NEEDS.items() if d.get(fact) is False}
+    # The quick yes/no above is a different question from the one each style's own content step
+    # asks, so they disagreed: on staging a bakery's price list ("Loaf [8,000], Celebration cakes
+    # [15,000 and above]") passed as "has items with prices" and "has an offer", The Receipt was
+    # even Jane's pick, and both styles then fell back to Us vs Them at generation (the Receipt
+    # needs a total those prices can't make; Offer Spotlight found no actual deal). So a style the
+    # quick check lets through is confirmed by the same content step its builder runs.
+    if verify:
+        checks = {fid: _fact_style_content(fid, business_name, category, text, brand_context)
+                  for fid in FACT_NEEDS if fid not in unmet and (only is None or fid in only)}
+        if checks:
+            results = await asyncio.gather(*checks.values(), return_exceptions=True)
+            for fid, ok in zip(checks, results):
+                # Only a definite "not in this brief" greys a style out; a step that errored (an
+                # outage) leaves it available, the same fail-open rule as the quick check.
+                if ok is False:
+                    unmet[fid] = FACT_NEEDS[fid][1]
+                elif isinstance(ok, Exception):
+                    print(f"[VSG01] style content check for {fid} failed: {ok}", flush=True)
+    return unmet
+
+
+async def _fact_style_content(fid: str, business_name: str, category: str, description: str,
+                              brand_context: Optional[dict]) -> bool:
+    """Whether this fact-led style's own content step finds what it needs in the brief — the exact
+    gate its builder applies before rendering (no image generation, no rendering)."""
+    if fid == "SEED-081":
+        c = await _content_receipt(description)
+        return bool(c and c.get("total_amount"))
+    if fid == "SEED-096":
+        return bool(await _content_price_led_offer(description))
+    if fid == "SEED-093":
+        return bool(await _extract_real_quote(description))
+    if fid == "SEED-074":
+        quote, offer = await asyncio.gather(
+            _extract_real_quote(description),
+            _content_offer(business_name, category, description, brand_context))
+        return bool(quote and offer)
+    step = {"SEED-099": _content_event_promo, "SEED-100": _content_offer_spotlight,
+            "SEED-104": _content_enrol_signup}.get(fid)
+    if step is None:
+        return True
+    return bool(await step(business_name, category, description, brand_context))
 
 
 async def _content_fit_boost(description: str, eligible: list[Strategy]) -> dict[str, float]:
@@ -1175,10 +1294,15 @@ async def _content_starter_pack(business_name: str, category: str, description: 
         "Pack format — never build this on an ethnic, regional, or religious stereotype; the "
         "identity must be one the audience would claim willingly, e.g. 'a Lagos gym-goer's kit', "
         "not a group label).\n"
+        "- title: the identity this pack is for, as the meme says it, e.g. 'The Lagos gym-goer starter pack' "
+        "(<=7 words, ends with 'starter pack')\n"
         "- product_label: a short label for the business's own product (from its name/category)\n"
         "- items: 3-6 objects, each {\"description\": \"a short scene description for generating a "
-        "flat-lay photo of it, e.g. 'a pair of running shoes'\", \"label\": \"short caption, one line\"}\n"
-        "Return ONLY the JSON with exactly these 2 keys."
+        "flat-lay photo of it, e.g. 'a pair of running shoes'\", \"label\": \"short caption\"}\n"
+        f"Every label (product_label included) sits under its photo on ONE line: 1-2 whole words, at most "
+        f"{_STARTER_LABEL_CHARS} characters, e.g. 'Gym shoes', 'Zobo drink', 'Health app'. Never abbreviate "
+        "or cut a word short ('Appt Cal' is wrong; 'Calendar' is right).\n"
+        "Return ONLY the JSON with exactly these 3 keys."
     )
     d = await _call_content_model(prompt)
     if not d or not isinstance(d.get("items"), list):
@@ -1191,6 +1315,55 @@ async def _content_starter_pack(business_name: str, category: str, description: 
     if len(items) < 3:
         return None
     product_label = str(d.get("product_label", "")).strip() or business_name or category or "Our product"
+    fitted = await _fit_starter_labels(business_name, category, product_label, items,
+                                       _brand_font(brand_context))
+    if fitted:
+        fitted["title"] = str(d.get("title", "")).strip() or None
+    return fitted
+
+
+def _brand_font(brand_context: Optional[dict]) -> str:
+    from .ad_formats._type import headline_family
+    return headline_family(brand_context, "Inter")
+
+
+# Grid cells at the most items (7 → 3 columns) leave ~300px: about this many characters at the 42px floor.
+_STARTER_LABEL_CHARS = 12
+
+
+async def _fit_starter_labels(business_name: str, category: str, product_label: str,
+                              items: list, font_family: Optional[str] = None) -> Optional[dict]:
+    """Every label must sit on one line under its photo (starter_pack's grid has room for one).
+    A label that doesn't fit gets one shorter rewrite; an extra item whose label still won't fit is
+    left out (3 must remain), and the product's own label falls back to the business name."""
+    from .ad_formats import starter_pack
+
+    cell_w = starter_pack.cell_width_for(len(items) + 1)
+    labels = [product_label] + [label for _, label in items]
+    too_long = [l for l in labels if not starter_pack.label_fits(l, cell_w, font_family)]
+    if too_long:
+        d = await _call_content_model(
+            "Shorten each of these image captions to 1-2 whole words, at most "
+            f"{_STARTER_LABEL_CHARS} characters, keeping the meaning. Never abbreviate or cut a word "
+            "short; pick a shorter word instead: "
+            + json.dumps(too_long)
+            + '. Return ONLY JSON: {"labels": ["...", ...]} in the same order.'
+        )
+        short = (d or {}).get("labels") if isinstance(d, dict) else None
+        if isinstance(short, list) and len(short) == len(too_long):
+            swap = {old: str(new).strip() for old, new in zip(too_long, short) if str(new).strip()}
+            product_label = swap.get(product_label, product_label)
+            items = [(desc, swap.get(label, label)) for desc, label in items]
+    items = [(desc, label) for desc, label in items if starter_pack.label_fits(label, cell_w, font_family)]
+    if len(items) < 3:
+        return None
+    cell_w = starter_pack.cell_width_for(len(items) + 1)
+    if not starter_pack.label_fits(product_label, cell_w, font_family):
+        product_label = next(
+            (c for c in (business_name, category) if c and starter_pack.label_fits(c, cell_w, font_family)), None
+        )
+        if not product_label:
+            return None
     return {"product_label": product_label, "items": items}
 
 
@@ -1229,10 +1402,15 @@ async def _build_starter_pack(business_name: str, category: str, description: st
         print(f"[VSG01] Starter Pack item generation failed: {e}", flush=True)
         return None
 
+    # The owner's real product, cut out so it sits flush among the flat-lay items (the format's spec);
+    # the photo as it is only when the cut-out can't be made.
+    product_url = await _cutout(photo_url) or photo_url
+    font = _brand_font(brand_context)
     try:
         document = starter_pack.build_document(
-            item_urls, item_labels, photo_url, content["product_label"],
+            item_urls, item_labels, product_url, content["product_label"],
             canvas_size=_CANVAS_SIZE, tokens=tokens, brand_logo_url=brand_logo_url,
+            title=content.get("title"), font_family=font,
         )
     except Exception as e:
         print(f"[VSG01] Starter Pack build failed: {e}", flush=True)
@@ -1921,6 +2099,775 @@ async def _build_day1_day30(business_name: str, category: str, description: str,
     return document
 
 
+# ── Poster formats: SEED-099 Event Promo, SEED-100 Offer Spotlight, SEED-101 Problems vs Solution ──
+# Same contract as every format above: copy comes from the business's own words, any figure not
+# in them is removed, and a builder returns None (falls through to the next format) rather than
+# shipping something it can't stand behind.
+
+def _figures_in(text: str) -> list:
+    return re.findall(r"₦\s?[\d,.]+[kKmM]?|\d[\d,.]*\s?%|\d[\d,.]*", text or "")
+
+
+def _drop_invented_figures(text: str, source: str) -> str:
+    """Remove any ₦ amount, percentage or number that isn't in the business's own text."""
+    src_digits = re.sub(r"[^\d]", "", source or "")
+    for tok in _figures_in(text):
+        digits = re.sub(r"[^\d]", "", tok)
+        if digits and digits not in src_digits:
+            text = re.sub(r"\s{2,}", " ", text.replace(tok, "")).strip(" ,.-")
+    return text
+
+
+def _brand_source(description: str, brand_context: Optional[dict]) -> str:
+    """Everything the business itself has told us — what copy may be grounded in."""
+    bc = brand_context or {}
+    bits = [description or ""]
+    for key in ("key_products_services", "unique_selling_proposition", "website", "tagline",
+                "customer_pain_points", "customer_frustrations", "proof_points", "price_range"):
+        v = bc.get(key)
+        if isinstance(v, list):
+            bits.extend(str(x) for x in v)
+        elif v:
+            bits.append(str(v))
+    return "\n".join(bits)
+
+
+async def _cutout(photo_url: str) -> Optional[str]:
+    """The real photo with its background removed — remove.bg, then the local model. Never the
+    image-model method, which redraws the picture (a real person's face or a real product must
+    stay exactly as photographed)."""
+    from app.utils.background_removal import remove_background
+    for method in ("removebg", "rembg"):
+        try:
+            url = await remove_background(photo_url, method=method)
+            # remove_background hands back the original photo when it couldn't remove
+            # anything — that is not a cut-out, and pasting it as one shows a rectangle.
+            if url and url != photo_url:
+                return url
+        except Exception as e:
+            print(f"[VSG01] cutout via {method} failed: {e}", flush=True)
+    return None
+
+
+def _poster_style(brand_context: Optional[dict], tokens: dict, default_font: str) -> dict:
+    from .ad_formats._type import brand_block_color, headline_family
+    return {
+        "headline_font": headline_family(brand_context, default_font),
+        "brand_color": brand_block_color((brand_context or {}).get("brand_colors"), tokens),
+    }
+
+
+async def _content_event_promo(business_name: str, category: str, description: str,
+                               brand_context: Optional[dict] = None) -> Optional[dict]:
+    if not (description or "").strip():
+        return None
+    prompt = (
+        f"For a Nigerian ad for {_business_line(business_name, category, description, brand_context)}:\n"
+        "Does the text announce a REAL upcoming event with a stated date — a webinar, class, "
+        "workshop, challenge, masterclass, training, launch, meetup or similar? If not, return "
+        "{\"is_event\": false}.\n"
+        "If it does, return JSON with:\n"
+        "- is_event: true\n"
+        "- title: the event's own name if the text gives one, otherwise a short punchy name (<=6 "
+        "words) built only from what the event is about\n"
+        "- event_kind: what kind of event it is, <=5 words, using only details in the text "
+        "(e.g. '5-Day WhatsApp Challenge', 'Free live webinar on Zoom')\n"
+        "- date_text: the date EXACTLY as written in the text\n"
+        "- time_text: the time exactly as written, or \"\"\n"
+        "- host_name: the host's name only if the text names one, else \"\"\n"
+        "- host_role: the host's title only if the text states it, else \"\"\n"
+        "- action_line: <=3 words, e.g. 'Register now', 'Book your seat'. Say 'free' ONLY if the "
+        "text says the event is free.\n"
+        "- contact_line: a website, @handle or phone number ONLY if it appears in the text, else \"\"\n"
+        "Never invent a date, price, speaker or link. Return ONLY the JSON."
+    )
+    d = await _call_content_model(prompt)
+    if not d or not d.get("is_event"):
+        return None
+    source = _brand_source(description, brand_context)
+    date_text = str(d.get("date_text", "")).strip()
+    if not date_text or not _appears_in(date_text, description):
+        return None
+    time_text = str(d.get("time_text", "")).strip()
+    if time_text and _appears_in(time_text, description):
+        date_text = f"{date_text}, {time_text}"
+    host_name = str(d.get("host_name", "")).strip()
+    if host_name and not _appears_in(host_name, description):
+        host_name = ""
+    host_role = str(d.get("host_role", "")).strip() if host_name else ""
+    if host_role and not _appears_in(host_role, description):
+        host_role = ""
+    action = str(d.get("action_line", "")).strip()
+    if "free" in action.lower() and "free" not in (description or "").lower():
+        action = "Register now"
+    contact = str(d.get("contact_line", "")).strip()
+    if contact and not _appears_in(contact, source):
+        contact = ""
+    title = _drop_invented_figures(str(d.get("title", "")).strip(), description)
+    kind = _drop_invented_figures(str(d.get("event_kind", "")).strip(), description)
+    if not title or not kind:
+        return None
+    return {"title": title, "event_kind": kind, "date_text": date_text, "host_name": host_name or None,
+            "host_role": host_role or None, "action_line": action or "Register now",
+            "contact_line": contact or None}
+
+
+async def _build_event_promo(business_name: str, category: str, description: str, tokens: dict,
+                             photo_url: Optional[str] = None, brand_logo_url: Optional[str] = None,
+                             brand_context: Optional[dict] = None):
+    from .ad_formats import event_promo
+    content = await _content_event_promo(business_name, category, description, brand_context)
+    if not content:
+        return None
+    # photo_url here is always the owner's own attested photo — a customer photo or a product
+    # photo never reaches this format (see _FORMATS_NOT_FOR_PHOTO).
+    cutout = await _cutout(photo_url) if photo_url else None
+    style = _poster_style(brand_context, tokens, event_promo.DEFAULT_FAMILY)
+    scene_url = scene_surface = None
+    if not photo_url:
+        # No host photo: generated artwork about the event's topic fills the right side.
+        # If it can't be made, the date-card version is used instead.
+        try:
+            scene_url = await generate_scene(
+                event_promo.scene_prompt(content["title"], content["event_kind"], style["brand_color"]),
+                size=f"{_CANVAS_SIZE[0]}x{_CANVAS_SIZE[1]}", brand_context=brand_context,
+            )
+            scene_surface = await _left_edge_colour(scene_url)
+        except Exception as e:
+            print(f"[VSG01] Event Promo artwork failed, using the date card: {e}", flush=True)
+            scene_url = scene_surface = None
+    contact, platforms = _event_contact(content["contact_line"], brand_context)
+    builds = [scene_url, None] if scene_url else [None]
+    for scene in builds:
+        try:
+            return event_promo.build_document(
+                content["title"], content["event_kind"], content["date_text"],
+                canvas_size=_CANVAS_SIZE, tokens=tokens,
+                host_cutout_url=cutout, host_photo_url=None if cutout else photo_url,
+                scene_url=scene, scene_surface=scene_surface if scene else None,
+                host_name=content["host_name"], host_role=content["host_role"],
+                action_line=content["action_line"], contact_line=contact, social_platforms=platforms,
+                brand_logo_url=brand_logo_url, **style,
+            )
+        except Exception as e:
+            print(f"[VSG01] Event Promo build failed{' with artwork' if scene else ''}: {e}", flush=True)
+    return None
+
+
+def _event_contact(contact: Optional[str], brand_context: Optional[dict]) -> tuple:
+    """(contact line, networks to show icons for). The brief's own contact wins; an @handle in it
+    gets the icons of the connected networks that handle is really on. Without one, the brand's
+    own connected handle and its networks, then its website. An icon is never shown for a
+    network the handle isn't on."""
+    handles = (brand_context or {}).get("_social_handles") or []
+    if contact:
+        if contact.strip().startswith("@"):
+            name = contact.strip().lstrip("@").lower()
+            return contact, [h["platform"] for h in handles if str(h.get("username", "")).lstrip("@").lower() == name]
+        return contact, []
+    handle, platforms = _brand_handle(brand_context)
+    if handle:
+        return handle, platforms
+    return (_brand_website(brand_context) or None), []
+
+
+async def _left_edge_colour(url: str) -> Optional[str]:
+    """The artwork's own background colour (the median of its calm left strip), so the text
+    side and the picture read as one image. Hex light enough for dark text, else None."""
+    import io as _io
+    import httpx
+    from PIL import Image, ImageStat
+    from .ad_formats.brand_tokens import contrast_ratio
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.get(url)
+        resp.raise_for_status()
+    im = Image.open(_io.BytesIO(resp.content)).convert("RGB")
+    w, h = im.size
+    r, g, b = (int(v) for v in ImageStat.Stat(im.crop((0, int(h * 0.15), int(w * 0.08), int(h * 0.85)))).median)
+    hexc = "#{:02X}{:02X}{:02X}".format(r, g, b)
+    return hexc if contrast_ratio("#141014", hexc) >= 12 else None
+
+
+async def _content_offer_spotlight(business_name: str, category: str, description: str,
+                                   brand_context: Optional[dict] = None) -> Optional[dict]:
+    if not (description or "").strip():
+        return None
+    services_hint = (brand_context or {}).get("key_products_services") or []
+    if isinstance(services_hint, str):
+        services_hint = [services_hint]
+    prompt = (
+        f"For a Nigerian ad for {_business_line(business_name, category, description, brand_context)}"
+        f"{(' — services: ' + '; '.join(map(str, services_hint))) if services_hint else ''}:\n"
+        "Does the text state a REAL offer — a discount, a price cut, a free extra, a bundle deal? "
+        "If not, return {\"has_offer\": false}.\n"
+        "If it does, return JSON with:\n"
+        "- has_offer: true\n"
+        "- headline: <=9 words leading with the offer, e.g. 'Get 50% off all of our creative services'\n"
+        "- emphasis: the offer's key figure or phrase copied EXACTLY from your headline, <=3 words "
+        "(e.g. '50%', 'Free delivery')\n"
+        "- ticket: <=5 words restating the offer for a small tag, e.g. '50% off all services'\n"
+        "- services: up to 6 of the business's own services or products, each <=3 words, ONLY ones "
+        "named above\n"
+        "- scene: a short visual scene of ONE person relaxed and pleased, in a setting that suits "
+        "this business (no brand names, no readable screens)\n"
+        "- occasion: 2-4 words naming what the offer celebrates ONLY if the text says (e.g. "
+        "'Anniversary Discounted Offer', 'December Sale'), else \"\"\n"
+        "Never invent a figure: any number must appear in the text above. Return ONLY the JSON."
+    )
+    d = await _call_content_model(prompt)
+    if not d or not d.get("has_offer"):
+        return None
+    headline = _drop_invented_figures(str(d.get("headline", "")).strip(), description)
+    emphasis = str(d.get("emphasis", "")).strip()
+    ticket = _drop_invented_figures(str(d.get("ticket", "")).strip(), description)
+    scene = str(d.get("scene", "")).strip()
+    if not headline or not scene:
+        return None
+    # The offer itself must be real: its figure is in the business's words, or it's a stated
+    # non-numeric offer ("free delivery") that also appears there.
+    if not emphasis or emphasis.lower() not in headline.lower():
+        return None
+    figure_digits = re.sub(r"[^\d]", "", emphasis)
+    if figure_digits:
+        if figure_digits not in re.sub(r"[^\d]", "", description):
+            return None
+    elif not _appears_in(emphasis, description):
+        return None
+    # Tags sit beside the offer, so they list only what the brief itself puts on offer — a
+    # service from the brand profile that isn't in the deal would read as discounted too.
+    brief = (description or "").lower()
+    services = [str(x).strip() for x in (d.get("services") or []) if str(x).strip()]
+    services = [x for x in services if x.lower() in brief][:6]
+    if len(services) < 2:
+        services = []
+    # The ticket restates the offer; it may not widen it ("25% off all services" when only
+    # three services are discounted). Every word in it must come from the brief.
+    if ticket and not all(w in brief or w in ("off", "on") for w in re.findall(r"[a-z]{3,}", ticket.lower())):
+        ticket = f"{emphasis} off" if "off" in headline.lower() and "off" not in emphasis.lower() else emphasis
+    # The occasion tag only says what the brief says the offer is for.
+    occasion = str(d.get("occasion", "")).strip()
+    if occasion and not all(w in brief or w in ("offer", "discounted", "discount", "sale", "special")
+                            for w in re.findall(r"[a-z]{3,}", occasion.lower())):
+        occasion = ""
+    return {"headline": headline, "emphasis": emphasis, "ticket": ticket or None,
+            "services": services, "scene": scene, "occasion": occasion or None}
+
+
+async def _gen_scene_skin_checked(prompt: str, size: str, brand_context: Optional[dict]) -> Optional[str]:
+    """§1.7 — the same generate / check skin rendering / one corrected retry used by
+    Problem / Solution."""
+    current = prompt
+    for attempt in (1, 2):
+        url = await generate_scene(current, size=size, brand_context=brand_context)
+        result = await verify_skin_rendering(url)
+        if not result["contains_person"] or result["matches_target_range"]:
+            return url
+        observed = result.get("skin_tone_observed") or "too light"
+        print(f"[VSG01] scene failed skin-tone check (attempt {attempt}/2): {result['notes']}", flush=True)
+        current = f"CRITICAL: skin must be deep brown to dark brown, NOT {observed} as last time. {prompt}"
+    return None
+
+
+async def _build_offer_spotlight(business_name: str, category: str, description: str, tokens: dict,
+                                 photo_url: Optional[str] = None, brand_logo_url: Optional[str] = None,
+                                 brand_context: Optional[dict] = None):
+    from .ad_formats import offer_spotlight
+    content = await _content_offer_spotlight(business_name, category, description, brand_context)
+    if not content:
+        return None
+    width, height = _CANVAS_SIZE
+    try:
+        scene_url = await _gen_scene_skin_checked(
+            offer_spotlight.scene_prompt(content["scene"]), f"{width}x{height}", brand_context,
+        )
+    except SceneGenerationFailed as e:
+        print(f"[VSG01] Offer Spotlight scene generation failed: {e}", flush=True)
+        return None
+    if not scene_url:
+        return None
+    try:
+        return offer_spotlight.build_document(
+            scene_url, content["headline"], content["emphasis"], content["ticket"], content["services"],
+            canvas_size=_CANVAS_SIZE, tokens=tokens, brand_logo_url=brand_logo_url,
+            occasion=content.get("occasion"),
+            handle=_brand_handle(brand_context)[0] or _brand_website(brand_context) or None,
+            **_poster_style(brand_context, tokens, offer_spotlight.DEFAULT_FAMILY),
+        )
+    except Exception as e:
+        print(f"[VSG01] Offer Spotlight build failed: {e}", flush=True)
+        return None
+
+
+async def _content_problems_vs_solution(business_name: str, category: str, description: str,
+                                        brand_context: Optional[dict] = None) -> Optional[dict]:
+    bc = brand_context or {}
+    pains = bc.get("customer_pain_points") or bc.get("customer_frustrations") or []
+    if isinstance(pains, str):
+        pains = [pains]
+    prompt = (
+        f"For a Nigerian ad for {_business_line(business_name, category, description, brand_context)}"
+        f"{(' — known customer frustrations: ' + '; '.join(map(str, pains))) if pains else ''}:\n"
+        "Write a 'your problems | our solution' split ad.\n"
+        "- problems: 4 or 5 everyday frustrations this business's customers have, each <=5 words, "
+        "in the customer's own plain words (e.g. 'Dry, dull skin by noon', 'Counting stock by hand')\n"
+        "- solutions: one concrete RESULT the customer gets for each problem, in the same order, each "
+        "<=5 words (e.g. 'Know what's selling'). No slogans like 'Elevate your brand'.\n"
+        "No numbers, prices or percentages unless that exact figure appears above. "
+        "Return ONLY JSON: {\"problems\": [...], \"solutions\": [...]}."
+    )
+    d = await _call_content_model(prompt)
+    if not d:
+        return None
+    source = _brand_source(description, brand_context)
+    problems = [_drop_invented_figures(str(x).strip(), source) for x in (d.get("problems") or [])]
+    solutions = [_drop_invented_figures(str(x).strip(), source) for x in (d.get("solutions") or [])]
+    problems = [p for p in problems if p][:5]
+    solutions = [s for s in solutions if s][:5]
+    if len(problems) < 3 or len(solutions) < 3:
+        return None
+    return {"problems": problems, "solutions": solutions}
+
+
+async def _build_problems_vs_solution(business_name: str, category: str, description: str, tokens: dict,
+                                      photo_url: Optional[str] = None, brand_logo_url: Optional[str] = None,
+                                      brand_context: Optional[dict] = None):
+    from .ad_formats import problems_vs_solution
+    content = await _content_problems_vs_solution(business_name, category, description, brand_context)
+    if not content:
+        return None
+    # photo_url here is always an attested product photo (see _FORMATS_NOT_FOR_PHOTO). Without a
+    # clean cut-out the product isn't shown — the outcomes version is used instead.
+    cutout = await _cutout(photo_url) if photo_url else None
+    if photo_url and not cutout:
+        return None
+    try:
+        return problems_vs_solution.build_document(
+            content["problems"], solutions=content["solutions"], product_cutout_url=cutout,
+            canvas_size=_CANVAS_SIZE, tokens=tokens, brand_logo_url=brand_logo_url,
+            **_poster_style(brand_context, tokens, problems_vs_solution.DEFAULT_FAMILY),
+        )
+    except Exception as e:
+        print(f"[VSG01] Problems vs Solution build failed: {e}", flush=True)
+        return None
+
+
+# ── Poster formats, second set: SEED-102 Portrait + Headline, SEED-103 Floating Cards,
+# SEED-104 Enrol / Sign-up, SEED-105 Billboard Statement, SEED-106 AI Answer ──
+# Same contract: copy from the business's own words, no figure it didn't give, every contact
+# detail its own, and None (fall through) rather than an ad we can't stand behind.
+
+def _brand_website(brand_context: Optional[dict]) -> str:
+    bc = brand_context or {}
+    site = str(bc.get("website") or bc.get("default_link") or "").strip()
+    site = re.sub(r"^https?://", "", site).rstrip("/")
+    return re.sub(r"^www\.", "", site) if site else ""
+
+
+def _brand_handle(brand_context: Optional[dict]) -> tuple:
+    """("@handle", [platforms it's on]) from the brand's own connected accounts, or ("", [])."""
+    handles = (brand_context or {}).get("_social_handles") or []
+    by_name: dict = {}
+    for h in handles:
+        name = str(h.get("username") or "").strip().lstrip("@")
+        if name:
+            by_name.setdefault(name.lower(), (name, []))[1].append(h["platform"])
+    if not by_name:
+        return "", []
+    # The handle on the most networks; Instagram's breaks a tie (it's what people search).
+    name, platforms = max(by_name.values(), key=lambda v: (len(v[1]), "instagram" in v[1]))
+    return f"@{name}", platforms
+
+
+async def _load_social_handles(db, brand_context: Optional[dict]) -> list:
+    """[{platform, username}] for the brand's active connected accounts — read once per ad so
+    a poster can show the brand's real handle and the networks it's on."""
+    bc = brand_context or {}
+    if db is None:
+        return []
+    scope = {"brand_id": bc["brand_id"]} if bc.get("brand_id") else (
+        {"user_id": bc["user_id"], "brand_id": {"$exists": False}} if bc.get("user_id") else None)
+    if not scope:
+        return []
+    names = {"twitter": "x", "x": "x", "instagram": "instagram", "facebook": "facebook", "tiktok": "tiktok",
+             "linkedin": "linkedin", "youtube": "youtube"}
+    out = []
+    try:
+        async for doc in db["social_connections"].find(
+            {**scope, "connection_status": {"$in": ["active", None]}}, {"_id": 0, "platform": 1, "username": 1},
+        ).limit(20):
+            platform = names.get(str(doc.get("platform") or "").lower())
+            if platform and doc.get("username"):
+                out.append({"platform": platform, "username": str(doc["username"])})
+    except Exception as e:
+        print(f"[VSG01] social handles lookup failed: {e}", flush=True)
+    return out
+
+
+_PHONE_RE = re.compile(r"(?:\+?234|0)[\s-]?[789][01]\d(?:[\s-]?\d){7}")
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+
+
+def _contacts_in(description: str, brand_context: Optional[dict]) -> list:
+    """[(kind, value)] — a phone number and an email only if the business wrote them, else its
+    saved WhatsApp number. Never invented."""
+    text = description or ""
+    out = []
+    phone = _PHONE_RE.search(text)
+    if phone:
+        out.append(("phone", re.sub(r"\s+", " ", phone.group(0)).strip()))
+    else:
+        wa = str((brand_context or {}).get("_whatsapp_number") or "").strip()
+        if wa:
+            digits = re.sub(r"\D", "", wa)
+            if digits.startswith("234") and len(digits) == 13:
+                wa = f"+234 {digits[3:6]} {digits[6:9]} {digits[9:]}"
+            out.append(("phone", wa))
+    email = _EMAIL_RE.search(text)
+    if email:
+        out.append(("email", email.group(0).rstrip(".")))
+    return out
+
+
+async def _gen_person_scene(prompt: str, brand_context: Optional[dict]) -> Optional[str]:
+    try:
+        return await _gen_scene_skin_checked(prompt, f"{_CANVAS_SIZE[0]}x{_CANVAS_SIZE[1]}", brand_context)
+    except SceneGenerationFailed as e:
+        print(f"[VSG01] scene generation failed: {e}", flush=True)
+        return None
+
+
+def _clean(d: dict, key: str, source: str, limit: int = 120) -> str:
+    """A copy field with any figure the business didn't give removed."""
+    return _drop_invented_figures(str(d.get(key, "") or "").strip(), source)[:limit].strip()
+
+
+async def _content_portrait_headline(business_name: str, category: str, description: str,
+                                     brand_context: Optional[dict] = None) -> Optional[dict]:
+    if not (description or "").strip():
+        return None
+    prompt = (
+        f"For a Nigerian ad for {_business_line(business_name, category, description, brand_context)}:\n"
+        "Write a portrait poster: one smiling person fills the photo with a big headline across them.\n"
+        "Return JSON with:\n"
+        "- headline: 3-6 words, the business's promise in plain words (e.g. 'Fresh Crops for Healthy "
+        "Living')\n"
+        "- emphasis: ONE word copied exactly from your headline, the word to colour\n"
+        "- description: one sentence, 10-18 words, saying what the business does for the customer, only "
+        "from the text above\n"
+        "- cta_lead: 2-4 words leading into the website, e.g. 'Shop from us at:', 'Book with us at:'\n"
+        "- person: who is in the photo, as a generic description that suits this business (e.g. 'a "
+        "Nigerian woman farmer in her thirties wearing a colourful head-wrap') — never a named person\n"
+        "- holding: what they hold or wear that shows the business (no brand names, no logos)\n"
+        "- setting: where they are, a few words\n"
+        "No numbers, prices or percentages unless that exact figure appears above. Return ONLY the JSON."
+    )
+    d = await _call_content_model(prompt)
+    if not d:
+        return None
+    source = _brand_source(description, brand_context)
+    headline = _clean(d, "headline", source, 60)
+    emphasis = str(d.get("emphasis", "")).strip()
+    if not headline or len(headline.split()) > 7:
+        return None
+    if emphasis and emphasis.lower() not in headline.lower():
+        emphasis = ""
+    person, holding, setting = (str(d.get(k, "")).strip() for k in ("person", "holding", "setting"))
+    if not person or not setting:
+        return None
+    return {"headline": headline, "emphasis": emphasis or None,
+            "description": _clean(d, "description", source, 140) or None,
+            "cta_lead": str(d.get("cta_lead", "")).strip()[:30] or None,
+            "person": person, "holding": holding or "smiling warmly", "setting": setting}
+
+
+async def _build_portrait_headline(business_name: str, category: str, description: str, tokens: dict,
+                                   photo_url: Optional[str] = None, brand_logo_url: Optional[str] = None,
+                                   brand_context: Optional[dict] = None):
+    from .ad_formats import portrait_headline
+    from .ad_formats._type import brand_pair
+    content = await _content_portrait_headline(business_name, category, description, brand_context)
+    if not content:
+        return None
+    # photo_url here is only ever the owner's own attested photo (see _FORMATS_NOT_FOR_PERSON):
+    # their real photo is used whole. Otherwise a person is generated for the situation.
+    scene = photo_url or await _gen_person_scene(
+        portrait_headline.scene_prompt(content["person"], content["holding"], content["setting"]), brand_context)
+    if not scene:
+        return None
+    style = _poster_style(brand_context, tokens, portrait_headline.DEFAULT_FAMILY)
+    main, second = brand_pair((brand_context or {}).get("brand_colors"), tokens)
+    target = _brand_website(brand_context) or _brand_handle(brand_context)[0] or None
+    try:
+        return portrait_headline.build_document(
+            scene, content["headline"], content["emphasis"], content["description"],
+            content["cta_lead"] if target else None, target, canvas_size=_CANVAS_SIZE, tokens=tokens,
+            brand_logo_url=brand_logo_url, brand_name=business_name, headline_font=style["headline_font"],
+            brand_color=main, second_color=second,
+        )
+    except Exception as e:
+        print(f"[VSG01] Portrait + Headline build failed: {e}", flush=True)
+        return None
+
+
+async def _content_floating_cards(business_name: str, category: str, description: str,
+                                  brand_context: Optional[dict] = None) -> Optional[dict]:
+    if not (description or "").strip():
+        return None
+    prompt = (
+        f"For a Nigerian ad for {_business_line(business_name, category, description, brand_context)}:\n"
+        "Write a lifestyle ad where two small app-style cards float over a photo of someone using the "
+        "product or service, like pieces of its screen.\n"
+        "Return JSON with:\n"
+        "- headline: 4-8 words naming the customer's worry or the promise (e.g. 'Running out of stock "
+        "shouldn't surprise you.')\n"
+        "- subline: 3-8 words (e.g. 'Know what's selling, know what's left.')\n"
+        "- card_one: {\"label\": 2-4 words, \"value\": 1-3 words} — something the product shows or does "
+        "(e.g. {\"label\": \"Next appointment\", \"value\": \"Reminder sent\"})\n"
+        "- card_two: {\"text\": 2-4 words, \"status\": 1-3 words} — a row with a status tag (e.g. "
+        "{\"text\": \"Patient record saved\", \"status\": \"Synced\"})\n"
+        f"- cta_line: 3-7 words ending with the business name, e.g. 'Track your inventory with "
+        f"{business_name or 'us'}.'\n"
+        "- person: a generic description of who is in the photo, suiting this business — never named\n"
+        "- device: 'a laptop on her lap' or 'a phone in his hand' or similar\n"
+        "- setting: where they are, a few words\n"
+        "No numbers, prices or percentages anywhere unless that exact figure appears above. Return ONLY "
+        "the JSON."
+    )
+    d = await _call_content_model(prompt)
+    if not d:
+        return None
+    source = _brand_source(description, brand_context)
+    headline = _clean(d, "headline", source, 70)
+    cta = _clean(d, "cta_line", source, 50)
+    person, device, setting = (str(d.get(k, "")).strip() for k in ("person", "device", "setting"))
+    if not headline or not cta or not person or not setting:
+        return None
+    c1, c2 = d.get("card_one") or {}, d.get("card_two") or {}
+    card_one = (_clean(c1, "label", source, 28), _clean(c1, "value", source, 22)) if isinstance(c1, dict) else None
+    card_two = (_clean(c2, "text", source, 30), _clean(c2, "status", source, 18)) if isinstance(c2, dict) else None
+    return {"headline": headline, "subline": _clean(d, "subline", source, 60) or None,
+            "card_one": card_one if card_one and all(card_one) else None,
+            "card_two": card_two if card_two and card_two[0] else None,
+            "cta_line": cta, "person": person, "device": device or "a laptop", "setting": setting}
+
+
+async def _build_floating_cards(business_name: str, category: str, description: str, tokens: dict,
+                                photo_url: Optional[str] = None, brand_logo_url: Optional[str] = None,
+                                brand_context: Optional[dict] = None):
+    from .ad_formats import floating_cards
+    from .ad_formats._type import brand_pair
+    content = await _content_floating_cards(business_name, category, description, brand_context)
+    if not content:
+        return None
+    scene = await _gen_person_scene(
+        floating_cards.scene_prompt(content["person"], content["device"], content["setting"]), brand_context)
+    if not scene:
+        return None
+    style = _poster_style(brand_context, tokens, floating_cards.DEFAULT_FAMILY)
+    main, second = brand_pair((brand_context or {}).get("brand_colors"), tokens)
+    try:
+        return floating_cards.build_document(
+            scene, content["headline"], content["subline"], content["card_one"], content["card_two"],
+            content["cta_line"], _brand_website(brand_context) or None, canvas_size=_CANVAS_SIZE, tokens=tokens,
+            brand_logo_url=brand_logo_url, headline_font=style["headline_font"], brand_color=main,
+            second_color=second,
+        )
+    except Exception as e:
+        print(f"[VSG01] Floating Cards build failed: {e}", flush=True)
+        return None
+
+
+async def _content_enrol_signup(business_name: str, category: str, description: str,
+                                brand_context: Optional[dict] = None) -> Optional[dict]:
+    if not (description or "").strip():
+        return None
+    prompt = (
+        f"For a Nigerian ad for {_business_line(business_name, category, description, brand_context)}:\n"
+        "Is the text inviting people to ENROL, APPLY, REGISTER or SIGN UP — a school, course, programme, "
+        "admission, cohort, class intake, membership or similar? If not, return {\"is_signup\": false}.\n"
+        "If it is, return JSON with:\n"
+        "- is_signup: true\n"
+        "- kicker: 3-5 words above the headline (e.g. 'Your Future Begins Here')\n"
+        "- headline: 2-5 words, bold, set in capitals (e.g. 'Campus, Career & Beyond')\n"
+        "- side_line: 2-5 words beside the headline, or \"\"\n"
+        "- button: 2-4 words, e.g. 'Secure your seat', 'Apply now', 'Join the next cohort'\n"
+        "- person: a generic description of a happy learner or member who suits this business — never "
+        "named\n"
+        "- setting: where they are (e.g. 'a university campus', 'a bright training centre')\n"
+        "- doing: what they're doing (e.g. 'with a laptop on her lap')\n"
+        "Never invent a date, price, deadline or number. Return ONLY the JSON."
+    )
+    d = await _call_content_model(prompt)
+    if not d or not d.get("is_signup"):
+        return None
+    source = _brand_source(description, brand_context)
+    headline = _clean(d, "headline", source, 40)
+    button = _clean(d, "button", source, 28)
+    person, setting = str(d.get("person", "")).strip(), str(d.get("setting", "")).strip()
+    if not headline or not button or not person or not setting:
+        return None
+    return {"kicker": _clean(d, "kicker", source, 40) or None, "headline": headline,
+            "side_line": _clean(d, "side_line", source, 36) or None, "button": button, "person": person,
+            "setting": setting, "doing": str(d.get("doing", "")).strip() or "smiling"}
+
+
+async def _build_enrol_signup(business_name: str, category: str, description: str, tokens: dict,
+                              photo_url: Optional[str] = None, brand_logo_url: Optional[str] = None,
+                              brand_context: Optional[dict] = None):
+    from .ad_formats import enrol_signup
+    content = await _content_enrol_signup(business_name, category, description, brand_context)
+    if not content:
+        return None
+    scene = await _gen_person_scene(
+        enrol_signup.scene_prompt(content["person"], content["setting"], content["doing"]), brand_context)
+    if not scene:
+        return None
+    style = _poster_style(brand_context, tokens, enrol_signup.DEFAULT_FAMILY)
+    try:
+        return enrol_signup.build_document(
+            scene, content["kicker"], content["headline"], content["side_line"], content["button"],
+            _contacts_in(description, brand_context), _brand_website(brand_context) or None,
+            canvas_size=_CANVAS_SIZE, tokens=tokens, brand_logo_url=brand_logo_url, **style,
+        )
+    except Exception as e:
+        print(f"[VSG01] Enrol / Sign-up build failed: {e}", flush=True)
+        return None
+
+
+async def _content_billboard_statement(business_name: str, category: str, description: str,
+                                       brand_context: Optional[dict] = None) -> Optional[dict]:
+    if not (description or "").strip():
+        return None
+    prompt = (
+        f"For a Nigerian ad for {_business_line(business_name, category, description, brand_context)}:\n"
+        "Write ONE bold billboard statement — a short, confident truth this business stands for, the "
+        "kind that stops people on the road (e.g. 'Posting is not Marketing').\n"
+        "Return JSON with:\n"
+        "- statement: 3-6 words\n"
+        "- highlight: 1-3 consecutive words copied exactly from the statement, the turn of the line "
+        "(e.g. 'is not')\n"
+        "- subline: 4-9 words that follow it up (e.g. 'Take your business to the next level.')\n"
+        "- sub_emphasis: the last 1-3 words of the subline, copied exactly\n"
+        "No numbers, prices, guarantees or claims about competitors, and nothing the text above doesn't "
+        "support. Return ONLY the JSON."
+    )
+    d = await _call_content_model(prompt)
+    if not d:
+        return None
+    source = _brand_source(description, brand_context)
+    statement = _clean(d, "statement", source, 48)
+    if not statement or len(statement.split()) > 7:
+        return None
+    highlight = str(d.get("highlight", "")).strip()
+    if highlight and highlight.lower() not in statement.lower():
+        highlight = ""
+    subline = _clean(d, "subline", source, 70)
+    sub_emphasis = str(d.get("sub_emphasis", "")).strip()
+    if sub_emphasis and sub_emphasis.lower() not in subline.lower():
+        sub_emphasis = ""
+    return {"statement": statement, "highlight": highlight or None, "subline": subline or None,
+            "sub_emphasis": sub_emphasis or None}
+
+
+async def _billboard_scene(panel_hex: str, brand_context: Optional[dict]):
+    """(scene_url, panel box on the canvas, measured panel colour) — two tries, or None."""
+    import io as _io
+    import httpx
+    from PIL import Image
+    from .ad_formats import billboard_statement
+    for attempt in (1, 2):
+        try:
+            url = await generate_scene(billboard_statement.scene_prompt(panel_hex),
+                                       size=f"{_CANVAS_SIZE[0]}x{_CANVAS_SIZE[1]}", brand_context=None)
+            async with httpx.AsyncClient(timeout=30) as client:
+                resp = await client.get(url)
+                resp.raise_for_status()
+            im = Image.open(_io.BytesIO(resp.content)).convert("RGB").resize(_CANVAS_SIZE)
+            found = billboard_statement.find_panel(im, panel_hex)
+            if found:
+                return url, found[0], found[1]
+            print(f"[VSG01] Billboard: no clean blank face found (attempt {attempt}/2)", flush=True)
+        except Exception as e:
+            print(f"[VSG01] Billboard scene failed (attempt {attempt}/2): {e}", flush=True)
+    return None
+
+
+async def _build_billboard_statement(business_name: str, category: str, description: str, tokens: dict,
+                                     photo_url: Optional[str] = None, brand_logo_url: Optional[str] = None,
+                                     brand_context: Optional[dict] = None):
+    from .ad_formats import billboard_statement
+    from .ad_formats._type import brand_pair
+    content = await _content_billboard_statement(business_name, category, description, brand_context)
+    if not content:
+        return None
+    main, second = brand_pair((brand_context or {}).get("brand_colors"), tokens)
+    found = await _billboard_scene(main, brand_context)
+    if not found:
+        return None
+    scene, box, panel = found
+    style = _poster_style(brand_context, tokens, billboard_statement.DEFAULT_FAMILY)
+    try:
+        return billboard_statement.build_document(
+            scene, box, panel, content["statement"], content["highlight"], content["subline"],
+            content["sub_emphasis"], canvas_size=_CANVAS_SIZE, tokens=tokens,
+            website=_brand_website(brand_context) or None, headline_font=style["headline_font"],
+            second_color=second if second.upper() != main.upper() else None,
+        )
+    except Exception as e:
+        print(f"[VSG01] Billboard Statement build failed: {e}", flush=True)
+        return None
+
+
+async def _content_ai_answer(business_name: str, category: str, description: str,
+                             brand_context: Optional[dict] = None) -> Optional[dict]:
+    if not (description or "").strip() or not business_name:
+        return None
+    services = (brand_context or {}).get("key_products_services") or []
+    if isinstance(services, str):
+        services = [services]
+    prompt = (
+        f"For a Nigerian ad for {_business_line(business_name, category, description, brand_context)}"
+        f"{(' — services: ' + '; '.join(map(str, services))) if services else ''}:\n"
+        "The ad looks like a chat with an AI assistant: a customer asks a real question, and the "
+        "answer gives genuinely useful advice, then says what this business offers.\n"
+        "Return JSON with:\n"
+        "- question: the customer's question as they'd type it, casual and lowercase, 8-16 words "
+        "(e.g. 'i'm a nigerian student with my course picked. what do i sort out next?')\n"
+        "- advice: ONE sentence of real, general advice that answers it, 12-22 words, no business "
+        "named\n"
+        f"- offer: ONE plain sentence, 10-20 words, starting with '{business_name}', saying what it "
+        "offers — only services named above, no praise, no 'best', no numbers\n"
+        "Return ONLY the JSON."
+    )
+    d = await _call_content_model(prompt)
+    if not d:
+        return None
+    source = _brand_source(description, brand_context)
+    question = str(d.get("question", "")).strip()
+    advice = _clean(d, "advice", source, 170)
+    offer = _clean(d, "offer", source, 150)
+    if not question or not advice or not offer or business_name.lower() not in offer.lower():
+        return None
+    if re.search(r"\b(best|number one|no\.? ?1|#1|guarantee)", offer.lower()):
+        return None
+    return {"question": question[:110], "advice": advice, "offer": offer}
+
+
+async def _build_ai_answer(business_name: str, category: str, description: str, tokens: dict,
+                           photo_url: Optional[str] = None, brand_logo_url: Optional[str] = None,
+                           brand_context: Optional[dict] = None):
+    from .ad_formats import ai_answer
+    content = await _content_ai_answer(business_name, category, description, brand_context)
+    if not content:
+        return None
+    try:
+        return ai_answer.build_document(content["question"], content["advice"], content["offer"],
+                                        canvas_size=_CANVAS_SIZE, tokens=tokens)
+    except Exception as e:
+        print(f"[VSG01] AI Answer build failed: {e}", flush=True)
+        return None
+
+
 _BUILDERS = {
     "SEED-075": _build_us_vs_them,
     "SEED-087": _build_borrowed_interface,
@@ -1937,6 +2884,14 @@ _BUILDERS = {
     "SEED-089": _build_humour_cartoon,
     "SEED-083": _build_censored_item,
     "SEED-078": _build_day1_day30,
+    "SEED-099": _build_event_promo,
+    "SEED-100": _build_offer_spotlight,
+    "SEED-101": _build_problems_vs_solution,
+    "SEED-102": _build_portrait_headline,
+    "SEED-103": _build_floating_cards,
+    "SEED-104": _build_enrol_signup,
+    "SEED-105": _build_billboard_statement,
+    "SEED-106": _build_ai_answer,
 }
 
 
@@ -1950,6 +2905,11 @@ _BUILDERS = {
 _PERSON_ATTRIBUTES_BY_FORMAT = {
     "SEED-082": (True, True),
     "SEED-074": (True, True),
+    # The second poster set shows a generated person (Portrait + Headline may also use the
+    # owner's own photo, which this static table can't tell apart).
+    "SEED-102": (True, False),
+    "SEED-103": (True, False),
+    "SEED-104": (True, False),
 }
 
 
@@ -2007,6 +2967,9 @@ async def render_vsg01_creative(
     )
     if document is None:
         return None
+    # The poster's standalone logo goes where the brand chose (Brand Playbook logo position/size).
+    from .ad_formats.brand_logo import place_brand_logo
+    document = place_brand_logo(document, brand_context)
 
     try:
         from app.agents.social_media_manager.services.document_renderer_service import DocumentRendererService
@@ -2029,8 +2992,14 @@ PHOTO_ATTESTATIONS = ("product_photo", "real_customer_photo", "owner_photo")
 # put invented words in a real customer's mouth; Testimonial + Offer presents the
 # person as a customer, which the owner or their staff are not.
 _FORMATS_NOT_FOR_PERSON = {
-    "real_customer_photo": frozenset({"SEED-082"}),
-    "owner_photo": frozenset({"SEED-074"}),
+    # Event Promo presents the person as the event's host and Problems vs Solution presents
+    # the photo as the product, so neither may take a customer's photo.
+    # Portrait + Headline lays the business's own headline across the person, so it takes the
+    # owner's photo but never a customer's (the words would read as theirs) or a product photo.
+    "real_customer_photo": frozenset({"SEED-082", "SEED-099", "SEED-101", "SEED-102"}),
+    "owner_photo": frozenset({"SEED-074", "SEED-101"}),
+    # A product photo is not a host, nor a portrait.
+    "product_photo": frozenset({"SEED-099", "SEED-102"}),
 }
 
 
@@ -2155,6 +3124,21 @@ async def select_and_render_vsg01_creative(
             [s for s in ranked if s.strategy_id == effective_forced]
             + [s for s in ranked if s.strategy_id != effective_forced]
         )
+
+    # The poster formats show the brand's real handle (with the networks it's on) and its saved
+    # WhatsApp number — read once here, only when a ranked format can use them.
+    ranked_now = {s.strategy_id for s in ranked}
+    if db is not None and ranked_now & {"SEED-099", "SEED-100", "SEED-102", "SEED-104"}:
+        extra = {}
+        if "_social_handles" not in (brand_context or {}):
+            extra["_social_handles"] = await _load_social_handles(db, brand_context)
+        if "SEED-104" in ranked_now and "_whatsapp_number" not in (brand_context or {}):
+            try:
+                from .whatsapp import get_brand_whatsapp
+                extra["_whatsapp_number"] = await get_brand_whatsapp(db, (brand_context or {}).get("brand_id"))
+            except Exception as e:
+                print(f"[VSG01] WhatsApp number lookup failed: {e}", flush=True)
+        brand_context = {**(brand_context or {}), **extra}
 
     business_id = str((brand_context or {}).get("brand_id") or (brand_context or {}).get("user_id") or business_name)
     for strategy in ranked:

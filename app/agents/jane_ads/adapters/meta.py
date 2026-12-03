@@ -99,10 +99,14 @@ _DELIVERY_LABELS = {
 class MetaAPIError(Exception):
     """A Graph API call returned an error payload, or the adapter is misconfigured."""
 
-    def __init__(self, message: str, code: Optional[int] = None, subcode: Optional[int] = None) -> None:
+    def __init__(self, message: str, code: Optional[int] = None, subcode: Optional[int] = None,
+                 user_message: str = "") -> None:
         super().__init__(message)
         self.code = code
         self.subcode = subcode
+        # Meta's own words for the person (error_user_msg / error_user_title), without our
+        # step name or Meta's codes. The full message above stays for logs.
+        self.user_message = user_message
 
     # Meta's ad-account-level throttle ("There have been too many calls to this
     # ad-account") — code 80004 is the specific ads-management rate limit; codes
@@ -154,7 +158,26 @@ def _raise_for_error(data: dict, context: str) -> None:
             f"{context}: {detail} (code={err.get('code')}, subcode={err.get('error_subcode')})",
             code=err.get("code"),
             subcode=err.get("error_subcode"),
+            user_message=user_msg or user_title or "",
         )
+
+
+# Refusals worth explaining in our own words: what happened, in the client's terms.
+_PLAIN_BY_SUBCODE = {
+    1815707: ("Meta wouldn't run this ad because it had no button for starting a chat, "
+              "which an ad meant to start chats needs."),
+}
+
+
+def plain_message(e: MetaAPIError) -> str:
+    """What the client is shown when Meta refuses a launch: no step names, no codes."""
+    if e.subcode in _PLAIN_BY_SUBCODE:
+        return _PLAIN_BY_SUBCODE[e.subcode]
+    readable = (e.user_message or "").strip()
+    if readable:
+        return f"Meta didn't accept the ad: {readable.rstrip('.')}."
+    return ("Meta didn't accept the ad and didn't say why. Please try again in a few minutes; "
+            "if it keeps happening, contact support.")
 
 
 def _wants_multi_destination(destination_type, is_followers_goal: bool) -> bool:
@@ -312,9 +335,11 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                 if video_status == "ready":
                     break
                 if video_status == "error":
-                    raise MetaAPIError(f"Meta failed to process the uploaded video ({video_id})")
+                    raise MetaAPIError(f"Meta failed to process the uploaded video ({video_id})",
+                                       user_message="Meta couldn't process the video. Try a different video file")
             else:
-                raise MetaAPIError(f"Video {video_id} did not finish processing in time")
+                raise MetaAPIError(f"Video {video_id} did not finish processing in time",
+                                   user_message="Meta is still processing the video. Launch again in a few minutes")
 
             thumb_resp = await client.get(
                 f"{self._graph_base}/{video_id}/thumbnails",
@@ -386,9 +411,12 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
         # Meta also enforces its own daily-budget floor per currency; a too-small
         # budget will come back as a descriptive error from the API, not a silent
         # failure, so this is intentionally not pre-validated here.
-        # One ad set each splits the daily budget equally. Ads sharing an ad set share it.
-        split_adsets = plan.ad_layout == "abo" and bool(plan.concepts)
-        n_adsets = 1 + len(plan.concepts) if split_adsets else 1
+        # The daily budget is split equally across the ad sets; ads sharing one share it.
+        # abo: one ad set per ad. grouped: plan.ad_set_count ad sets, ads spread across them.
+        from ..concepts import ad_set_for, ad_set_total
+        n_ads = 1 + len(plan.concepts)
+        n_adsets = ad_set_total(n_ads, plan.ad_layout, plan.ad_set_count)
+        split_adsets = n_adsets > 1
         daily_budget_minor = max(int((total_budget_ngn / days / n_adsets) * 100), 100)
         # A real end date, not just a `days` number in copy — without this the ad
         # set has no natural stop and would run (and spend) indefinitely once
@@ -404,7 +432,9 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
         # created only to be orphaned.
         video_id: Optional[str] = None
         video_thumbnail_url: Optional[str] = None
-        if plan.creative.is_video:
+        # An existing post runs as itself, so there is nothing to upload — and for a video
+        # post image_url is only its thumbnail, which is not a video.
+        if plan.creative.is_video and not plan.creative.existing_post:
             video_id, video_thumbnail_url = await self._upload_video_to_meta(plan.creative.image_url)
 
         # Meta has no transaction across these four creates. Live-confirmed: a launch
@@ -456,6 +486,9 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
         campaign_id = ""
         adset_id = ""
         creative_id = ""
+        # Existing posts Meta would not run with this campaign's button, run instead as new
+        # ads made from the same picture/video and caption (recorded on the campaign).
+        posts_run_as_new_ads: list[dict] = []
         try:
             async with httpx.AsyncClient(timeout=30) as client:
                 campaign_resp = await client.post(
@@ -715,6 +748,10 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                             cta = {"type": "WHATSAPP_MESSAGE"}
                         else:
                             cta = destination.meta_call_to_action(ad_creative.is_video)
+                    # The button an existing post carries is the one this campaign's own ad
+                    # would have: the ad set is optimised for that action (replies for a
+                    # chat ad), and Meta refuses an ad whose button doesn't lead there.
+                    post_button = cta
                     if ad_creative.is_video:
                         object_story_spec = {
                             "page_id": plan.page_id,
@@ -766,6 +803,7 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                         # enhancement to OPT_OUT, which is most of what made Jane's ad a
                         # lesser version of the same ad.
                         cta_type = CTA_CHOICES.get(destination.cta, ("", "CONTACT_US"))[1]
+                        post_button = messaging_ad.primary_call_to_action(cta_type)
                         ig = await self._instagram_ids(plan.page_id)
                         story = {"page_id": plan.page_id}
                         if ig.get("id"):
@@ -793,6 +831,31 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                                 cta_type, ig.get("ig_id", "")),
                             **messaging_ad.creative_extras(),
                         }
+                    if ad_creative.existing_post:
+                        try:
+                            post_body = await self._existing_post_creative_body(
+                                plan, ad_creative.existing_post, suffix, call_to_action=post_button)
+                            return await _submit(post_body, for_adset, suffix)
+                        except (MetaAPIError, ValueError) as refused:
+                            if isinstance(refused, MetaAPIError) and (
+                                    refused.is_rate_limited or isinstance(refused, WhatsAppNotLinked)):
+                                raise
+                            # The client asked for THIS goal (a chat, a visit, a follow); the
+                            # post is only the content. So the goal stays, and the content is
+                            # carried into a new ad exactly as published — only the post's
+                            # existing likes and comments are lost.
+                            print(f"[MetaAds] Meta won't run existing post "
+                                  f"{ad_creative.existing_post.get('platform')}:"
+                                  f"{ad_creative.existing_post.get('post_id')} with this campaign's "
+                                  f"button ({refused}) — running its picture/video and caption as a "
+                                  f"new ad with the same goal", flush=True)
+                            fresh, fresh_vid, fresh_thumb = await self._new_ad_from_post(plan, ad_creative)
+                            posts_run_as_new_ads.append(ad_creative.existing_post)
+                            return await _creative_and_ad(fresh, for_adset, fresh_vid, fresh_thumb, suffix)
+                    return await _submit(creative_body, for_adset, suffix)
+
+                async def _submit(creative_body: dict, for_adset: str, suffix: str):
+                    """Create the creative, then the ad that runs it."""
                     # Meta's code 2 means "temporarily unavailable, try again": asks are
                     # retried here rather than failing a launch of several ads at the last one.
                     for attempt in range(3):
@@ -805,7 +868,7 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                         if (creative_data.get("error") or {}).get("code") != 2 or attempt == 2:
                             break
                         print(f"[MetaAds] creative creation temporarily unavailable, retrying "
-                              f"({ad_creative.concept or ad_creative.image_url[-30:]})", flush=True)
+                              f"({creative_body.get('name')})", flush=True)
                         await asyncio.sleep(RETRY_DELAY_SECONDS)
                     if want_native_whatsapp and _whatsapp_refusal(creative_data):
                         _raise_not_linked(creative_data, plan)
@@ -823,6 +886,8 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                         },
                     )
                     ad_data = ad_resp.json()
+                    if ad_data.get("error"):
+                        await self._delete_quietly(client, new_creative)
                     if want_native_whatsapp and _whatsapp_refusal(ad_data):
                         _raise_not_linked(ad_data, plan)
                     _raise_for_error(ad_data, "ad creation")
@@ -832,12 +897,12 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                     plan.creative, adset_id, video_id, video_thumbnail_url)
                 ad_ids = [ad_id]
                 adset_ids = [adset_id]
-                # Every other ad being tested: in the same ad set, or in its own with the
-                # same targeting and an equal share of the budget (ABO).
+                # Every other ad being tested: in an ad set already made, or a new one with
+                # the same targeting and an equal share of the budget.
                 for i, extra in enumerate(plan.concepts, start=2):
                     suffix = f"-{extra.concept or i}"
-                    target_adset = adset_id
-                    if split_adsets:
+                    slot = ad_set_for(i - 1, n_ads, plan.ad_layout, plan.ad_set_count) if split_adsets else 0
+                    if slot >= len(adset_ids):
                         extra_resp = await client.post(
                             f"{self._graph_base}/act_{self._ad_account_id}/adsets",
                             params={"access_token": self._access_token},
@@ -845,10 +910,10 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                         )
                         extra_data = extra_resp.json()
                         _raise_for_error(extra_data, "ad set creation")
-                        target_adset = extra_data["id"]
-                        adset_ids.append(target_adset)
+                        adset_ids.append(extra_data["id"])
+                    target_adset = adset_ids[slot]
                     extra_vid, extra_thumb = (None, None)
-                    if extra.is_video:
+                    if extra.is_video and not extra.existing_post:
                         extra_vid, extra_thumb = await self._upload_video_to_meta(extra.image_url)
                     _, extra_ad = await _creative_and_ad(extra, target_adset, extra_vid, extra_thumb, suffix)
                     ad_ids.append(extra_ad)
@@ -885,17 +950,168 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                 # Multi-destination messaging reports started conversations the
                 # same way native Click-to-WhatsApp does.
                 "conversations_measurable": bool(use_native_whatsapp or use_multi_destination),
+                "existing_posts_run_as_new_ads": posts_run_as_new_ads,
                 "created_at": datetime.now(timezone.utc),
             }},
             upsert=True,
         )
 
+        notes = []
+        if posts_run_as_new_ads:
+            which = "post" if len(posts_run_as_new_ads) == 1 else f"{len(posts_run_as_new_ads)} posts"
+            notes.append(
+                f"Meta wouldn't run your {which} as published, so we ran the same picture and caption "
+                f"as a new ad with the same goal. It starts without the post's existing likes and comments.")
         return LaunchResult(
             campaign_id=campaign_id,
             ad_ids={plan.business_id: ad_id},
             platforms=[Platform.META],
             launched=True,
+            notes=notes,
         )
+
+    async def _existing_post_creative_body(self, plan, post: dict, suffix: str,
+                                           call_to_action: Optional[dict] = None) -> dict:
+        """Creative that runs a post already published on the Page or its Instagram
+        account, so the ad keeps the post's likes and comments. Instagram posts also
+        need the linked Instagram account; Facebook posts are referenced as pageId_postId.
+
+        `call_to_action` is the campaign's own button — Messenger for a chat ad, the link
+        for a website ad. Without it a post runs with no way to start the chat the ad set
+        is optimised for, and Meta refuses the ad ("Replies optimisation can only be used
+        when ads are driving traffic to Messenger", subcode 1815707). Meta takes the
+        button beside both post references (Marketing API: click-to-Messenger with
+        object_story_id; Instagram posts as ads with source_instagram_media_id)."""
+        button = {"call_to_action": call_to_action} if call_to_action else {}
+        name = f"JaneAds-{plan.business_id}-creative{suffix}"
+        post_id = str(post.get("post_id") or "")
+        if post.get("platform") == "instagram":
+            ig = await self._instagram_ids(plan.page_id)
+            if not ig.get("id"):
+                # The Page's own token may be unusable (an expired ads grant), but the
+                # Instagram account the owner connected here names its Page too.
+                linked = await self._db["social_connections"].find_one(
+                    {"platform": "instagram", "page_id": plan.page_id, "connection_status": "active"},
+                    sort=[("connected_at", -1)]) or {}
+                if linked.get("ig_user_id"):
+                    ig = {"id": str(linked["ig_user_id"])}
+            if not ig.get("id"):
+                raise ValueError("This Page has no linked Instagram account, so its Instagram "
+                                 "posts can't run as an ad. Link it in the Page's settings.")
+            # Meta allows one promoted object only: the post, never a story spec beside it.
+            return {"name": name, "source_instagram_media_id": post_id,
+                    "instagram_user_id": ig["id"], **button}
+        story_id = post_id if "_" in post_id else f"{plan.page_id}_{post_id}"
+        return {"name": name, "object_story_id": story_id, **button}
+
+    async def _page_token(self, page_id: str) -> str:
+        """The Page's own token, from the brand's ads connection ("" if there is none)."""
+        conn = await self._db["social_connections"].find_one(
+            {"page_id": page_id, "platform": "facebook_ads"}) or {}
+        return conn.get("page_access_token") or ""
+
+    async def _post_video_url(self, plan, post: dict) -> str:
+        """A downloadable URL for a video post's video (its thumbnail is all the plan keeps)."""
+        token = await self._page_token(plan.page_id)
+        if not token:
+            return ""
+        post_id = str(post.get("post_id") or "")
+        async with httpx.AsyncClient(timeout=20) as client:
+            if post.get("platform") == "instagram":
+                data = (await client.get(f"{self._graph_base}/{post_id}",
+                                         params={"fields": "media_url", "access_token": token})).json()
+                return data.get("media_url") or ""
+            story_id = post_id if "_" in post_id else f"{plan.page_id}_{post_id}"
+            data = (await client.get(f"{self._graph_base}/{story_id}",
+                                     params={"fields": "attachments{media_type,target{id}}",
+                                             "access_token": token})).json()
+            attachment = ((data.get("attachments") or {}).get("data") or [{}])[0]
+            video = (attachment.get("target") or {}).get("id")
+            if not video:
+                return ""
+            data = (await client.get(f"{self._graph_base}/{video}",
+                                     params={"fields": "source", "access_token": token})).json()
+            return data.get("source") or ""
+
+    async def _post_picture_url(self, plan, post: dict) -> str:
+        """The post's picture as Meta serves it right now ("" if it can't be read)."""
+        token = await self._page_token(plan.page_id)
+        if not token:
+            return ""
+        post_id = str(post.get("post_id") or "")
+        async with httpx.AsyncClient(timeout=20) as client:
+            if post.get("platform") == "instagram":
+                data = (await client.get(f"{self._graph_base}/{post_id}",
+                                         params={"fields": "media_type,media_url,thumbnail_url,"
+                                                           "children{media_type,media_url}",
+                                                 "access_token": token})).json()
+                if data.get("media_type") == "CAROUSEL_ALBUM":
+                    first = next((c for c in (data.get("children") or {}).get("data") or []
+                                  if c.get("media_type") == "IMAGE"), {})
+                    return first.get("media_url") or ""
+                return data.get("media_url") or data.get("thumbnail_url") or ""
+            story_id = post_id if "_" in post_id else f"{plan.page_id}_{post_id}"
+            data = (await client.get(f"{self._graph_base}/{story_id}",
+                                     params={"fields": "full_picture", "access_token": token})).json()
+            return data.get("full_picture") or ""
+
+    async def _post_picture_copy(self, plan, ad_creative) -> str:
+        """The post's picture copied onto our own storage, for a new ad to run on.
+
+        Fetched fresh from Meta first (the link saved with the plan may have expired by
+        launch time), then the saved link. Raises rather than launch an ad with no
+        picture."""
+        from app.utils.s3_upload import upload_bytes
+
+        candidates = []
+        try:
+            candidates.append(await self._post_picture_url(plan, ad_creative.existing_post or {}))
+        except Exception as e:
+            print(f"[MetaAds] couldn't read the post's current picture: {e}", flush=True)
+        candidates.append(ad_creative.image_url or "")
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+            for url in filter(None, candidates):
+                try:
+                    resp = await client.get(url)
+                except Exception as e:
+                    print(f"[MetaAds] post picture download failed: {e}", flush=True)
+                    continue
+                kind = resp.headers.get("content-type", "")
+                if resp.status_code == 200 and resp.content and kind.startswith("image/"):
+                    return await upload_bytes(resp.content, folder="jane-ads/existing-posts")
+                print(f"[MetaAds] post picture not usable (HTTP {resp.status_code}, {kind!r})",
+                      flush=True)
+        raise ValueError("Meta wouldn't run this post as it is, and its picture couldn't be "
+                         "fetched to run it as a new ad. Choose another post, or upload the "
+                         "picture instead.")
+
+    async def _new_ad_from_post(self, plan, ad_creative):
+        """The same post as a new ad: its own picture or video and its caption, nothing
+        rewritten, so it can carry the campaign's button and goal. Returns the creative and,
+        for a video, its uploaded video id and thumbnail."""
+        fresh = ad_creative.model_copy(update={"existing_post": None})
+        if not ad_creative.is_video:
+            # The post's picture is a signed Instagram/Facebook CDN link that expires.
+            # Handed to Meta as the ad's picture, it came out as an ad with the caption
+            # and no image at all (live-reported 2026-11-30). A copy on our own storage
+            # is what every other ad runs on.
+            picture = await self._post_picture_copy(plan, ad_creative)
+            return fresh.model_copy(update={"image_url": picture}), None, None
+        video_url = await self._post_video_url(plan, ad_creative.existing_post or {})
+        if not video_url:
+            raise ValueError(
+                "Meta wouldn't run this video post as it is, and its video couldn't be fetched "
+                "to run it as a new ad. Choose another post, or upload the video instead.")
+        vid, thumb = await self._upload_video_to_meta(video_url)
+        return fresh, vid, thumb
+
+    async def _delete_quietly(self, client: httpx.AsyncClient, object_id: str) -> None:
+        """Best effort: remove a creative whose ad Meta refused."""
+        try:
+            await client.delete(f"{self._graph_base}/{object_id}",
+                                params={"access_token": self._access_token})
+        except Exception:
+            pass
 
     async def _instagram_ids(self, page_id: str) -> dict:
         """The Page's Instagram business id and LEGACY id, or {} if unknowable.

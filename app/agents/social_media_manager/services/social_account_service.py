@@ -47,6 +47,17 @@ async def _release_inbox_claim(
                   flush=True)
 
 
+def _brand_scope(user_id: str, brand_id: Optional[str]) -> Dict[str, Any]:
+    """The active brand's connections: a personal brand's are the user's own (excluding any agency
+    brand's), an agency brand's are matched by brand_id alone."""
+    from app.models.brand_account import BrandAccount
+    personal_bid = BrandAccount.personal_brand_id(user_id)
+    if (not brand_id) or brand_id == personal_bid:
+        return {"user_id": user_id,
+                "$or": [{"brand_id": {"$exists": False}}, {"brand_id": None}, {"brand_id": personal_bid}]}
+    return {"brand_id": brand_id}
+
+
 def _as_utc(value: Any) -> Optional[datetime]:
     """A stored time (a datetime, or an ISO string with or without a zone) as naive UTC."""
     from datetime import timezone
@@ -67,17 +78,6 @@ def _connected_since(doc: Dict[str, Any], disconnected_at: Any) -> bool:
     gone = _as_utc(disconnected_at)
     made = _as_utc(doc.get("connected_at")) or _as_utc(doc.get("updated_at"))
     return bool(gone and made and made > gone)
-
-
-def _brand_scope(user_id: str, brand_id: Optional[str]) -> Dict[str, Any]:
-    """The active brand's connections: a personal brand's are the user's own (excluding any agency
-    brand's), an agency brand's are matched by brand_id alone."""
-    from app.models.brand_account import BrandAccount
-    personal_bid = BrandAccount.personal_brand_id(user_id)
-    if (not brand_id) or brand_id == personal_bid:
-        return {"user_id": user_id,
-                "$or": [{"brand_id": {"$exists": False}}, {"brand_id": None}, {"brand_id": personal_bid}]}
-    return {"brand_id": brand_id}
 
 
 def _tombstone_scope(user_id: str, brand_id: Optional[str]) -> Dict[str, Any]:

@@ -13,7 +13,7 @@ from app.database import get_db
 from app.services import fal_errors
 from app.utils.s3_upload import upload_bytes, upload_file_path
 from app.agents.social_media_manager.services import yarngpt_tts_service
-from app.agents.social_media_manager.services.people_consistency import with_face_stability
+from app.agents.social_media_manager.services.people_consistency import scene_has_people, with_face_stability
 
 # Model lineup matches the "URI_AI_Video_API_Model_Selection_Engineering_Brief"
 # (Uzuri Creative / URI, 1 October 2026) exactly — its 7 selected launch routes,
@@ -229,15 +229,56 @@ _MODEL_TIMEOUT_OVERRIDES: Dict[str, int] = {
 _SPEECH_IN_PROMPT_MODELS = (_WAN_3, _SEEDANCE_FAST, _OMNI_FLASH)
 
 
-def with_spoken_line(prompt: str, line: str) -> str:
-    """The clip prompt with the scene's spoken line added, so a model that makes its own audio has the words to say."""
-    line = " ".join(str(line or "").replace('"', "'").split())
+def _one_line(text: Any) -> str:
+    return " ".join(str(text or "").replace('"', "'").split())
+
+
+# Each scene is its own clip, so a short line in a fixed 5s clip was said and then followed by seconds of silence,
+# and the next scene's line started over from scratch: a sentence split across two scenes came out as two separate,
+# spaced-out utterances. So the speech starts at once, runs at an even pace, and a line that follows another is said
+# as its continuation.
+_SPEECH_PACING = (
+    "The speech starts at the very first moment of the clip and runs at a steady, natural conversational pace, with "
+    "no pause before the first word and no long pauses between words."
+)
+
+
+def with_spoken_line(prompt: str, line: str, on_camera: bool = True, previous_line: str = "") -> str:
+    """The clip prompt with the scene's spoken line added, so a model that makes its own audio has the words to say.
+
+    on_camera: a person in the shot says it, lip-synced. False when nobody is in the scene: then it is an off-screen
+    voiceover, and asking for "the person on camera" made the model put a speaker in a product-only shot.
+    previous_line: the line spoken in the scene before, so this one carries on from it instead of starting afresh."""
+    line = _one_line(line)
     if not line:
         return prompt
-    return (
-        f'{(prompt or "").rstrip()} The person on camera speaks directly to the viewer, lips moving in sync with '
-        f'the words, saying exactly: "{line}" Only this person speaks, in a natural, clear voice, with no music over the speech.'
-    ).strip()
+    if on_camera:
+        speech = (f'The person on camera speaks directly to the viewer, lips moving in sync with the words, saying '
+                  f'exactly: "{line}" Only this person speaks, in a natural, clear voice, with no music over the speech.')
+    else:
+        speech = (f'An off-screen narrator speaks a voiceover, saying exactly: "{line}" Nobody in the picture speaks '
+                  f'and no speaker is shown; one natural, clear voice, with no music over the speech.')
+    previous_line = _one_line(previous_line)
+    if previous_line:
+        speech += (f' This line follows straight on from the line before it ("{previous_line}", already said; do not '
+                   f'say it again), in the same voice: say it as the continuation of that thought, not as a fresh start.')
+    return f"{(prompt or '').rstrip()} {speech} {_SPEECH_PACING}".strip()
+
+
+# How long a clip needs to be for its spoken line, so the speech fills it instead of leaving dead air at the end.
+# 2.5 words a second is an unhurried speaking pace; the extra second is room to start and finish the line.
+_SPEECH_WORDS_PER_SECOND = 2.5
+_SPEECH_MARGIN_SECONDS = 1.0
+
+
+def spoken_clip_seconds(line: str, scene_seconds: int, shortest: int) -> int:
+    """Whole seconds long enough to say `line` (at least `shortest`, the model's minimum), but never longer than the
+    scene asked for: the clip only ever gets shorter, so it never costs more than the quote."""
+    import math
+
+    words = len(_one_line(line).split())
+    needed = math.ceil(words / _SPEECH_WORDS_PER_SECOND + _SPEECH_MARGIN_SECONDS)
+    return max(shortest, min(int(scene_seconds), needed))
 
 
 def _pad_wav_bytes(raw: bytes, min_seconds: float = 5.2) -> Optional[bytes]:
@@ -459,8 +500,12 @@ class VideoGenerationService:
         # way (and each refusal used to cost retries and a pointless fallback), so they are not attempted.
         out_of_credit = False
         delivered = 0
+        previous_line = ""
 
         for scene in scenes:
+            # The line spoken in the scene before, so a sentence split across scenes is said as one (with_spoken_line).
+            scene = {**scene, "previous_line": previous_line}
+            previous_line = (scene.get("dialogue") or "").strip()
             scene_num = scene.get("scene_number", 0)
             await col.update_one({"job_id": job_id}, {"$set": {"current_scene": scene_num}})
 
@@ -1000,7 +1045,8 @@ class VideoGenerationService:
             prompt += scene_people_line(scene)
         spoken = (scene.get("dialogue") or "").strip()
         if spoken and model in _SPEECH_IN_PROMPT_MODELS:
-            prompt = with_spoken_line(prompt, spoken)
+            prompt = with_spoken_line(prompt, spoken, on_camera=scene_has_people(scene),
+                                      previous_line=scene.get("previous_line") or "")
             # Logged, not shown: the customer just sees a finished clip. Search the ECS log for "SPEECH-IN-PROMPT".
             print(f"[VideoGen] Scene {scene.get('scene_number')}: SPEECH-IN-PROMPT experiment on "
                   f"{MODEL_REGISTRY.get(model, {}).get('label', model)} — line: {spoken!r}", flush=True)
@@ -1055,6 +1101,8 @@ class VideoGenerationService:
 
         elif model == _WAN_3:
             seconds = max(3, min(10, duration_req))
+            if spoken:
+                seconds = spoken_clip_seconds(spoken, seconds, shortest=3)
             actual_seconds = seconds
             arguments = {
                 "start_image_url": frame_image_url,  # NOT image_url — this model's own field name
@@ -1080,6 +1128,8 @@ class VideoGenerationService:
 
         elif model == _OMNI_FLASH:
             seconds = max(3, min(15, int(duration_req)))  # 3-15s, an integer (not "5s" like Veo)
+            if spoken:
+                seconds = spoken_clip_seconds(spoken, seconds, shortest=3)
             actual_seconds = seconds
             arguments = {
                 "image_url": frame_image_url,
