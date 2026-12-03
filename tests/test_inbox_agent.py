@@ -149,8 +149,23 @@ def test_playbook_facts_other_than_price_can_auto_reply():
 
 
 def test_below_the_threshold_is_drafted():
-    assert decide(cls=_cls(confidence=80))[0] is False
     assert decide(draft=_draft(confidence=80))[0] is False
+
+
+def test_an_unsure_label_does_not_veto_a_confident_answer():
+    # v5: how sure the label step was of the intent's name says nothing about whether the answer
+    # is right; it used to hold good answers.
+    assert decide(cls=_cls(confidence=60)) == (True, "")
+
+
+def test_urgency_alone_does_not_hold_an_answerable_question():
+    assert decide(cls=_cls(urgency="high")) == (True, "")
+    assert decide(cls=_cls(urgency="high", sentiment="negative"))[1] == "Marked urgent"
+
+
+def test_jane_choosing_to_hand_off_is_honoured():
+    sent, why = decide(draft=_draft(action="handoff", handoff_reason="asked for a refund"))
+    assert sent is False and "asked for a refund" in why
 
 
 def test_once_a_person_has_replied_the_agent_steps_back():
