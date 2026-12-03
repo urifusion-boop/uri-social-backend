@@ -30,15 +30,10 @@ FLAGS: dict[str, str] = {
     "competitors": "Competitors page (businesses, their ads, make one like this)",
 }
 
-# Switches that start on for every brand (released features); the rest start staff-only.
-DEFAULT_ON: set[str] = {"website_playbook"}
-
 _cache: dict[str, object] = {"at": 0.0, "docs": {}}
 
 
-def default_percent(flag: str = "") -> int:
-    if flag in DEFAULT_ON:
-        return 100
+def default_percent() -> int:
     try:
         return max(0, min(100, int(os.getenv("FEATURE_DEFAULT_PERCENT", "0"))))
     except ValueError:
@@ -66,7 +61,7 @@ def clear_cache() -> None:
 def setting(docs: dict[str, dict], flag: str) -> dict:
     d = docs.get(flag) or {}
     return {"flag": flag, "label": FLAGS[flag], "staff": d.get("staff", True),
-            "percent": int(d.get("percent", default_percent(flag))), "updated_at": d.get("updated_at"),
+            "percent": int(d.get("percent", default_percent())), "updated_at": d.get("updated_at"),
             "updated_by": d.get("updated_by", "")}
 
 

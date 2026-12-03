@@ -106,10 +106,16 @@ class UriResponse:
 
     @staticmethod
     def error_response(message: str, code: int = HTTP_500_INTERNAL_SERVER_ERROR):
+        # Technical text (an exception, a provider's reply) becomes a sentence a person can
+        # read; the original is logged. See app/core/plain_errors.py.
+        from app.core.plain_errors import plain
+        shown = plain(message, code)
+        if shown != message:
+            print(f"[PlainError] responseMessage {code}: {message}", flush=True)
         return {
             "status": False,
             "responseCode": code,
-            "responseMessage": message,
+            "responseMessage": shown,
         }
 
     @staticmethod

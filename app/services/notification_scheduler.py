@@ -236,6 +236,29 @@ def _job_video_billing_reaper():
     _run_async("video_billing_reaper", _run)
 
 
+def _job_background_jobs_check():
+    """Every 15 minutes: alert admins if a background job type is failing a lot or jobs are
+    waiting too long to start (app/jobs/monitor.py)."""
+    async def _run():
+        from app.database import get_db
+        from app.jobs import monitor
+        found = await monitor.check(get_db())
+        if found:
+            print(f"🚨 Background jobs: {found}")
+    _run_async("background_jobs_check", _run)
+
+
+def _job_competitor_refresh():
+    """Daily: queue a fresh competitor search for brands last searched over a week ago."""
+    async def _run():
+        from app.database import get_db
+        from app.agents.competitors import service as competitors
+        queued = await competitors.refresh_due(get_db())
+        if queued:
+            print(f"🔎 Competitor refresh: queued {queued} brand(s)")
+    _run_async("competitor_refresh", _run)
+
+
 def _job_market_intelligence_scheduled_scans():
     """Uri Market Intelligence scheduled collection (PRD §18) — hourly check
     of active keep_updating topics. Dev-only feature (see the module's own
@@ -251,6 +274,35 @@ def _job_market_intelligence_scheduled_scans():
         result = await run_scheduled_market_intelligence_scans(db)
         print(f"🔎 Market Intelligence scheduled scans: {result}")
     _run_async("market_intelligence_scheduled_scans", _run)
+
+
+def _job_catalog_expire():
+    """Release catalog reservations whose time is up, and hand pending catalog events to subscribers."""
+    async def _run():
+        from app.agents.catalog import events, reservations
+        from app.core.primary_db import primary
+        from app.database import get_db
+        db = primary(get_db())
+        released = await reservations.expire_due(db)
+        from app.agents.orders import service as orders
+        from app.agents.orders.indexes import ensure_indexes
+        await ensure_indexes(db)
+        expired = await orders.expire_due(db)
+        delivered = await events.dispatch_pending(db)
+        if released or expired or delivered["delivered"] or delivered["failed"]:
+            print(f"📦 Catalog: released {released} expired reservation(s), {expired} unpaid order(s) expired, events {delivered}")
+    _run_async("catalog_expire", _run)
+
+
+def _job_catalog_alerts():
+    """Tell owners about low stock, empty stock and thin capacity (once a day per alert)."""
+    async def _run():
+        from app.agents.catalog import alerts
+        from app.database import get_db
+        sent = await alerts.send_alerts(get_db())
+        if sent:
+            print(f"📦 Catalog: sent {sent} alert(s)")
+    _run_async("catalog_alerts", _run)
 
 
 def _job_market_intelligence_outbox():
@@ -370,42 +422,6 @@ def _job_publish_scheduled_content():
     _run_async("publish_scheduled_content", _run)
 
 
-def _job_catalog_expire():
-    """Release catalog reservations whose time is up, and hand pending catalog events to subscribers."""
-    async def _run():
-        from app.agents.catalog import events, reservations
-        from app.database import get_db
-        db = get_db()
-        released = await reservations.expire_due(db)
-        delivered = await events.dispatch_pending(db)
-        if released or delivered["delivered"] or delivered["failed"]:
-            print(f"📦 Catalog: released {released} expired reservation(s), events {delivered}")
-    _run_async("catalog_expire", _run)
-
-
-def _job_catalog_alerts():
-    """Tell owners about low stock, empty stock and thin capacity (once a day per alert)."""
-    async def _run():
-        from app.agents.catalog import alerts
-        from app.database import get_db
-        sent = await alerts.send_alerts(get_db())
-        if sent:
-            print(f"📦 Catalog: sent {sent} alert(s)")
-    _run_async("catalog_alerts", _run)
-
-
-def _job_background_jobs_check():
-    """Every 15 minutes: alert admins if a background job type is failing a lot or jobs are
-    waiting too long to start (app/jobs/monitor.py)."""
-    async def _run():
-        from app.database import get_db
-        from app.jobs import monitor
-        found = await monitor.check(get_db())
-        if found:
-            print(f"🚨 Background jobs: {found}")
-    _run_async("background_jobs_check", _run)
-
-
 def start_notification_scheduler():
     """Start the APScheduler with all notification batch jobs."""
     global _scheduler, _main_loop
@@ -493,6 +509,20 @@ def start_notification_scheduler():
         **_JOB_DEFAULTS,
     )
 
+    _scheduler.add_job(
+        _job_background_jobs_check,
+        CronTrigger(minute="*/15"),
+        id="background_jobs_check",
+        **_JOB_DEFAULTS,
+    )
+
+    _scheduler.add_job(
+        _job_competitor_refresh,
+        CronTrigger(hour=3, minute=20),
+        id="competitor_refresh",
+        **_JOB_DEFAULTS,
+    )
+
     # Growth Intelligence hourly, offset from billing so the two don't share Meta's
     # rate limit in the same minute.
     _scheduler.add_job(
@@ -559,6 +589,19 @@ def start_notification_scheduler():
         _job_market_intelligence_scheduled_scans,
         CronTrigger(minute=20),
         id="market_intelligence_scheduled_scans",
+        **_JOB_DEFAULTS,
+    )
+
+    _scheduler.add_job(
+        _job_catalog_expire,
+        CronTrigger(minute="*/5"),
+        id="catalog_expire",
+        **_JOB_DEFAULTS,
+    )
+    _scheduler.add_job(
+        _job_catalog_alerts,
+        CronTrigger(minute=40),
+        id="catalog_alerts",
         **_JOB_DEFAULTS,
     )
 
@@ -633,28 +676,6 @@ def start_notification_scheduler():
         _job_sweep_publish_jobs,
         CronTrigger(minute="*/10"),
         id="sweep_publish_jobs",
-        **_JOB_DEFAULTS,
-    )
-
-    # Alert admins when background jobs (website reads, ...) fail a lot or wait too long.
-    _scheduler.add_job(
-        _job_background_jobs_check,
-        CronTrigger(minute="*/15"),
-        id="background_jobs_check",
-        **_JOB_DEFAULTS,
-    )
-
-    # Products & services (Onebox catalog): free expired reservations, send stock alerts.
-    _scheduler.add_job(
-        _job_catalog_expire,
-        CronTrigger(minute="*/5"),
-        id="catalog_expire",
-        **_JOB_DEFAULTS,
-    )
-    _scheduler.add_job(
-        _job_catalog_alerts,
-        CronTrigger(minute=40),
-        id="catalog_alerts",
         **_JOB_DEFAULTS,
     )
 

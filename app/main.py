@@ -60,6 +60,26 @@ app = FastAPI(
 
 
 @app.middleware("http")
+async def plain_server_errors(request, call_next):
+    """An unhandled crash answers with a sentence a person can read, as JSON. Starlette's
+    own answer was a bare "Internal Server Error" from outside CORS, so the browser saw
+    no CORS headers and the app could only say "Network Error". This sits inside CORS."""
+    try:
+        return await call_next(request)
+    except Exception:
+        import traceback
+        from app.core.plain_errors import SERVER
+        print(f"[PlainError] unhandled on {request.method} {request.url.path}:\n{traceback.format_exc()}",
+              flush=True)
+        try:  # caught here, so Sentry has to be told
+            import sentry_sdk
+            sentry_sdk.capture_exception()
+        except Exception:
+            pass
+        return JSONResponse(status_code=500, content={"detail": SERVER})
+
+
+@app.middleware("http")
 async def security_headers(request, call_next):
     """Baseline headers on every API response: HTTPS only, no MIME sniffing, never
     framed. setdefault so a route that deliberately sets its own value keeps it."""
@@ -226,6 +246,18 @@ async def startup_event():
         await _job_queue.ensure_indexes(get_db())
         await _brand_intel.ensure_indexes(get_db())
         _job_worker.register(_brand_intel.JOB_TYPE, _brand_intel.read_site_job)
+        from app.agents.competitors import service as _competitors
+        await _competitors.ensure_indexes(get_db())
+        _job_worker.register(_competitors.JOB_TYPE, _competitors.discovery_job)
+        from app.agents.competitors import ads as _competitor_ads
+        await _competitor_ads.ensure_indexes(get_db())
+        _job_worker.register(_competitor_ads.ANALYSIS_JOB, _competitor_ads.analysis_job)
+        _job_worker.register(_competitor_ads.RECREATE_JOB, _competitor_ads.recreate_job)
+        from app.agents.jane_ads import ad_previews as _ad_previews
+        await _ad_previews.ensure_indexes(get_db())
+        _job_worker.register(_ad_previews.JOB, _ad_previews.preview_job)
+        from app.agents.jane_ads import google_video as _google_video
+        await _google_video.ensure_indexes(get_db())
         _job_worker.start(get_db)
         print("✅ Background job worker started")
     except Exception as e:
@@ -308,7 +340,15 @@ except Exception:
 
 @app.exception_handler(HTTPException)
 def http_exception_handler(request, exc):
-    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+    # Many routes raise HTTPException(detail=str(e)), which put Meta's codes, Python's own
+    # errors or a provider's JSON on the screen. Technical text is swapped for the plain
+    # sentence (app/core/plain_errors.py); the original goes to the logs.
+    from app.core.plain_errors import plain_detail
+    detail = plain_detail(exc.detail, exc.status_code)
+    if detail != exc.detail:
+        print(f"[PlainError] {request.method} {request.url.path} {exc.status_code}: {exc.detail}", flush=True)
+    return JSONResponse(status_code=exc.status_code, content={"detail": detail},
+                        headers=getattr(exc, "headers", None))
 
 
 app.include_router(
@@ -369,12 +409,8 @@ from app.agents.inbox.workdesk import router as inbox_desk_router
 app.include_router(inbox_desk_router)
 from app.agents.catalog.router import router as catalog_router
 app.include_router(catalog_router)
-from app.agents.brand_intel.router import router as brand_intel_router
-app.include_router(brand_intel_router)
-from app.features.router import router as features_router
-app.include_router(features_router)
-from app.jobs.router import router as jobs_router
-app.include_router(jobs_router)
+from app.agents.orders.router import router as orders_router
+app.include_router(orders_router)
 from app.agents.jane_ads.growth.router import router as jane_ads_growth_router
 app.include_router(jane_ads_growth_router)
 app.include_router(whatsapp_router)
@@ -421,6 +457,16 @@ app.include_router(agency_router, prefix="/social-media", tags=["Agency"])
 
 # Include SDK router (API key authentication for external developers)
 app.include_router(sdk_router, tags=["SDK"])
+
+# Website → Brand Playbook (PRD Workstream 1)
+from app.agents.brand_intel.router import router as brand_intel_router
+app.include_router(brand_intel_router)
+from app.agents.competitors.router import router as competitors_router
+app.include_router(competitors_router)
+from app.features.router import router as features_router
+app.include_router(features_router)
+from app.jobs.router import router as jobs_router
+app.include_router(jobs_router)
 
 # Include Jane + Ads (decision-engine demo UI at /jane-ads/demo)
 from app.agents.jane_ads.router import router as jane_ads_router
