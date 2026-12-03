@@ -22,6 +22,9 @@ def test_a_long_label_gets_one_shorter_rewrite_and_the_pack_is_kept(monkeypatch)
         return {"labels": ["Health app"]}
 
     monkeypatch.setattr(orch, "_call_content_model", fake_model)
+    # Measure by length: the real measure needs the font files the render image ships with, and
+    # without them Pillow's bitmap fallback ignores the size and everything "fits".
+    monkeypatch.setattr(starter_pack, "label_fits", lambda label, cell, font_family=None: len(label) <= 14)
     out = _run(orch._fit_starter_labels("Docerity", "Healthcare software", "Your digital health assistant", ITEMS))
     assert out and out["product_label"] == "Health app" and len(out["items"]) == 6
     assert len(asked) == 1 and "Your digital health assistant" in asked[0]
@@ -43,6 +46,7 @@ def test_when_the_rewrite_fails_the_product_label_falls_back_to_the_business_nam
         return None
 
     monkeypatch.setattr(orch, "_call_content_model", fake_model)
+    monkeypatch.setattr(starter_pack, "label_fits", lambda label, cell, font_family=None: len(label) <= 14)
     out = _run(orch._fit_starter_labels("Docerity", "Healthcare", "Your digital health assistant", ITEMS))
     assert out["product_label"] == "Docerity"
 

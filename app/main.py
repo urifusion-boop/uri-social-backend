@@ -186,6 +186,17 @@ async def startup_event():
     except Exception as e:
         print(f"⚠️  Warning: Failed to create pending_instagram_connections TTL index: {e}")
 
+    # Connect tickets (complete_social_manager "Connect tickets") are only read within
+    # 30 minutes of being made; an hour's TTL clears the rest.
+    try:
+        from app.database import get_db
+        db = get_db()
+        await db["connect_intents"].create_index("created_at", expireAfterSeconds=3600, name="created_at_ttl")
+        await db["connect_intents"].create_index("intent", name="intent_1")
+        print("✅ connect_intents indexes ensured")
+    except Exception as e:
+        print(f"⚠️  Warning: Failed to create connect_intents indexes: {e}")
+
     # TTL-expire scheduled-job run claims (app/services/notification_scheduler.py's
     # _try_claim_job_run) — only needed to survive the few-second window across
     # the container's 4 uvicorn workers checking in for the same minute-bucketed

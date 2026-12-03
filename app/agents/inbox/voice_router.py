@@ -15,6 +15,17 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 from app.dependencies import get_active_brand_context, get_db_dependency
 
 from . import agent, voice
+
+
+async def _primary_db(db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> AsyncIOMotorDatabase:
+    """Every Brand Voice read goes to the primary. Prod reads from replicas by default and
+    a replica can be a moment behind: generating a profile wrote it, read it straight back,
+    found nothing and failed ("Couldn't build the profile right now", live 2026-11-30)."""
+    try:
+        from pymongo import ReadPreference
+        return db.client.get_database(db.name, read_preference=ReadPreference.PRIMARY)
+    except Exception:
+        return db
 from .voice_catalog import (
     FEEDBACK_LABELS, SCENARIOS, SECTIONS, TEMPLATES, TRAIT_LABELS, TRAITS,
 )
@@ -55,7 +66,7 @@ async def templates() -> dict:
 
 
 @router.get("/overview")
-async def overview(db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+async def overview(db: AsyncIOMotorDatabase = Depends(_primary_db),
                    ctx: dict = Depends(get_active_brand_context)) -> dict:
     ws = _ws(ctx)
     return {"profiles": await voice.list_profiles(db, ws), "can_publish": await _can_publish(db, ctx)}
@@ -64,7 +75,7 @@ async def overview(db: AsyncIOMotorDatabase = Depends(get_db_dependency),
 # ── Assessment ───────────────────────────────────────────────────────────────
 
 @router.get("/assessment")
-async def get_assessment(db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+async def get_assessment(db: AsyncIOMotorDatabase = Depends(_primary_db),
                          ctx: dict = Depends(get_active_brand_context)) -> dict:
     ws = _ws(ctx)
     doc = await db[voice.ASSESSMENTS].find_one({"workspace_id": ws}) or {}
@@ -74,7 +85,7 @@ async def get_assessment(db: AsyncIOMotorDatabase = Depends(get_db_dependency),
 
 @router.post("/assessment/responses")
 async def save_responses(answers: dict = Body(..., embed=True),
-                         db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+                         db: AsyncIOMotorDatabase = Depends(_primary_db),
                          ctx: dict = Depends(get_active_brand_context)) -> dict:
     """Autosave. Merges into what was saved, so answering one screen at a time works."""
     ws = _ws(ctx)
@@ -89,7 +100,7 @@ async def save_responses(answers: dict = Body(..., embed=True),
 
 @router.post("/generate")
 async def generate(profile_id: Optional[str] = Body(None, embed=True),
-                   db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+                   db: AsyncIOMotorDatabase = Depends(_primary_db),
                    ctx: dict = Depends(get_active_brand_context)) -> dict:
     """Turn the assessment into a DRAFT profile. Clashing answers must be resolved
     first; they come back as questions."""
@@ -124,6 +135,8 @@ async def generate(profile_id: Optional[str] = Body(None, embed=True),
                 pass
     except voice.VoiceError as e:
         _raise(e)
+    if not profile:
+        raise HTTPException(status_code=503, detail="Your Brand Voice was saved but couldn't be loaded yet. Please try again.")
     await db[voice.ASSESSMENTS].update_one({"workspace_id": ws}, {"$set": {
         "completed_at": agent.now(), "profile_id": profile["id"]}})
     return {"profile": profile}
@@ -134,7 +147,7 @@ async def generate(profile_id: Optional[str] = Body(None, embed=True),
 @router.post("/profiles")
 async def create(template_id: Optional[str] = Body(None, embed=True),
                  name: Optional[str] = Body(None, embed=True),
-                 db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+                 db: AsyncIOMotorDatabase = Depends(_primary_db),
                  ctx: dict = Depends(get_active_brand_context)) -> dict:
     try:
         fields = voice.from_template(template_id) if template_id else voice.normalize_profile({})
@@ -147,7 +160,7 @@ async def create(template_id: Optional[str] = Body(None, embed=True),
 
 
 @router.get("/profiles/{profile_id}")
-async def read(profile_id: str, db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+async def read(profile_id: str, db: AsyncIOMotorDatabase = Depends(_primary_db),
                ctx: dict = Depends(get_active_brand_context)) -> dict:
     try:
         return {"profile": voice.view(await voice.get_profile(db, _ws(ctx), profile_id))}
@@ -157,7 +170,7 @@ async def read(profile_id: str, db: AsyncIOMotorDatabase = Depends(get_db_depend
 
 @router.put("/profiles/{profile_id}")
 async def edit(profile_id: str, payload: dict = Body(...),
-               db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+               db: AsyncIOMotorDatabase = Depends(_primary_db),
                ctx: dict = Depends(get_active_brand_context)) -> dict:
     """Edits the draft. Customers keep hearing the published version until the
     next publish. Restricted rules (departments, the default) are admin-only."""
@@ -185,7 +198,7 @@ async def edit(profile_id: str, payload: dict = Body(...),
 
 
 @router.delete("/profiles/{profile_id}")
-async def archive(profile_id: str, db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+async def archive(profile_id: str, db: AsyncIOMotorDatabase = Depends(_primary_db),
                   ctx: dict = Depends(get_active_brand_context)) -> dict:
     await _require_admin(db, ctx)
     try:
@@ -197,7 +210,7 @@ async def archive(profile_id: str, db: AsyncIOMotorDatabase = Depends(get_db_dep
 
 @router.post("/profiles/{profile_id}/publish")
 async def publish(profile_id: str, note: str = Body("", embed=True),
-                  db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+                  db: AsyncIOMotorDatabase = Depends(_primary_db),
                   ctx: dict = Depends(get_active_brand_context)) -> dict:
     await _require_admin(db, ctx)
     try:
@@ -208,7 +221,7 @@ async def publish(profile_id: str, note: str = Body("", embed=True),
 
 @router.post("/profiles/{profile_id}/rollback")
 async def rollback(profile_id: str, version: int = Body(..., embed=True),
-                   db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+                   db: AsyncIOMotorDatabase = Depends(_primary_db),
                    ctx: dict = Depends(get_active_brand_context)) -> dict:
     await _require_admin(db, ctx)
     try:
@@ -219,7 +232,7 @@ async def rollback(profile_id: str, version: int = Body(..., embed=True),
 
 
 @router.get("/profiles/{profile_id}/versions")
-async def versions(profile_id: str, db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+async def versions(profile_id: str, db: AsyncIOMotorDatabase = Depends(_primary_db),
                    ctx: dict = Depends(get_active_brand_context)) -> dict:
     try:
         ws = _ws(ctx)
@@ -232,7 +245,7 @@ async def versions(profile_id: str, db: AsyncIOMotorDatabase = Depends(get_db_de
 # ── Examples ─────────────────────────────────────────────────────────────────
 
 @router.get("/examples")
-async def examples(db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+async def examples(db: AsyncIOMotorDatabase = Depends(_primary_db),
                    ctx: dict = Depends(get_active_brand_context)) -> dict:
     return {"examples": await voice.list_examples(db, _ws(ctx))}
 
@@ -240,7 +253,7 @@ async def examples(db: AsyncIOMotorDatabase = Depends(get_db_dependency),
 @router.post("/examples")
 async def add_example(text: str = Body(..., embed=True), source: str = Body("paste", embed=True),
                       scenario: str = Body("", embed=True), language: str = Body("en", embed=True),
-                      db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+                      db: AsyncIOMotorDatabase = Depends(_primary_db),
                       ctx: dict = Depends(get_active_brand_context)) -> dict:
     ws = _ws(ctx)
     brand = (await agent._brand_profile(db, ws) or {}).get("brand_name") or ""
@@ -253,7 +266,7 @@ async def add_example(text: str = Body(..., embed=True), source: str = Body("pas
 
 
 @router.post("/examples/import-inbox")
-async def import_inbox(db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+async def import_inbox(db: AsyncIOMotorDatabase = Depends(_primary_db),
                        ctx: dict = Depends(get_active_brand_context)) -> dict:
     added = await voice.import_from_inbox(db, _ws(ctx), ctx.get("user_id", ""))
     return {"examples": added, "added": len(added)}
@@ -261,7 +274,7 @@ async def import_inbox(db: AsyncIOMotorDatabase = Depends(get_db_dependency),
 
 @router.patch("/examples/{example_id}")
 async def patch_example(example_id: str, payload: dict = Body(...),
-                        db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+                        db: AsyncIOMotorDatabase = Depends(_primary_db),
                         ctx: dict = Depends(get_active_brand_context)) -> dict:
     try:
         return {"example": await voice.update_example(db, _ws(ctx), example_id, payload)}
@@ -270,7 +283,7 @@ async def patch_example(example_id: str, payload: dict = Body(...),
 
 
 @router.delete("/examples/{example_id}")
-async def delete_example(example_id: str, db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+async def delete_example(example_id: str, db: AsyncIOMotorDatabase = Depends(_primary_db),
                          ctx: dict = Depends(get_active_brand_context)) -> dict:
     try:
         await voice.delete_example(db, _ws(ctx), example_id)
@@ -282,7 +295,7 @@ async def delete_example(example_id: str, db: AsyncIOMotorDatabase = Depends(get
 @router.post("/analyze-examples")
 async def analyze(profile_id: str = Body(..., embed=True),
                   example_ids: Optional[list[str]] = Body(None, embed=True),
-                  db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+                  db: AsyncIOMotorDatabase = Depends(_primary_db),
                   ctx: dict = Depends(get_active_brand_context)) -> dict:
     try:
         return await voice.analyze_examples(db, _ws(ctx), profile_id, agent.openai_json, example_ids)
@@ -295,7 +308,7 @@ async def analyze(profile_id: str = Body(..., embed=True),
 
 @router.post("/profiles/{profile_id}/apply-analysis")
 async def apply_analysis(profile_id: str, traits: dict = Body(..., embed=True),
-                         db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+                         db: AsyncIOMotorDatabase = Depends(_primary_db),
                          ctx: dict = Depends(get_active_brand_context)) -> dict:
     """Accept some or all of the proposed traits into the draft."""
     try:
@@ -316,7 +329,7 @@ async def preview(profile_id: Optional[str] = Body(None, embed=True),
                   message: str = Body("", embed=True),
                   kind: str = Body("dm", embed=True),
                   language: str = Body("en", embed=True),
-                  db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+                  db: AsyncIOMotorDatabase = Depends(_primary_db),
                   ctx: dict = Depends(get_active_brand_context)) -> dict:
     """Sample replies. `profile` previews unsaved edits; otherwise the saved draft."""
     ws = _ws(ctx)
@@ -339,7 +352,7 @@ async def preview(profile_id: Optional[str] = Body(None, embed=True),
 async def calibrate(profile_id: str = Body(..., embed=True), scenario_id: str = Body(..., embed=True),
                     reply: str = Body("", embed=True), label: str = Body(..., embed=True),
                     rewrite: str = Body("", embed=True),
-                    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+                    db: AsyncIOMotorDatabase = Depends(_primary_db),
                     ctx: dict = Depends(get_active_brand_context)) -> dict:
     try:
         return await voice.calibrate(db, _ws(ctx), profile_id, scenario_id, reply, label,
@@ -352,7 +365,7 @@ async def calibrate(profile_id: str = Body(..., embed=True), scenario_id: str = 
 
 
 @router.get("/calibration")
-async def calibration_history(profile_id: str, db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+async def calibration_history(profile_id: str, db: AsyncIOMotorDatabase = Depends(_primary_db),
                               ctx: dict = Depends(get_active_brand_context)) -> dict:
     return {"history": await voice.calibration_history(db, _ws(ctx), profile_id)}
 
@@ -360,14 +373,14 @@ async def calibration_history(profile_id: str, db: AsyncIOMotorDatabase = Depend
 # ── Insights ─────────────────────────────────────────────────────────────────
 
 @router.get("/insights")
-async def insights(db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+async def insights(db: AsyncIOMotorDatabase = Depends(_primary_db),
                    ctx: dict = Depends(get_active_brand_context)) -> dict:
     return await voice.insights(db, _ws(ctx))
 
 
 @router.post("/suggestions/{suggestion_id}")
 async def decide(suggestion_id: str, accept: bool = Body(..., embed=True),
-                 db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+                 db: AsyncIOMotorDatabase = Depends(_primary_db),
                  ctx: dict = Depends(get_active_brand_context)) -> dict:
     try:
         return {"profile": await voice.decide_suggestion(db, _ws(ctx), suggestion_id, accept,
