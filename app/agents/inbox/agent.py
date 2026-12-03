@@ -862,6 +862,12 @@ async def process_inbound(db, workspace_id: str, conversation_id: str, message_i
                     "needs_human": True, "handoff_reason": pre.reason, "ai_blocked": pre.code}})
                 await _notify_onebox_blocked(db, workspace_id, conv0, pre)
                 return {"status": "blocked", "reason": pre.reason, "code": pre.code}
+    if ObjectId.is_valid(conversation_id):
+        # Past the gate: a block from an earlier message (say, before a plan was bought) no
+        # longer applies, and must not keep telling the owner the AI is off.
+        await db[CONVERSATIONS].update_one(
+            {"_id": ObjectId(conversation_id), "workspace_id": workspace_id, "ai_blocked": {"$exists": True}},
+            {"$unset": {"ai_blocked": ""}})
     usage_token = onebox.start_usage()
     try:
         return await _process_inbound(db, workspace_id, conversation_id, message_id, llm, transport, settings)
