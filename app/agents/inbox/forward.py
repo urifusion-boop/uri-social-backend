@@ -7,15 +7,15 @@ FORWARD_HEADER = "x-uri-forwarded"
 PROD_WEBHOOK_URL = "https://api.urisocial.com/inbox/webhooks/meta"
 STAGING_WEBHOOK_URL = "https://api-social-dev.urisocial.com/inbox/webhooks/meta"
 TIMEOUT_SECONDS = 6.0
-# Workspaces staging answers itself even when production has the same account connected,
-# so the Uri test workspace can exercise code that has not been released.
-DEFAULT_STAGING_WORKSPACES = ("brnd_personal_1f38e754-f879-4c57-8faa-9d1da592fee1",)
 
 
 def staging_workspaces() -> set[str]:
+    """Workspaces staging answers itself even when production has the same account connected,
+    so unreleased code can be tried on a real account. None unless META_STAGING_WORKSPACES
+    names them: the Uri workspace used to be here by default, and when Uri ran a live ad its
+    customers' messages went to staging, where nobody answered them (live 2026-12-03)."""
     raw = os.getenv("META_STAGING_WORKSPACES", "")
-    listed = [w.strip() for w in raw.split(",") if w.strip()]
-    return set(listed or DEFAULT_STAGING_WORKSPACES)
+    return {w.strip() for w in raw.split(",") if w.strip()}
 
 
 async def claimed_by_staging(events: list, lookup) -> bool:
