@@ -246,3 +246,40 @@ def test_a_buyer_becomes_a_new_lead_once(monkeypatch):
     _run(agent._process_inbound(db, "ws", str(conv_id), "m1", None, None, agent.normalize_settings({})))
     conv = _run(db[agent.CONVERSATIONS].find_one({"_id": conv_id}))
     assert conv["lead_stage"] == "new" and conv["lead_interest"] == "I want the pro plan"
+
+
+# ── Round 2 (from the first quality-check run) ───────────────────────────────
+
+def test_port_harcourt_is_a_place_not_a_court_case():
+    assert agent.keyword_exclusions("Do you deliver to Port Harcourt?") == []
+    assert agent.keyword_exclusions("I will take you to court") == ["legal"]
+    assert agent.keyword_exclusions("pursue my order") == []
+
+
+def test_a_price_question_pulls_the_passage_with_prices():
+    chunks = [c for t, u, x in PAGES for c in site_knowledge.chunk_page(t, u, x)]
+    assert site_knowledge.rank(chunks, "How much does it cost?", k=1)[0]["title"] == "Pricing"
+    assert site_knowledge.rank(chunks, "anything under 35k?", k=1)[0]["title"] == "Pricing"
+
+
+def _decide(draft_over, cls_over=None):
+    settings = agent.normalize_settings({"auto_reply_enabled": True, "business_hours": {
+        "days": {d: True for d in ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")}, "open": "00:00", "close": "23:59"}})
+    from datetime import timedelta
+    conv = {"kind": "dm", "reply_window_expires_at": agent.now() + timedelta(hours=10)}
+    draft = {"text": "Yes, we deliver to Abuja. A team member will confirm the exact date.", "sources": [{"id": "faq:1"}],
+             "confidence": 95, "unanswered": True, "unverified": [], "foreign_contacts": [], "banned_words": [],
+             "action": "answer", **draft_over}
+    return agent.decide_auto_reply(settings, conv, {**CLS, **(cls_over or {})}, draft, 0, False)
+
+
+def test_a_useful_partial_answer_goes_out_and_a_draft_that_cant_help_waits():
+    assert _decide({}) == (True, "")
+    assert _decide({"action": "handoff"})[0] is False
+    no_action = _decide({"action": None})
+    assert no_action == (False, "No approved FAQ answers what they asked")
+
+
+def test_the_prompt_forbids_invented_negatives_and_pitching_at_a_thumbs_up():
+    p = agent._DRAFT_SYSTEM
+    assert "ONLY when a source says so" in p and "polite no first" in p and "not a pitch" in p
