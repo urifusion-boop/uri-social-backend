@@ -222,6 +222,9 @@ def _agent_view(conv: dict) -> dict:
         "priority": conv.get("priority") or "normal",
         "needs_human": bool(conv.get("needs_human")),
         "handoff_reason": conv.get("handoff_reason") or "",
+        # Set when the Onebox gate stopped the AI (no plan, allowance used up, message cap):
+        # nothing was labelled or drafted, so the inbox has to say why on its own.
+        "ai_blocked": (conv.get("ai_blocked") or "") if conv.get("needs_human") else "",
         "ai_suggestion": conv.get("ai_suggestion"),
         "emotion": conv.get("emotion") or "",
         "situation": conv.get("situation") or "",
