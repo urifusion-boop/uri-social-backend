@@ -38,9 +38,15 @@ SITUATIONS = {
 RETURNING_AFTER = timedelta(days=7)
 
 _HURRY = r"\b(asap|urgent(ly)?|right now|quick(ly)?|hurry|immediately|today please|fast)\b"
-_WANTS_HUMAN = (r"\b(speak|talk|chat)\s+(to|with)\s+(a\s+)?(human|person|someone|somebody|agent|"
-                r"customer (care|service)|manager|real person)\b|\breal person\b|"
-                r"\bhuman (agent|being)\b|\bcall me\b|\bcustomer care\b")
+# A request to be put through to a person. "Is Jane a real person?" is a question about the
+# assistant, not a request, so "real person" alone no longer counts.
+_WANTS_HUMAN = (r"\b(speak|talk|chat)\s+(to|with)\s+(a\s+|an\s+|the\s+|your\s+|one\s+of\s+your\s+)?"
+                r"(human|person|someone|somebody|agent|staff|team|customer (care|service|support)|manager|"
+                r"real person|owner|representative|rep|admin)\b|"
+                r"\b(want|need|get|give me|connect me (to|with)|put me (through )?to)\s+(a |an )?(real |actual )?"
+                r"(person|human|manager|staff|agent)\b|"
+                r"\bhuman (agent|being)\b|\bcall me\b|\b(customer care|customer service) (number|line|please)\b|"
+                r"\bget (a )?call (from|back)\b|\bcan (someone|somebody|anyone) (call|contact|reach) me\b")
 _ASKS_IF_AI = (r"\b(are|r) (you|u) (a |an )?(bot|robot|ai|human|real|person|machine)\b|"
                r"\bis this (a )?(bot|robot|ai|automated|human)\b|\bam i (talking|chatting) (to|with) (a )?(bot|human|person)\b")
 _PRICE_OBJECTION = (r"too (expensive|much|costly|high)|so expensive|\breduce\b|\bdiscount\b|"

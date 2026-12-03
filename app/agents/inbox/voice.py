@@ -48,7 +48,8 @@ ENGLISH_RULE = ("Always write in clear, correct, professional English — even i
                 "writes in Pidgin or another language. Never use Pidgin.")
 NIGERIAN_ENGLISH_RULE = ("Write in clear, correct Nigerian English: natural local phrasing is "
                          "fine, but keep it professional. Never use Pidgin.")
-DEFAULT_LENGTH_RULE = "Keep it short and warm: at most 3 sentences."
+DEFAULT_LENGTH_RULE = ("Keep it short and warm: at most 3 sentences, or a short list when they asked for prices "
+                       "or options.")
 
 
 class VoiceError(Exception):

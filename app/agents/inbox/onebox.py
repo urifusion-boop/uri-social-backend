@@ -468,6 +468,12 @@ def start_usage() -> contextvars.Token:
     return _usage.set([])
 
 
+def note_tokens(model: str, input_tokens: int, output_tokens: int) -> None:
+    bucket = _usage.get()
+    if bucket is not None:
+        bucket.append({"model": model, "input": int(input_tokens or 0), "output": int(output_tokens or 0)})
+
+
 def note_usage(model: str, usage_obj: Any) -> None:
     bucket = _usage.get()
     if bucket is None or usage_obj is None:
@@ -477,7 +483,15 @@ def note_usage(model: str, usage_obj: Any) -> None:
 
 
 # USD per million tokens, input / output. An estimate for tracking, not a bill.
-_PRICES = {"gpt-4o-mini": (0.15, 0.60), "gpt-4o": (2.5, 10.0)}
+_PRICES = {"gpt-4o-mini": (0.15, 0.60), "gpt-4o": (2.5, 10.0), "gpt-5.6-luna": (0.20, 1.20),
+           "gpt-5.6-terra": (2.0, 12.0), "gpt-5.4-mini": (0.75, 4.5), "gpt-5.4": (2.5, 15.0),
+           "gpt-5.5": (5.0, 30.0)}
+
+
+def _price(model: str) -> tuple[float, float]:
+    """The longest matching name wins, so gpt-4o-mini isn't priced as gpt-4o."""
+    return next((v for k, v in sorted(_PRICES.items(), key=lambda kv: -len(kv[0])) if model.startswith(k)),
+                (0.0, 0.0))
 
 
 async def record_cost(db, ws: str, conversation_id: str, token: contextvars.Token) -> None:
@@ -487,11 +501,13 @@ async def record_cost(db, ws: str, conversation_id: str, token: contextvars.Toke
         return
     inp, out = sum(b["input"] for b in bucket), sum(b["output"] for b in bucket)
     model = bucket[-1]["model"]
-    pin, pout = next((v for k, v in _PRICES.items() if model.startswith(k)), (0.0, 0.0))
+    # Each call priced by its own model: labels, replies and an escalation can use three.
+    cost = sum(b["input"] * _price(b["model"])[0] + b["output"] * _price(b["model"])[1] for b in bucket)
     try:
         await db[AI_COSTS].insert_one({
             "workspace_id": ws, "conversation_id": conversation_id, "model": model, "calls": len(bucket),
             "input_tokens": inp, "output_tokens": out,
-            "estimated_cost_usd": round((inp * pin + out * pout) / 1_000_000, 6), "at": _now()})
+            "models": sorted({b["model"] for b in bucket}),
+            "estimated_cost_usd": round(cost / 1_000_000, 6), "at": _now()})
     except Exception as e:
         print(f"[Onebox] couldn't record AI cost: {e}", flush=True)

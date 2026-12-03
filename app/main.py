@@ -237,6 +237,13 @@ async def startup_event():
     except Exception as e:
         print(f"⚠️  Warning: Failed to create notification_daily_claims TTL index: {e}")
 
+    # Jane's website knowledge: its own try, so an index problem can never stop the job worker.
+    try:
+        from app.database import get_db
+        from app.agents.inbox import site_knowledge as _site_knowledge
+        await _site_knowledge.ensure_indexes(get_db())
+    except Exception as e:
+        print(f"⚠️  Warning: website knowledge indexes not created: {e}", flush=True)
     # Durable background jobs (app/jobs): indexes, then this process's worker. Jobs live in
     # Mongo with a lease, so work started before a deploy is picked up by another server.
     try:
@@ -405,6 +412,8 @@ app.include_router(inbox_router)
 app.include_router(inbox_voice_router)
 from app.agents.inbox.onebox_router import router as inbox_onebox_router
 app.include_router(inbox_onebox_router)
+from app.agents.inbox.evals.router import router as inbox_evals_router
+app.include_router(inbox_evals_router)
 from app.agents.inbox.workdesk import router as inbox_desk_router
 app.include_router(inbox_desk_router)
 from app.agents.catalog.router import router as catalog_router

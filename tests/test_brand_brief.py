@@ -243,10 +243,10 @@ class TestInboxSoundsLikeTheBrand:
         from app.agents.inbox.agent import _DRAFT_SYSTEM
 
         text = _DRAFT_SYSTEM.format(channel="Instagram", public_note="", situation_note="",
-                                    language_rule="English.", length_rule="Short.",
-                                    brand_style="10. Sound like this business.\n")
+                                    language_rule="English.", length_rule="Short.", identity_note="",
+                                    goal_note="", brand_style="10. Sound like this business.\n")
         assert "10. Sound like this business." in text
-        assert "come ONLY from the sources" in text      # hard facts only from the sources
+        assert "must come from a source" in text         # hard facts only from the sources
 
     def test_banned_word_in_draft_is_never_auto_sent(self):
         import inspect
