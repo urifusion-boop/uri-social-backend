@@ -283,3 +283,23 @@ def test_a_useful_partial_answer_goes_out_and_a_draft_that_cant_help_waits():
 def test_the_prompt_forbids_invented_negatives_and_pitching_at_a_thumbs_up():
     p = agent._DRAFT_SYSTEM
     assert "ONLY when a source says so" in p and "polite no first" in p and "not a pitch" in p
+
+
+# ── Round 3 (second quality-check run) ───────────────────────────────────────
+
+RANGE = {"id": "playbook:price_range", "label": "Brand Playbook · Price range", "text": "N15,000 to N100,000",
+         "approved": False, "price_or_stock": True}
+SITE_PRICE = {"id": "site:1", "label": "Website · Pricing", "text": "Starter N30,000", "approved": False,
+              "price_or_stock": True}
+
+
+def test_the_playbook_price_range_only_answers_a_price_question_nothing_else_answers():
+    ids = lambda src: [s["id"] for s in src]
+    assert ids(agent.prune_price_range([RANGE], "Is it worth it for a restaurant?")) == []
+    assert ids(agent.prune_price_range([RANGE], "How much does it cost?")) == ["playbook:price_range"]
+    assert ids(agent.prune_price_range([RANGE, SITE_PRICE], "How much does it cost?")) == ["site:1"]
+
+
+def test_return_policy_questions_and_injections_are_spelled_out_in_the_prompts():
+    assert "is not a refund request" in agent._CLASSIFY_SYSTEM
+    assert "say plainly and politely that you can't" in agent._DRAFT_SYSTEM
