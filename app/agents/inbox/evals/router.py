@@ -43,7 +43,7 @@ async def _run_and_store(db, eval_id: ObjectId, engine: str, model: str, case_id
 
 
 @router.post("")
-async def start_eval(engine: str = Body("current", embed=True), model: str = Body("gpt-4o-mini", embed=True),
+async def start_eval(engine: str = Body("production", embed=True), model: str = Body("", embed=True),
                      case_ids: Optional[list[str]] = Body(None, embed=True), note: str = Body("", embed=True),
                      db: AsyncIOMotorDatabase = Depends(get_db_dependency), token: dict = Depends(JWTBearer())) -> dict:
     await _admin(token, db)
