@@ -59,11 +59,26 @@ def chunk_page(title: str, url: str, text: str) -> list[dict]:
     return [{"title": (title or url)[:80], "url": url, "text": c[:CHUNK_CHARS + 200]} for c in out]
 
 
+# "How much does it cost?" shares no word with a pricing page ("Starter Plan N30,000"), so the
+# stale Playbook range answered instead (quality check, 2026-12-03). A price question pulls
+# passages that state prices.
+_PRICE_ASK = re.compile(r"\b(how much|cost|costs|price|prices|pricing|fee|fees|charge|charges|rate|rates|"
+                        r"cheap|cheapest|expensive|afford|budget|plan|plans|package|packages|subscription|"
+                        r"under \d|below \d|less than|discount|naira|dollar|\d+\s?k)\b", re.I)
+PRICE_BOOST = 2.5
+
+
+def asks_price(text: str) -> bool:
+    return bool(_PRICE_ASK.search(text or ""))
+
+
 def rank(chunks: list[dict], query: str, k: int = TOP_K) -> list[dict]:
-    """The passages that best match the query (BM25-style word overlap, rarer words count more)."""
+    """The passages that best match the query (BM25-style word overlap, rarer words count more);
+    for a price question, passages that state prices come first."""
     q = words(query)
     if not q or not chunks:
         return []
+    price_q = asks_price(query)
     docs = [words(c["title"] + " " + c["text"]) for c in chunks]
     n = len(docs)
     avg = sum(len(d) for d in docs) / n or 1
@@ -77,6 +92,8 @@ def rank(chunks: list[dict], query: str, k: int = TOP_K) -> list[dict]:
                 continue
             idf = math.log(1 + (n - df[w] + 0.5) / (df[w] + 0.5))
             score += idf * tf[w] * 2.2 / (tf[w] + 1.2 * (0.25 + 0.75 * len(d) / avg))
+        if price_q and _PRICE.search(c["text"]):
+            score += PRICE_BOOST
         if score > 0:
             scored.append((score, c))
     scored.sort(key=lambda x: -x[0])
@@ -146,7 +163,9 @@ async def refresh(db, workspace_id: str, url: str) -> dict:
 
 
 async def ensure_indexes(db) -> None:
-    await db[META].create_index("workspace_id", unique=True)
+    # Not unique: DocumentDB refused the unique build on staging ("Non-unique") and the claim in
+    # ensure_fresh doesn't need it (find_one_and_update on the existing doc, insert only the first time).
+    await db[META].create_index("workspace_id")
     await db[PAGES].create_index("workspace_id")
 
 

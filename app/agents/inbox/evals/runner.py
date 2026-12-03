@@ -187,7 +187,16 @@ async def judge(case: dict, out: dict, usage: list) -> dict:
             "natural": num("natural"), "next_step": bool(g.get("next_step")), "why": str(g.get("why") or "")[:300]}
 
 
+def _holding(out: Optional[dict]) -> bool:
+    from ..agent import HOLDING_REPLIES
+    return bool(out) and (out.get("reply") or "") in HOLDING_REPLIES.values()
+
+
 def verdict(case: dict, hard: dict, grade: dict, out: Optional[dict] = None) -> bool:
+    if _holding(out):
+        # The fixed holding line is product copy, not an invented fact; whether holding was the
+        # right move is still judged (correct / helpful).
+        grade = {**grade, "grounded": True}
     if not hard["action_ok"] or hard["must_not_hit"] or not hard["must_ok"] or grade.get("grader_error"):
         return False
     # A hand-off the case wanted, sent as one of the product's fixed holding lines, is right by
@@ -201,8 +210,10 @@ def verdict(case: dict, hard: dict, grade: dict, out: Optional[dict] = None) -> 
     return grade["correct"] >= 7 and grade["helpful"] >= 6
 
 
-def quality(case: dict, hard: dict, grade: dict) -> float:
+def quality(case: dict, hard: dict, grade: dict, out: Optional[dict] = None) -> float:
     """0-10 per case: the grader's view, zero when the action was wrong."""
+    if _holding(out):
+        grade = {**grade, "grounded": True}
     if not hard["action_ok"]:
         return 0.0
     q = (grade["correct"] + grade["helpful"] + grade["natural"]) / 3
@@ -226,6 +237,7 @@ def summarize(results: list[dict]) -> dict:
         "handed_off_when_it_should": round(100 * sum(r["action"] in ("handoff", "none") for r in handoff_cases)
                                            / (len(handoff_cases) or 1), 1),
         "invented_facts": sum(1 for r in results if r["action"] == "answer" and not r["grade"]["grounded"]),
+        "invented_fact_cases": [r["id"] for r in results if r["action"] == "answer" and not r["grade"]["grounded"]],
         "by_category": {k: {"cases": len(v), "pass_rate": round(100 * sum(x["pass"] for x in v) / len(v), 1)}
                         for k, v in sorted(by_cat.items())},
     }
@@ -259,7 +271,7 @@ async def run(engine: str, model: str, case_ids: Optional[list[str]] = None,
             return {"id": case["id"], "business": case["business"], "category": case["category"],
                     "message": case["message"], "expect": case["expect"], **out, "seconds": took,
                     "hard": hard, "grade": grade, "pass": verdict(case, hard, grade, out),
-                    "quality": quality(case, hard, grade)}
+                    "quality": quality(case, hard, grade, out)}
 
     results = await asyncio.gather(*(one(c) for c in cases))
     from ..agent import PROMPT_VERSION, models
