@@ -1384,3 +1384,103 @@ async def account_deletion_resume(
     _deletion_tasks.add(task)
     task.add_done_callback(_deletion_tasks.discard)
     return {"job_id": job_id, "status": "running"}
+
+
+# ── Onebox plan (AI inbox) ───────────────────────────────────────────────────
+# Onebox plans were only ever started by a Squad payment, so a test account, a demo or
+# a customer owed an outage had no way to get AI replies back without real money
+# (live 2026-12-03: the Uri test workspace's trial expired while its ad was running).
+
+async def _onebox_workspaces(user_id: str, db: AsyncIOMotorDatabase) -> list[dict]:
+    """The user's workspaces: their personal one, then any brand they own.
+
+    user_id is the users._id the admin pages pass; workspaces are keyed by users.userId, so it
+    is resolved first, as the credit and plan actions do. Using the _id as-is put a grant on a
+    workspace that doesn't exist (found testing on staging, 2026-12-03)."""
+    from app.models.brand_account import BrandAccount
+    from bson import ObjectId
+    if ObjectId.is_valid(user_id):
+        user_id = await _resolve_billing_id(user_id, db)
+    out = [{"workspace_id": BrandAccount.personal_brand_id(user_id), "name": "Personal workspace"}]
+    async for b in db["brand_accounts"].find({"owner_user_id": user_id, "status": {"$ne": "deleted"}},
+                                             {"brand_id": 1, "name": 1}):
+        if b.get("brand_id") and b["brand_id"] != out[0]["workspace_id"]:
+            out.append({"workspace_id": b["brand_id"], "name": b.get("name") or b["brand_id"]})
+    return out
+
+
+async def _owned_workspace(user_id: str, workspace_id: Optional[str], db: AsyncIOMotorDatabase) -> str:
+    workspaces = await _onebox_workspaces(user_id, db)
+    if not workspace_id:
+        return workspaces[0]["workspace_id"]
+    if workspace_id not in {w["workspace_id"] for w in workspaces}:
+        raise HTTPException(status_code=404, detail="That workspace doesn't belong to this user.")
+    return workspace_id
+
+
+@router.get("/users/{user_id}/onebox")
+async def get_user_onebox(
+    user_id: str,
+    admin_user: dict = Depends(verify_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Each of the user's workspaces with its Onebox plan, plus the plans an admin can give."""
+    from app.agents.inbox import onebox
+    workspaces = []
+    for w in await _onebox_workspaces(user_id, db):
+        sub = await onebox.get_subscription(db, w["workspace_id"], create_trial=False)
+        workspaces.append({**w, "plan": None if not sub else {
+            "plan_id": sub.get("plan_id"), "plan_name": sub.get("plan_name"), "status": sub.get("status"),
+            "allowance": sub.get("allowance"), "used": sub.get("used"),
+            "period_end": sub["period_end"].isoformat() if sub.get("period_end") else None,
+            "granted_by": sub.get("granted_by") or "",
+        }})
+    return {"workspaces": workspaces, "plans": await onebox.list_plans(db)}
+
+
+class GrantOneboxPlanRequest(BaseModel):
+    plan_id: str = Field(..., description="inbox_onebox_plans.plan_id, e.g. 'starter'")
+    duration_days: int = Field(default=30, gt=0, le=366)
+    workspace_id: Optional[str] = Field(default=None, description="Defaults to the user's personal workspace")
+    reason: Optional[str] = None
+
+
+@router.post("/users/{user_id}/onebox/grant")
+async def grant_user_onebox_plan(
+    user_id: str,
+    body: GrantOneboxPlanRequest,
+    admin_user: dict = Depends(verify_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Start a Onebox plan for one of the user's workspaces with no payment."""
+    from app.agents.inbox import onebox
+    ws = await _owned_workspace(user_id, body.workspace_id, db)
+    plan = next((p for p in await onebox.list_plans(db, include_inactive=True) if p["plan_id"] == body.plan_id), None)
+    if not plan:
+        raise HTTPException(status_code=404, detail=f"Onebox plan '{body.plan_id}' not found")
+    admin_email = (admin_user.get("claims") or {}).get("email", "")
+    sub = await onebox.grant_plan(db, ws, plan, body.duration_days, granted_by=admin_email, reason=body.reason or "")
+    return {"workspace_id": ws, "plan_name": sub.get("plan_name"), "status": sub.get("status"),
+            "period_end": sub["period_end"].isoformat()}
+
+
+class EndOneboxPlanRequest(BaseModel):
+    workspace_id: Optional[str] = None
+    reason: Optional[str] = None
+
+
+@router.post("/users/{user_id}/onebox/end")
+async def end_user_onebox_plan(
+    user_id: str,
+    body: EndOneboxPlanRequest = EndOneboxPlanRequest(),
+    admin_user: dict = Depends(verify_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """End the workspace's running Onebox period now: the undo for a grant."""
+    from app.agents.inbox import onebox
+    ws = await _owned_workspace(user_id, body.workspace_id, db)
+    admin_email = (admin_user.get("claims") or {}).get("email", "")
+    sub = await onebox.end_plan(db, ws, ended_by=admin_email, reason=body.reason or "")
+    if not sub:
+        raise HTTPException(status_code=404, detail="This workspace has no Onebox plan.")
+    return {"workspace_id": ws, "status": sub.get("status")}

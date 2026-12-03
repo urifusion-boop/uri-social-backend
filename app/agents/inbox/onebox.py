@@ -40,6 +40,7 @@ BILLING_CONVERSATIONS = "inbox_billing_conversations"
 EVENTS = "inbox_onebox_events"
 LEDGER = "inbox_usage_ledger"
 AI_COSTS = "inbox_ai_costs"
+GRANTS = "inbox_onebox_grants"      # every plan an admin started or ended without a payment
 
 # Flipped off by the tests of other inbox features, which run against a fake database.
 ENFORCE = True
@@ -127,11 +128,12 @@ def _period_id(start: datetime) -> str:
 
 
 def _fresh(ws: str, *, kind: str, plan_id: str, name: str, allowance: int, start: datetime,
-           end: datetime) -> dict:
+           end: datetime, granted_by: str = "") -> dict:
+    # granted_by is always written, so a paid period that replaces an admin grant clears it.
     return {"workspace_id": ws, "status": kind, "plan_id": plan_id, "plan_name": name,
             "allowance": allowance, "used": 0, "reserved": 0, "consumed": 0,
             "period_id": _period_id(start), "period_start": start, "period_end": end,
-            "queued": None, "alerted": []}
+            "queued": None, "alerted": [], "granted_by": granted_by}
 
 
 async def get_subscription(db, ws: str, create_trial: bool = True) -> Optional[dict]:
@@ -188,6 +190,38 @@ async def activate_plan(db, ws: str, plan: dict, at: Optional[datetime] = None) 
                      allowance=plan["conversations"], start=at,
                      end=at + timedelta(days=cfg["period_days"]))
         await db[SUBSCRIPTIONS].update_one({"workspace_id": ws}, {"$set": new}, upsert=True)
+    return await db[SUBSCRIPTIONS].find_one({"workspace_id": ws})
+
+
+async def grant_plan(db, ws: str, plan: dict, days: int, *, granted_by: str, reason: str = "") -> dict:
+    """An admin starts `plan` for `days` with no payment (test accounts, demos, making good
+    an outage). It starts now and replaces whatever period was running, trial, expired or
+    paid, exactly as a paid activation would; when it ends the workspace is expired as usual."""
+    if days < 1 or days > 366:
+        raise ValueError("Days must be between 1 and 366.")
+    at = _now()
+    before = await db[SUBSCRIPTIONS].find_one({"workspace_id": ws}, {"_id": 0})
+    new = _fresh(ws, kind="active", plan_id=plan["plan_id"], name=plan["name"],
+                 allowance=plan["conversations"], start=at, end=at + timedelta(days=days),
+                 granted_by=granted_by)
+    await db[SUBSCRIPTIONS].update_one({"workspace_id": ws}, {"$set": new}, upsert=True)
+    await db[GRANTS].insert_one({
+        "workspace_id": ws, "action": "grant", "plan_id": plan["plan_id"], "days": days,
+        "by": granted_by, "reason": (reason or "")[:300], "at": at,
+        "replaced": {k: (before or {}).get(k) for k in ("plan_id", "status", "period_end", "used")}})
+    return await db[SUBSCRIPTIONS].find_one({"workspace_id": ws})
+
+
+async def end_plan(db, ws: str, *, ended_by: str, reason: str = "") -> Optional[dict]:
+    """Stop the running period now (the undo for grant_plan, e.g. the wrong workspace)."""
+    at = _now()
+    sub = await db[SUBSCRIPTIONS].find_one({"workspace_id": ws})
+    if not sub:
+        return None
+    await db[SUBSCRIPTIONS].update_one({"workspace_id": ws},
+                                       {"$set": {"status": "expired", "period_end": at, "queued": None}})
+    await db[GRANTS].insert_one({"workspace_id": ws, "action": "end", "plan_id": sub.get("plan_id"),
+                                 "by": ended_by, "reason": (reason or "")[:300], "at": at})
     return await db[SUBSCRIPTIONS].find_one({"workspace_id": ws})
 
 
