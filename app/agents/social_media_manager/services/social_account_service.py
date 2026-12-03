@@ -163,12 +163,13 @@ class SocialAccountService:
                 key = doc.get("id") or doc.get("outstand_account_id")
                 if key and key in disconnected_ids:
                     # Disconnecting deletes the connection, so one connected after it was
-                    # disconnected is the owner connecting it again: show it, and drop the mark.
-                    # Live-reported: "Facebook connected", yet the card stayed "Not connected"
-                    # after a Disconnect All, because the reconnected Page kept being hidden.
+                    # disconnected is the owner connecting it again (a direct Facebook Page or
+                    # Instagram account keeps its id): show it, and drop the mark. Live-reported:
+                    # "Facebook connected", yet the card stayed "Not connected".
                     if not _connected_since(doc, disconnected_at.get(key)):
                         continue
-                    await db["disconnected_accounts"].delete_many({**tombstone_scope, "account_id": key})
+                    await db["disconnected_accounts"].delete_many({**tombstone_scope, "$or": [
+                        {"account_id": key}, {"outstand_account_id": key}]})
                     disconnected_ids.discard(key)
                 entry = {
                     "id": doc.get("id"),
