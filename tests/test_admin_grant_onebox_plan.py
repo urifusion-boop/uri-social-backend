@@ -11,7 +11,10 @@ from mongomock_motor import AsyncMongoMockClient
 from app.agents.inbox import onebox
 from app.routers import admin_router
 
-USER = "u-1"
+from bson import ObjectId
+
+USER = "u-1"                       # users.userId: what workspaces are keyed by
+USER_DOC_ID = str(ObjectId())      # users._id: what the admin pages pass
 WS = f"brnd_personal_{USER}"
 
 
@@ -74,6 +77,7 @@ def test_days_are_bounded():
 def admin_api(monkeypatch):
     db = AsyncMongoMockClient()["t_admin_onebox"]
     _run(db["brand_accounts"].insert_one({"brand_id": "brnd_agency_1", "name": "Acme", "owner_user_id": USER}))
+    _run(db["users"].insert_one({"_id": ObjectId(USER_DOC_ID), "userId": USER, "email": "uri@test"}))
     app = FastAPI()
     app.include_router(admin_router.router)
     app.dependency_overrides[admin_router.get_db] = lambda: db
@@ -89,25 +93,25 @@ def _prefix():
 
 def test_admin_sees_each_workspace_and_can_grant_and_end(admin_api):
     _expired_trial(admin_api.db)
-    res = admin_api.get(f"{_prefix()}/users/{USER}/onebox").json()
+    res = admin_api.get(f"{_prefix()}/users/{USER_DOC_ID}/onebox").json()
     assert [w["workspace_id"] for w in res["workspaces"]] == [WS, "brnd_agency_1"]
     assert res["workspaces"][0]["plan"]["status"] == "expired" and res["workspaces"][1]["plan"] is None
     assert {p["plan_id"] for p in res["plans"]} >= {"starter", "growth", "business"}
 
-    r = admin_api.post(f"{_prefix()}/users/{USER}/onebox/grant", json={"plan_id": "starter", "duration_days": 30})
+    r = admin_api.post(f"{_prefix()}/users/{USER_DOC_ID}/onebox/grant", json={"plan_id": "starter", "duration_days": 30})
     assert r.status_code == 200 and r.json()["status"] == "active" and r.json()["workspace_id"] == WS
-    r = admin_api.post(f"{_prefix()}/users/{USER}/onebox/end", json={"reason": "undo"})
+    r = admin_api.post(f"{_prefix()}/users/{USER_DOC_ID}/onebox/end", json={"reason": "undo"})
     assert r.status_code == 200 and r.json()["status"] == "expired"
 
 
 def test_a_workspace_the_user_does_not_own_is_refused(admin_api):
-    r = admin_api.post(f"{_prefix()}/users/{USER}/onebox/grant",
+    r = admin_api.post(f"{_prefix()}/users/{USER_DOC_ID}/onebox/grant",
                     json={"plan_id": "starter", "duration_days": 30, "workspace_id": "brnd_someone_else"})
     assert r.status_code == 404
 
 
 def test_an_unknown_plan_is_refused(admin_api):
-    r = admin_api.post(f"{_prefix()}/users/{USER}/onebox/grant", json={"plan_id": "platinum", "duration_days": 30})
+    r = admin_api.post(f"{_prefix()}/users/{USER_DOC_ID}/onebox/grant", json={"plan_id": "platinum", "duration_days": 30})
     assert r.status_code == 404
 
 
@@ -115,5 +119,14 @@ def test_non_admins_are_refused():
     app = FastAPI()
     app.include_router(admin_router.router)
     with TestClient(app) as c:
-        r = c.post(f"{_prefix()}/users/{USER}/onebox/grant", json={"plan_id": "starter", "duration_days": 30})
+        r = c.post(f"{_prefix()}/users/{USER_DOC_ID}/onebox/grant", json={"plan_id": "starter", "duration_days": 30})
         assert r.status_code in (401, 403)
+
+
+def test_the_admin_pages_users_id_reaches_the_real_workspace(admin_api):
+    _expired_trial(admin_api.db)
+    r = admin_api.post(f"{_prefix()}/users/{USER_DOC_ID}/onebox/grant", json={"plan_id": "starter", "duration_days": 30})
+    assert r.json()["workspace_id"] == WS
+    sub = _run(admin_api.db[onebox.SUBSCRIPTIONS].find_one({"workspace_id": WS}))
+    assert sub["status"] == "active"
+    assert _run(admin_api.db[onebox.SUBSCRIPTIONS].count_documents({})) == 1     # no phantom workspace
