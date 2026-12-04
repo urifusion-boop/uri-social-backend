@@ -153,7 +153,6 @@ async def generate_image_with_v3_check(
             platform=platform,
             reference_image=reference_image,
             user_id=user_id,
-            image_model="gpt-image-2",  # Always GPT-Image-2
         )
 
         # Extract image URL from V3 response format

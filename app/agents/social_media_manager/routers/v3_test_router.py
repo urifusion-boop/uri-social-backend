@@ -30,7 +30,6 @@ async def compare_v2_vs_v3(
     seed_content: str,
     platform: str = "instagram",
     reference_image: Optional[str] = None,
-    image_model: str = "gpt-image-2",
     current_user: dict = Depends(get_current_user),
     db = Depends(get_db),
 ):
@@ -86,7 +85,6 @@ async def compare_v2_vs_v3(
             brand_context=brand_context,
             platform=platform,
             reference_image=reference_image,
-            image_model=image_model,
         )
 
         # Generate with V3 (test system)
@@ -97,7 +95,6 @@ async def compare_v2_vs_v3(
             platform=platform,
             reference_image=reference_image,
             user_id=user_id,
-            image_model=image_model,
         )
 
         # Create comparison record
@@ -174,7 +171,6 @@ async def generate_v3_only(
     seed_content: str,
     platform: str = "instagram",
     reference_image: Optional[str] = None,
-    image_model: str = "gpt-image-2",
     current_user: dict = Depends(get_current_user),
     db = Depends(get_db),
 ):
@@ -212,7 +208,6 @@ async def generate_v3_only(
             platform=platform,
             reference_image=reference_image,
             user_id=user_id,
-            image_model=image_model,
         )
 
         # Save to test database

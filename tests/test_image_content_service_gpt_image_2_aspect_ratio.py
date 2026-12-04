@@ -78,7 +78,6 @@ class TestGptImage2AspectRatio:
             result = run(ImageContentService._call_dalle_api(
                 prompt="a photo of a person at a desk",
                 size="1200x628",
-                image_model="openai/gpt-image-2",
             ))
 
         assert result["success"] is True
@@ -96,7 +95,6 @@ class TestGptImage2AspectRatio:
             result = run(ImageContentService._call_dalle_api(
                 prompt="a product shot",
                 size="1024x1024",
-                image_model="openai/gpt-image-2",
             ))
 
         assert result["success"] is True
@@ -119,7 +117,6 @@ class TestGptImage2AspectRatio:
             result = run(ImageContentService._call_dalle_api(
                 prompt="a lifestyle photo",
                 size="1080x1350",
-                image_model="openai/gpt-image-2",
             ))
 
         assert result["success"] is True

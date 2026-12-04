@@ -136,50 +136,6 @@ async def remove_background_rembg(image_url: str) -> Optional[bytes]:
         return None
 
 
-async def remove_background_dalle(image_url: str) -> Optional[str]:
-    """
-    Remove background using DALL-E-2 edit mode (fallback).
-
-    Cost: ~$0.02 per image
-    Quality: Moderate (may modify product slightly)
-
-    Args:
-        image_url: URL of the product image
-
-    Returns:
-        Cloudinary URL of cutout, or None if failed
-    """
-    try:
-        from app.services.AIService import client as openai_client
-
-        # Load the image — data: URI or real URL, see _load_image_bytes. This is
-        # the exact call that used to crash with "No connection adapters were
-        # found for 'data:image/...'" whenever reference_image was a data: URI
-        # (routine for browser uploads) rather than a hosted URL.
-        image_bytes = io.BytesIO(await _load_image_bytes(image_url))
-
-        # Use DALL-E-2 edit mode
-        result = await asyncio.get_event_loop().run_in_executor(
-            None,
-            lambda: openai_client.images.edit(
-                model="dall-e-2",
-                image=image_bytes,
-                prompt="Remove the background completely. Keep only the product on a transparent background. Do not modify the product in any way — preserve exact colours, details, and proportions.",
-                n=1,
-                size="1024x1024"
-            )
-        )
-
-        cutout_url = result.data[0].url
-        print(f"✂️ Background removed via DALL-E-2 edit mode")
-
-        return cutout_url
-
-    except Exception as e:
-        print(f"⚠️ DALL-E-2 background removal error: {str(e)}")
-        return None
-
-
 async def remove_background(image_url: str, method: str = "auto") -> Optional[str]:
     """
     Remove background from product image (multi-method with fallback).
@@ -189,12 +145,11 @@ async def remove_background(image_url: str, method: str = "auto") -> Optional[st
     Tries methods in order:
     1. remove.bg API (if API key configured)
     2. rembg library (if installed)
-    3. DALL-E-2 edit mode (fallback)
-    4. Return original image (if all fail)
+    3. Return original image (if both fail)
 
     Args:
         image_url: URL of the product image
-        method: "auto" (try all), "removebg", "rembg", "dalle"
+        method: "auto" (try both), "removebg", "rembg"
 
     Returns:
         Cloudinary URL of the cutout with transparent background
@@ -226,24 +181,6 @@ async def remove_background(image_url: str, method: str = "auto") -> Optional[st
             )
             print(f"☁️ Cutout uploaded to Cloudinary: {cutout_url}")
             return cutout_url
-
-    if method in ("auto", "dalle") and not cutout_url:
-        cutout_url = await remove_background_dalle(image_url)
-        if cutout_url:
-            # DALL-E-2 returns a URL, need to download and re-upload to Cloudinary
-            try:
-                import requests
-                response = requests.get(cutout_url, timeout=10)
-                response.raise_for_status()
-                cutout_url = await upload_bytes(
-                    response.content,
-                    folder="uri-social/product-cutouts",
-                    resource_type="image"
-                )
-                print(f"☁️ Cutout uploaded to Cloudinary: {cutout_url}")
-                return cutout_url
-            except Exception as e:
-                print(f"⚠️ Failed to re-upload DALL-E cutout: {e}")
 
     # If all methods fail, return original image
     print(f"⚠️ All background removal methods failed, using original image")
