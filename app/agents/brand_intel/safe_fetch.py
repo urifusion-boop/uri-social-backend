@@ -90,15 +90,27 @@ def _public(ip: str) -> bool:
     return addr.is_global and not (addr.is_multicast or addr.is_reserved)
 
 
-async def resolve_public(host: str) -> str:
-    """One public address for `host`, or FetchError if it has none or any address is private."""
+MAX_ADDRESSES = 4
+
+
+def _ipv4_first(addrs: list[str]) -> list[str]:
+    """Our servers have no IPv6 route. Sorting addresses as text put an IPv6 address first when the
+    site's IPv4 ones began with 3-9 (www.urisocial.com from eu-west-1: 2600:9000:... before 3.x),
+    and every such read failed with "couldn't connect"."""
+    v4 = sorted(a for a in addrs if ":" not in a)
+    v6 = sorted(a for a in addrs if ":" in a)
+    return v4 + v6
+
+
+async def resolve_public_all(host: str) -> list[str]:
+    """Every public address for `host`, IPv4 first, or FetchError if it has none or any is private."""
     host = host.strip("[]").lower()
     if host == "localhost" or host.endswith(_BLOCKED_HOST_SUFFIXES):
         raise FetchError("That address isn't a public website.", "private")
     if _is_ip(host):
         if not _public(host):
             raise FetchError("That address isn't a public website.", "private")
-        return host
+        return [host]
     loop = asyncio.get_running_loop()
     try:
         infos = await asyncio.wait_for(loop.getaddrinfo(host, None, type=socket.SOCK_STREAM), timeout=5)
@@ -109,7 +121,12 @@ async def resolve_public(host: str) -> str:
         raise FetchError("We couldn't find that website. Check the spelling of the address.", "dns")
     if not all(_public(a) for a in addrs):
         raise FetchError("That address isn't a public website.", "private")
-    return addrs[0]
+    return _ipv4_first(addrs)
+
+
+async def resolve_public(host: str) -> str:
+    """One public address for `host` (IPv4 preferred), or FetchError if it has none or any is private."""
+    return (await resolve_public_all(host))[0]
 
 
 def _log_failure(host: str, ip: str, error: BaseException) -> None:
@@ -131,21 +148,28 @@ async def fetch(url: str, *, accept: tuple[str, ...] = ("text/html", "applicatio
         for _ in range(MAX_REDIRECTS + 1):
             parts = urlsplit(current)
             host = parts.hostname or ""
-            ip = await resolve_public(host)
-            target_host = f"[{ip}]" if ":" in ip else ip
-            pinned = urlunsplit((parts.scheme, target_host if parts.port is None else f"{target_host}:{parts.port}",
-                                 parts.path or "/", parts.query, ""))
             extensions = {"sni_hostname": host} if parts.scheme == "https" else {}
-            try:
-                req = client.build_request("GET", pinned, headers={"Host": parts.netloc}, extensions=extensions)
-                resp = await client.send(req, stream=True)
-            except httpx.TimeoutException as e:
-                _log_failure(host, ip, e)
-                raise FetchError("Your website took too long to answer.", "timeout")
-            except httpx.HTTPError as e:
-                # The owner sees one plain sentence; the log keeps the real cause (DNS, refused,
-                # certificate, reset), which "couldn't connect" alone never told us.
-                _log_failure(host, ip, e)
+            resp = None
+            # Every address checked public; the next one is tried when one can't be reached.
+            for ip in (await resolve_public_all(host))[:MAX_ADDRESSES]:
+                target_host = f"[{ip}]" if ":" in ip else ip
+                pinned = urlunsplit((parts.scheme, target_host if parts.port is None else f"{target_host}:{parts.port}",
+                                     parts.path or "/", parts.query, ""))
+                try:
+                    req = client.build_request("GET", pinned, headers={"Host": parts.netloc}, extensions=extensions)
+                    resp = await client.send(req, stream=True)
+                    break
+                except httpx.TimeoutException as e:
+                    _log_failure(host, ip, e)
+                    raise FetchError("Your website took too long to answer.", "timeout")
+                except httpx.ConnectError as e:
+                    # The owner sees one plain sentence; the log keeps the real cause.
+                    _log_failure(host, ip, e)
+                    continue
+                except httpx.HTTPError as e:
+                    _log_failure(host, ip, e)
+                    raise FetchError("We couldn't connect to your website.", "connect")
+            if resp is None:
                 raise FetchError("We couldn't connect to your website.", "connect")
             try:
                 if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
