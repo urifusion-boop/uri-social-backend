@@ -34,7 +34,7 @@ def test_list_returns_active_alerts_only_by_default(monkeypatch):
     db = fresh_db()
 
     async def noop_email(*a, **kw):
-        return None
+        return 1, []
     monkeypatch.setattr(platform_alerts, "_email_admins", noop_email)
 
     run(platform_alerts.raise_alert(db, "a", "A", "a-detail"))
@@ -49,7 +49,7 @@ def test_list_with_include_dismissed_shows_everything(monkeypatch):
     db = fresh_db()
 
     async def noop_email(*a, **kw):
-        return None
+        return 1, []
     monkeypatch.setattr(platform_alerts, "_email_admins", noop_email)
 
     run(platform_alerts.raise_alert(db, "a", "A", "a-detail"))
@@ -64,7 +64,7 @@ def test_dismiss_marks_it_resolved(monkeypatch):
     db = fresh_db()
 
     async def noop_email(*a, **kw):
-        return None
+        return 1, []
     monkeypatch.setattr(platform_alerts, "_email_admins", noop_email)
 
     run(platform_alerts.raise_alert(db, "openai_insufficient_quota", "OpenAI is out of credit", "detail"))

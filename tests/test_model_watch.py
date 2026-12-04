@@ -162,6 +162,7 @@ def test_run_stores_report_raises_alert_and_emails(monkeypatch):
 
     async def alert_email(*a, **kw):
         alert_emails.append(a)
+        return 1, []
     monkeypatch.setattr(platform_alerts, "_email_admins", alert_email)
 
     async def report_email(r):
@@ -190,7 +191,7 @@ def test_all_clear_clears_the_alert_and_a_dead_source_is_reported(monkeypatch):
     monkeypatch.setattr(inventory, "collect", lambda: {"gpt-4o-mini": {"uri-social-backend": ["app/a.py:1"]}})
 
     async def noop(*a, **kw):
-        return None
+        return 1, []
     monkeypatch.setattr(platform_alerts, "_email_admins", noop)
     _run(platform_alerts.raise_alert(db, check.ALERT_KIND, "old", "old"))
 
