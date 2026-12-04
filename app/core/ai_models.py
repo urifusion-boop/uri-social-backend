@@ -9,6 +9,11 @@ env/SSM change with no deploy:
     WRITER  captions, blogs, calendar, ad plans, reading images  (was gpt-4o / gpt-4.1)
     DEEP    long multi-step judgement                            (was gpt-5)
 
+Images work the same way, split by endpoint:
+
+    IMAGE_EDIT      images.edit: product photos, logos, reference images  (was gpt-image-2)
+    IMAGE_GENERATE  images.generate: a fresh image from a prompt          (was gpt-image-2)
+
 The GPT-6 models reject settings the gpt-4o family took (a custom temperature, max_tokens, stop,
 penalties). install() wraps the OpenAI client once at start-up so every call, including ones that
 get their model name from the database or an old default, is sent in a form the model accepts,
@@ -25,6 +30,8 @@ from app.core.config import settings
 SMALL: str = settings.AI_MODEL_SMALL
 WRITER: str = settings.AI_MODEL_WRITER
 DEEP: str = settings.AI_MODEL_DEEP
+IMAGE_EDIT: str = settings.AI_IMAGE_MODEL_EDIT
+IMAGE_GENERATE: str = settings.AI_IMAGE_MODEL_GENERATE
 
 # Retired (or retiring) name -> the model that takes its place.
 RETIRED: dict[str, str] = {
@@ -36,6 +43,15 @@ RETIRED: dict[str, str] = {
     "gpt-5-mini": WRITER, "gpt-5-mini-2025-08-07": WRITER,
     "gpt-5": DEEP, "gpt-5-2025-08-07": DEEP, "o3": DEEP, "o3-2025-04-16": DEEP,
 }
+
+# Retired (or retiring) image models. They take the same arguments and return b64 images like the
+# GPT-Image-2.6 models, so each call is sent to the edit or generate model by the endpoint it hits.
+# The DALL-E models are not here: their callers read a URL the new models don't return.
+RETIRED_IMAGE: frozenset[str] = frozenset({
+    "gpt-image-2", "gpt-image-2-2026-04-21",                       # shuts 10 Feb 2027
+    "gpt-image-1", "gpt-image-1-mini", "gpt-image-1.5", "gpt-image-1.5-2025-12-16",
+    "chatgpt-image-latest",                                         # already shut down
+})
 
 # Settings the GPT-6 family refuses (temperature is only accepted at its default of 1).
 _UNSUPPORTED = ("presence_penalty", "frequency_penalty", "stop", "top_p")
@@ -94,6 +110,39 @@ def adapt_responses(kwargs: dict) -> dict:
     return kwargs
 
 
+def current_image(model: str, edit: bool) -> str:
+    if isinstance(model, str) and model in RETIRED_IMAGE:
+        return IMAGE_EDIT if edit else IMAGE_GENERATE
+    return model
+
+
+def _adapt_image(kwargs: dict, edit: bool) -> dict:
+    if "model" not in kwargs:
+        return kwargs
+    kwargs["model"] = current_image(kwargs["model"], edit)
+    if kwargs["model"] in (IMAGE_EDIT, IMAGE_GENERATE) and not kwargs.get("quality"):
+        # Left unset, these models pick a costly quality: measured 2026-12-04 at 1024x1536, a
+        # generate with no quality cost $0.04-0.07 against $0.01 on gpt-image-2. "medium" is what
+        # our own calls ask for, and costs less than gpt-image-2 did at medium ($0.034 vs $0.041).
+        kwargs["quality"] = "medium"
+    return kwargs
+
+
+def adapt_image_edit(kwargs: dict) -> dict:
+    return _adapt_image(kwargs, edit=True)
+
+
+def adapt_image_generate(kwargs: dict) -> dict:
+    return _adapt_image(kwargs, edit=False)
+
+
+def runtime_targets(model: str) -> list[str]:
+    """The models a name in code really reaches once install() has run (for the monthly check)."""
+    if isinstance(model, str) and model in RETIRED_IMAGE:
+        return sorted({IMAGE_EDIT, IMAGE_GENERATE})
+    return [current(model)]
+
+
 def _wrap(fn, adapt):
     if getattr(fn, "_uri_adapted", False):
         return fn
@@ -118,6 +167,7 @@ def install() -> None:
     if _installed:
         return
     from openai.resources.chat.completions.completions import AsyncCompletions, Completions
+    from openai.resources.images import AsyncImages, Images
     from openai.resources.responses.responses import AsyncResponses, Responses
 
     for cls in (Completions, AsyncCompletions):
@@ -127,4 +177,7 @@ def install() -> None:
     for cls in (Responses, AsyncResponses):
         if hasattr(cls, "create"):
             cls.create = _wrap(cls.create, adapt_responses)
+    for cls in (Images, AsyncImages):
+        cls.edit = _wrap(cls.edit, adapt_image_edit)
+        cls.generate = _wrap(cls.generate, adapt_image_generate)
     _installed = True

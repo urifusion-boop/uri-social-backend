@@ -103,3 +103,57 @@ def test_no_retired_model_names_left_in_code():
                "app/agents/inbox/llm.py", "content_generation_service.py", "app/model_watch/")
     left = [line for line in out.splitlines() if not any(a in line.split(':', 1)[0] for a in allowed)]
     assert left == []
+
+
+def test_image_tiers_default_to_gpt_image_2_6():
+    assert ai_models.IMAGE_EDIT == "gpt-image-2.6-sunburst"
+    assert ai_models.IMAGE_GENERATE == "gpt-image-2.6-flare"
+
+
+def test_retired_image_models_go_to_edit_or_generate_by_endpoint():
+    for old in ("gpt-image-2", "gpt-image-2-2026-04-21", "gpt-image-1", "gpt-image-1.5"):
+        assert ai_models.current_image(old, edit=True) == ai_models.IMAGE_EDIT
+        assert ai_models.current_image(old, edit=False) == ai_models.IMAGE_GENERATE
+    # DALL-E callers read a URL the new models don't return, so they're left alone.
+    assert ai_models.current_image("dall-e-2", edit=True) == "dall-e-2"
+    assert ai_models.current_image("gpt-image-2.6-flare", edit=True) == "gpt-image-2.6-flare"
+    assert ai_models.runtime_targets("gpt-image-2") == ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"]
+    assert ai_models.runtime_targets("gpt-4o-mini") == [ai_models.SMALL]
+
+
+def test_install_reroutes_real_image_calls():
+    """images.edit and images.generate (sync and async) reach the SDK with the new model names."""
+    import io
+    import openai
+
+    ai_models.install()
+    seen = []
+
+    def fake_post(path, *, body=None, **kw):
+        seen.append((path, body["model"]))
+        raise RuntimeError("stop")
+
+    async def fake_apost(path, *, body=None, **kw):
+        seen.append((path, body["model"]))
+        raise RuntimeError("stop")
+
+    sync = openai.OpenAI(api_key="x")
+    sync.images._post = fake_post
+    with pytest.raises(RuntimeError):
+        sync.images.generate(model="gpt-image-2", prompt="p")
+    with pytest.raises(RuntimeError):
+        sync.images.edit(model="gpt-image-1", prompt="p", image=("a.png", io.BytesIO(b"x"), "image/png"))
+    client = openai.AsyncOpenAI(api_key="x")
+    client.images._post = fake_apost
+    with pytest.raises(RuntimeError):
+        asyncio.run(client.images.edit(model="gpt-image-2", prompt="p", image=("a.png", io.BytesIO(b"x"), "image/png")))
+    with pytest.raises(RuntimeError):
+        asyncio.run(client.images.generate(model="dall-e-3", prompt="p"))
+    assert seen == [("/images/generations", "gpt-image-2.6-flare"), ("/images/edits", "gpt-image-2.6-sunburst"),
+                    ("/images/edits", "gpt-image-2.6-sunburst"), ("/images/generations", "dall-e-3")]
+
+
+def test_unset_image_quality_becomes_medium_but_explicit_quality_is_kept():
+    assert ai_models.adapt_image_edit({"model": "gpt-image-2", "prompt": "p"})["quality"] == "medium"
+    assert ai_models.adapt_image_generate({"model": "gpt-image-2", "quality": "high"})["quality"] == "high"
+    assert "quality" not in ai_models.adapt_image_generate({"model": "dall-e-3", "prompt": "p"})

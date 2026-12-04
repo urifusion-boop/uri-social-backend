@@ -1,3 +1,4 @@
+from app.core import ai_models
 import asyncio
 import base64
 import json
@@ -592,7 +593,7 @@ class VideoCreativeService:
                     None,
                     lambda: openai_client.images.edit(
                         image=files if len(files) > 1 else files[0],
-                        model="gpt-image-2",
+                        model=ai_models.IMAGE_EDIT,
                         prompt=text,
                         n=1,
                         size="1024x1536",
@@ -654,7 +655,7 @@ class VideoCreativeService:
                 resp = await loop.run_in_executor(
                     None,
                     lambda: openai_client.images.generate(
-                        model="gpt-image-2",
+                        model=ai_models.IMAGE_GENERATE,
                         prompt=prompt,
                         n=1,
                         size="1024x1536",

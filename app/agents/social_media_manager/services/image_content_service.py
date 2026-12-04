@@ -3440,7 +3440,7 @@ Answer with exactly one word: "yes" or "no"."""
                         loop.run_in_executor(
                             None,
                             lambda: _ai_client.images.edit(
-                                model="gpt-image-1",
+                                model=ai_models.IMAGE_EDIT,
                                 image=edit_image_arg,
                                 prompt=prompt,
                                 n=1,
@@ -3471,7 +3471,7 @@ Answer with exactly one word: "yes" or "no"."""
                     return {
                         "success": True,
                         "url": f"data:image/webp;base64,{b64_webp}",
-                        "model": "gpt-image-1-edit",
+                        "model": ai_models.IMAGE_EDIT,
                     }
                 except Exception as _edit_err:
                     print(f"⚠️ gpt-image-1 edit failed: {_edit_err} — falling back to standard generation")
@@ -3536,7 +3536,7 @@ Answer with exactly one word: "yes" or "no"."""
                                 None,
                                 lambda: ImageContentService._gpt2_call(
                                     _oai_client.images.edit, _gpt2_size, _gpt2_bucket,
-                                    model="gpt-image-2",
+                                    model=ai_models.IMAGE_EDIT,
                                     image=_gpt2_edit_image_arg,
                                     prompt=prompt,
                                     n=1,
@@ -3552,7 +3552,7 @@ Answer with exactly one word: "yes" or "no"."""
                             ),
                             timeout=300,  # 5 minutes timeout for GPT-Image-2
                         )
-                        _mode = "gpt-image-2-edit"
+                        _mode = ai_models.IMAGE_EDIT
                     else:
                         print(f"🎨 GPT-Image-2 direct OpenAI ({_gpt2_size})…")
                         print(f"📝 Prompt length: {len(prompt)} chars")
@@ -3563,7 +3563,7 @@ Answer with exactly one word: "yes" or "no"."""
                                 None,
                                 lambda: ImageContentService._gpt2_call(
                                     _oai_client.images.generate, _gpt2_size, _gpt2_bucket,
-                                    model="gpt-image-2",
+                                    model=ai_models.IMAGE_GENERATE,
                                     prompt=prompt,
                                     n=1,
                                     quality="medium",
@@ -3572,7 +3572,7 @@ Answer with exactly one word: "yes" or "no"."""
                             ),
                             timeout=300,  # 5 minutes timeout for GPT-Image-2
                         )
-                        _mode = "gpt-image-2"
+                        _mode = ai_models.IMAGE_GENERATE
 
                     _gpt2_b64 = _gpt2_resp.data[0].b64_json
 
@@ -3761,7 +3761,7 @@ Answer with exactly one word: "yes" or "no"."""
                 loop.run_in_executor(
                     None,
                     lambda: client.images.generate(
-                        model="gpt-image-1.5",
+                        model=ai_models.IMAGE_GENERATE,
                         prompt=prompt,
                         n=1,
                         size=image_size,
@@ -3779,7 +3779,7 @@ Answer with exactly one word: "yes" or "no"."""
             return {
                 "success": True,
                 "url": data_url,
-                "model": "gpt-image-1.5"
+                "model": ai_models.IMAGE_GENERATE
             }
 
         except Exception as e:

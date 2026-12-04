@@ -1,3 +1,4 @@
+from app.core import ai_models
 import asyncio
 import base64
 import json
@@ -319,7 +320,7 @@ class VideoStoryboardService:
                 None,
                 lambda: openai_client.images.edit(
                     image=img_file,
-                    model="gpt-image-2",
+                    model=ai_models.IMAGE_EDIT,
                     prompt=prompt,
                     n=1,
                     size="1024x1536",
