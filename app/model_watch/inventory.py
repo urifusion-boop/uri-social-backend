@@ -107,12 +107,31 @@ def scan_settings(settings_obj=None) -> dict[str, list[str]]:
     return found
 
 
+def _runtime_targets(model: str) -> list[str]:
+    try:
+        from app.core import ai_models
+    except ImportError:  # the model adapter isn't on this branch
+        return [model]
+    fn = getattr(ai_models, "runtime_targets", None)
+    if fn is None:
+        return [ai_models.current(model)] if hasattr(ai_models, "current") else [model]
+    return fn(model)
+
+
 def collect() -> dict[str, dict[str, list[str]]]:
     """{model: {service: [where, ...]}} across this backend and our other services."""
     usage: dict[str, dict[str, list[str]]] = {}
     for source in (scan_source(), scan_settings()):
         for model, where in source.items():
-            usage.setdefault(model, {}).setdefault("uri-social-backend", []).extend(where)
+            targets = _runtime_targets(model)
+            if targets == [model]:
+                usage.setdefault(model, {}).setdefault("uri-social-backend", []).extend(where)
+                continue
+            # app/core/ai_models.install() reroutes retired names at start-up: report the model
+            # the call really reaches, and keep the name the code was written with.
+            for target in targets:
+                usage.setdefault(target, {}).setdefault("uri-social-backend", []).extend(
+                    f"{w} (written as {model})" for w in where)
     for service, models in OTHER_SERVICES.items():
         for model, where in models.items():
             usage.setdefault(model, {}).setdefault(service, []).append(where)

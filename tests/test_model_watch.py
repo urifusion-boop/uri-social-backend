@@ -99,6 +99,17 @@ def test_inventory_skips_lookup_tables():
         assert "core/ai_models.py" not in where and "model_watch/" not in where
 
 
+def test_names_the_adapter_reroutes_are_reported_as_what_they_reach(monkeypatch):
+    monkeypatch.setattr(inventory, "scan_source", lambda: {"gpt-image-2": ["app/x.py:3"], "gpt-5.5": ["app/y.py:1"]})
+    monkeypatch.setattr(inventory, "scan_settings", lambda: {})
+    monkeypatch.setattr(inventory, "_runtime_targets",
+                        lambda m: ["gpt-image-2.6-flare", "gpt-image-2.6-sunburst"] if m == "gpt-image-2" else [m])
+    usage = inventory.collect()
+    assert "gpt-image-2" not in usage or "uri-social-backend" not in usage["gpt-image-2"]
+    assert usage["gpt-image-2.6-flare"]["uri-social-backend"] == ["app/x.py:3 (written as gpt-image-2)"]
+    assert usage["gpt-5.5"]["uri-social-backend"] == ["app/y.py:1"]
+
+
 def test_other_services_are_in_the_inventory():
     usage = inventory.collect()
     assert "jane-whatsapp-reply" in usage["gpt-4o-mini"]
