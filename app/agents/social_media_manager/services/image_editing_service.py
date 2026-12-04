@@ -969,7 +969,7 @@ RULES FOR THIS EDIT:
             response = await loop.run_in_executor(
                 None,
                 lambda: openai_client.images.edit(
-                    model="gpt-image-2",
+                    model=ai_models.IMAGE_EDIT,
                     image=("image.png", png_buffer, "image/png"),
                     prompt=prompt,
                     n=1,
