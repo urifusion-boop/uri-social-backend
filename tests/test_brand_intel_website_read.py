@@ -160,10 +160,14 @@ def test_a_redirect_into_a_private_address_is_refused():
         return httpx.Response(302, headers={"location": "http://169.254.169.254/latest/meta-data"})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
-    with patch("app.agents.brand_intel.safe_fetch.resolve_public", new=AsyncMock(side_effect=_resolve_or_block)):
+    with patch("app.agents.brand_intel.safe_fetch.resolve_public_all", new=AsyncMock(side_effect=_resolve_all_or_block)):
         with pytest.raises(FetchError) as e:
             _run(fetch("https://magen.ng/", client=client))
     assert e.value.code == "private"
+
+
+async def _resolve_all_or_block(host):
+    return [await _resolve_or_block(host)]
 
 
 async def _resolve_or_block(host):
@@ -364,7 +368,7 @@ def test_a_site_is_read_extracted_cached_and_reused():
                    "key_products_services": {"value": ["Airport runs", "Staff buses"], "basis": "stated", "page": "https://magen.ng/services"}}
     extract = AsyncMock(return_value=dict(fake_fields))
     with patch("app.agents.brand_intel.service.httpx.AsyncClient", new=_patched_client(_site_transport(pages))), \
-         patch("app.agents.brand_intel.safe_fetch.resolve_public", new=AsyncMock(return_value="93.184.216.34")), \
+         patch("app.agents.brand_intel.safe_fetch.resolve_public_all", new=AsyncMock(return_value=["93.184.216.34"])), \
          patch.object(extractor, "extract", new=extract):
         ctx = _Ctx()
         job = {"job_id": "j1", "payload": {"url": "https://magen.ng/"}}
@@ -389,7 +393,7 @@ def test_a_site_that_forbids_reading_fails_without_retrying():
     db = _db()
     pages = {"/robots.txt": ("User-agent: *\nDisallow: /", "text/plain"), "/": (HOME, "text/html")}
     with patch("app.agents.brand_intel.service.httpx.AsyncClient", new=_patched_client(_site_transport(pages))), \
-         patch("app.agents.brand_intel.safe_fetch.resolve_public", new=AsyncMock(return_value="93.184.216.34")):
+         patch("app.agents.brand_intel.safe_fetch.resolve_public_all", new=AsyncMock(return_value=["93.184.216.34"])):
         with pytest.raises(worker.JobError) as e:
             _run(service.read_site_job(db, {"job_id": "j", "payload": {"url": "https://magen.ng/"}}, _Ctx()))
     assert e.value.code == "robots" and e.value.retry is False
@@ -399,7 +403,7 @@ def test_a_site_that_blocks_tools_says_so():
     db = _db()
     with patch("app.agents.brand_intel.service.httpx.AsyncClient",
                new=_patched_client(httpx.MockTransport(lambda r: httpx.Response(403, text="no")))), \
-         patch("app.agents.brand_intel.safe_fetch.resolve_public", new=AsyncMock(return_value="93.184.216.34")):
+         patch("app.agents.brand_intel.safe_fetch.resolve_public_all", new=AsyncMock(return_value=["93.184.216.34"])):
         with pytest.raises(worker.JobError) as e:
             _run(service.read_site_job(db, {"job_id": "j", "payload": {"url": "https://magen.ng/"}}, _Ctx()))
     assert e.value.message == "Your website doesn't let tools read it." and e.value.retry is False
@@ -419,7 +423,7 @@ def test_the_owner_gets_a_bell_notification_when_a_read_finishes():
     pages = {"/": (HOME, "text/html")}
     told = AsyncMock()
     with patch("app.agents.brand_intel.service.httpx.AsyncClient", new=_patched_client(_site_transport(pages))), \
-         patch("app.agents.brand_intel.safe_fetch.resolve_public", new=AsyncMock(return_value="93.184.216.34")), \
+         patch("app.agents.brand_intel.safe_fetch.resolve_public_all", new=AsyncMock(return_value=["93.184.216.34"])), \
          patch.object(extractor, "extract", new=AsyncMock(return_value={})), \
          patch("app.services.brand_notifier.notify_in_app", new=told):
         _run(service.read_site_job(db, {"job_id": "j9", "user_id": "u1", "brand_id": "b1",
@@ -444,7 +448,7 @@ def test_a_connection_failure_logs_its_real_cause(capsys, monkeypatch):
     from app.agents.brand_intel import safe_fetch as sf
 
     async def public(host):
-        return "93.184.216.34"
+        return ["93.184.216.34"]
 
     class Boom(httpx.AsyncClient):
         async def send(self, *a, **k):
@@ -456,7 +460,7 @@ def test_a_connection_failure_logs_its_real_cause(capsys, monkeypatch):
     class ssl_error(Exception):
         pass
 
-    monkeypatch.setattr(sf, "resolve_public", public)
+    monkeypatch.setattr(sf, "resolve_public_all", public)
     try:
         asyncio.get_event_loop().run_until_complete(sf.fetch("https://example.com", client=Boom()))
     except sf.FetchError as e:
@@ -464,3 +468,32 @@ def test_a_connection_failure_logs_its_real_cause(capsys, monkeypatch):
     out = capsys.readouterr().out
     assert "[safe_fetch] example.com (93.184.216.34) failed: ConnectError: tls handshake failed" in out
     assert "certificate verify failed" in out
+
+
+
+def test_ipv4_addresses_come_first_because_our_servers_have_no_ipv6():
+    from app.agents.brand_intel import safe_fetch as sf
+    # www.urisocial.com from eu-west-1: text order put 2600:... before 3.x and every read failed.
+    addrs = ["3.160.1.2", "2600:9000:2022:200:15:4a44:8e00:93a1", "18.66.2.3"]
+    assert sf._ipv4_first(addrs) == ["18.66.2.3", "3.160.1.2", "2600:9000:2022:200:15:4a44:8e00:93a1"]
+
+
+def test_an_address_that_cant_be_reached_falls_through_to_the_next(monkeypatch):
+    import asyncio
+    import httpx
+    from app.agents.brand_intel import safe_fetch as sf
+
+    async def public(host):
+        return ["3.160.1.2", "2600:9000::1"]
+    tried = []
+
+    def handler(request):
+        tried.append(request.url.host)
+        if request.url.host == "3.160.1.2":
+            raise httpx.ConnectError("unreachable")
+        return httpx.Response(200, headers={"content-type": "text/html"}, text="<html>ok</html>")
+
+    monkeypatch.setattr(sf, "resolve_public_all", public)
+    page = asyncio.get_event_loop().run_until_complete(
+        sf.fetch("https://example.com", client=httpx.AsyncClient(transport=httpx.MockTransport(handler))))
+    assert page.status == 200 and tried == ["3.160.1.2", "2600:9000::1"]
