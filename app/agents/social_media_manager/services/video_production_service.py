@@ -533,7 +533,7 @@ async def _generate_broll_image(image_prompt: str) -> Optional[str]:
     try:
         client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
         resp = await client.images.generate(
-            model="gpt-image-1",
+            model=ai_models.IMAGE_GENERATE,
             prompt=full_prompt,
             size="1024x1536",   # portrait, cover-fits 9:16
             quality="medium",
