@@ -5,6 +5,7 @@ URI Social — Writing DNA Blog Generator
 Generates blog posts that sound like the brand owner wrote them,
 not like an AI. Injects Writing DNA + brand context into every generation.
 """
+from app.core import ai_models
 
 import re
 from datetime import datetime
@@ -267,7 +268,7 @@ class BlogGenerationService:
 
         ai_request = AIService.build_ai_model(
             messages=[{"role": "user", "content": prompt}],
-            model="gpt-4o",
+            model=ai_models.WRITER,
             temperature=0.75,
         )
         ai_request.max_tokens = max_tokens
@@ -306,7 +307,7 @@ class BlogGenerationService:
 
             exp_request = AIService.build_ai_model(
                 messages=[{"role": "user", "content": expansion_prompt}],
-                model="gpt-4o",
+                model=ai_models.WRITER,
                 temperature=0.7,
             )
             exp_request.max_tokens = min(word_count * 3, 8000)
@@ -340,7 +341,7 @@ class BlogGenerationService:
             )
             fix_request = AIService.build_ai_model(
                 messages=[{"role": "user", "content": fix_prompt}],
-                model="gpt-4o",
+                model=ai_models.WRITER,
                 temperature=0.4,
             )
             fix_request.max_tokens = min(word_count * 3, 8000)

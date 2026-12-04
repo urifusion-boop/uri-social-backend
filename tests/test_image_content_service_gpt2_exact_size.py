@@ -11,6 +11,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from app.core import ai_models
+
 pytest.importorskip("PIL")
 from PIL import Image
 
@@ -70,7 +72,7 @@ def test_a_9_16_post_is_generated_at_9_16_and_never_cropped():
         size = ImageContentService._gpt2_exact_size(1080, 1920)
         client.images.generate.return_value = _response(*map(int, size.split("x")))
         result = run(ImageContentService._call_dalle_api(
-            prompt="a weekend post", size="1080x1920", image_model="openai/gpt-image-2",
+            prompt="a weekend post", size="1080x1920",
         ))
 
     assert client.images.generate.call_args.kwargs["size"] == size
@@ -94,11 +96,11 @@ def test_a_refused_size_falls_back_to_the_fixed_bucket():
     with patch("app.services.AIService.client") as client:
         client.images.generate.side_effect = generate
         result = run(ImageContentService._call_dalle_api(
-            prompt="a weekend post", size="1080x1920", image_model="openai/gpt-image-2",
+            prompt="a weekend post", size="1080x1920",
         ))
 
     assert calls == [ImageContentService._gpt2_exact_size(1080, 1920), "1024x1536"]
-    assert result["success"] is True and result["model"] == "gpt-image-2"
+    assert result["success"] is True and result["model"] == ai_models.IMAGE_GENERATE
 
 
 def test_an_error_that_is_not_about_the_size_is_not_retried_at_the_bucket():

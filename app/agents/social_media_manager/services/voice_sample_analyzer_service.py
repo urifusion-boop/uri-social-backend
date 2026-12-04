@@ -5,6 +5,7 @@ URI Social - Caption Voice System (PRD Section 6)
 Analyzes real captions written by the brand to extract concrete writing patterns.
 This is more powerful than stated preferences - real examples beat preferences every time.
 """
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import json
@@ -63,7 +64,7 @@ Be specific and extract ACTUAL patterns from the captions, not generic descripti
 
         try:
             response = await _client.chat.completions.create(
-                model="gpt-4o-mini",
+                model=ai_models.SMALL,
                 messages=[
                     {"role": "system", "content": analysis_prompt},
                     {"role": "user", "content": "\n---\n".join(sample_captions)},

@@ -11,6 +11,7 @@ is ever returned, because an LLM instruction not to hallucinate is advisory,
 and evidence integrity is the one place this pilot cannot be advisory about.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 import re
 import uuid
@@ -31,7 +32,7 @@ from .models import (
 )
 
 PROMPT_VERSION = "mi-compose-v1"
-MODEL_NAME = "gpt-4o-mini"
+MODEL_NAME = ai_models.SMALL
 
 
 class _ComposeLLMOutput(BaseModel):

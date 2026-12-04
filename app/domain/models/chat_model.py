@@ -1,3 +1,4 @@
+from app.core import ai_models
 from pydantic import BaseModel
 from typing import List, Optional, Union, Any
 
@@ -8,7 +9,7 @@ class ChatMessage(BaseModel):
 
 
 class ChatModel(BaseModel):
-    model: str = "gpt-4o-mini"
+    model: str = ai_models.SMALL
     messages: List[ChatMessage]
     temperature: float = 0.5
     max_tokens: Optional[int] = None

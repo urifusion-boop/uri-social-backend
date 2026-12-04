@@ -7,6 +7,7 @@ each with a headline and body copy.
 
 For story posts, generates a short punchy caption (max 125 chars).
 """
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import json
@@ -199,7 +200,7 @@ This is a {content_analysis['type'].upper()} carousel. Build a cohesive narrativ
 
         async def _write(correction: str = "") -> Dict[str, Any]:
             response = await _client.chat.completions.create(
-                model="gpt-4.1",
+                model=ai_models.WRITER,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt + correction},
@@ -370,7 +371,7 @@ This is a {content_analysis['type'].upper()} carousel. Build a cohesive narrativ
 
         try:
             response = await _client.chat.completions.create(
-                model="gpt-4.1",
+                model=ai_models.WRITER,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": f"Topic: {seed_content}"},

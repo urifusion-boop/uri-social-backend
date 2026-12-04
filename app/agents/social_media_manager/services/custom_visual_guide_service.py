@@ -11,6 +11,7 @@ Features:
 - 11-dimension metadata tagging
 - Prompt fragment assembly for V3 Rulebook integration
 """
+from app.core import ai_models
 
 from typing import Dict, Any, List, Optional, Tuple
 import asyncio
@@ -296,7 +297,7 @@ If confidence >= 0.7 that copyrighted content is present, set has_copyright_cont
             response = await loop.run_in_executor(
                 None,
                 lambda: openai_client.chat.completions.create(
-                    model="gpt-4o-mini",
+                    model=ai_models.SMALL,
                     messages=[{
                         "role": "user",
                         "content": [
@@ -427,7 +428,7 @@ If you cannot determine a field with confidence, use null. Return ONLY valid JSO
             response = await loop.run_in_executor(
                 None,
                 lambda: openai_client.chat.completions.create(
-                    model="gpt-4o-mini",
+                    model=ai_models.SMALL,
                     messages=[{
                         "role": "user",
                         "content": [
@@ -497,7 +498,7 @@ If has_typography is false, omit other fields. Return ONLY valid JSON."""
             response = await loop.run_in_executor(
                 None,
                 lambda: openai_client.chat.completions.create(
-                    model="gpt-4o-mini",
+                    model=ai_models.SMALL,
                     messages=[{
                         "role": "user",
                         "content": [
