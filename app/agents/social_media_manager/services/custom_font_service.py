@@ -10,6 +10,7 @@ Features:
 - Analyze fonts using GPT-4o-mini Vision API
 - Generate prompt directives for AI image generation
 """
+from app.core import ai_models
 
 from typing import Dict, Any, Optional
 import io
@@ -172,7 +173,7 @@ Focus on creating a prompt_directive that is descriptive enough for an AI to app
             response = await loop.run_in_executor(
                 None,
                 lambda: openai_client.chat.completions.create(
-                    model="gpt-4o-mini",
+                    model=ai_models.SMALL,
                     messages=[{
                         "role": "user",
                         "content": [

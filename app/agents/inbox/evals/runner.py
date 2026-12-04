@@ -22,7 +22,8 @@ CONCURRENCY = 6
 # USD per million tokens (input, output), for the run's cost line.
 _PRICES = {"gpt-4o-mini": (0.15, 0.60), "gpt-4o": (2.5, 10.0), "gpt-4.1": (2.0, 8.0),
            "gpt-5.6-luna": (0.20, 1.20), "gpt-5.6-terra": (2.0, 12.0), "gpt-5.4-mini": (0.75, 4.5),
-           "gpt-5.4": (2.5, 15.0), "gpt-5.5": (5.0, 30.0)}
+           "gpt-5.4": (2.5, 15.0), "gpt-5.5": (5.0, 30.0),
+           "gpt-6-luna": (0.10, 0.50), "gpt-6.1-terra": (1.0, 5.0), "gpt-6.2-sol": (2.0, 10.0)}
 
 
 def cost_usd(usage: list) -> float:

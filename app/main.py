@@ -9,6 +9,10 @@ from fastapi.staticfiles import StaticFiles
 
 from app.database import connect_to_mongo, connect_to_sdk_gateway_db
 from app.core.config import settings
+from app.core import ai_models
+
+# Before any router imports: every OpenAI call goes out in a form the current models accept.
+ai_models.install()
 from app.middleware.sdk_cors import SdkCorsMiddleware
 from app.core.sentry_config import initialize_sentry
 from app.agents.social_media_manager.routers.complete_social_manager import router as social_media_router

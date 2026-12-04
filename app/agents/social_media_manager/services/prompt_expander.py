@@ -24,6 +24,7 @@ occasion with the brand as the warm sender — no pitch, no analogy between the
 occasion and the product.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 import re
 from datetime import datetime, timezone, timedelta
@@ -36,7 +37,7 @@ from app.services.AIService import AIService
 from .video_styles import VIDEO_STYLES  # the 12 styles, shared with the script writer
 
 PROMPT_VERSION = "content-prompt-expander-v4"
-MODEL = "gpt-4o"
+MODEL = ai_models.WRITER
 MAX_CHARS = 1800
 CONCEPT_MAX = 280
 
