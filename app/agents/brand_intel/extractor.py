@@ -7,6 +7,7 @@ reading the owner should check), and the page it came from. The page shows these
 invent it; prices, testimonials and numbers must be copied from the site, never written.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import json
@@ -18,7 +19,7 @@ from app.core.config import settings
 
 # The richest model first; the others are what the rest of the codebase already runs on, used
 # only if an account doesn't have the first.
-MODELS = ("gpt-5.5", "gpt-5.4", "gpt-4o")
+MODELS = ("gpt-5.5", "gpt-5.4", ai_models.WRITER)
 MAX_INPUT_CHARS = 36_000
 
 

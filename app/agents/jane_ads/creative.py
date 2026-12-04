@@ -32,6 +32,7 @@ Copy-writing + image generation are live (LLM); `assemble_creative`, `_as_ad_con
 and the draft-summary mapping are pure and unit-tested.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import json
@@ -364,7 +365,7 @@ async def _call_ad_copy_model(prompt: str) -> Optional[dict]:
     try:
         client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
         resp = await client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=ai_models.SMALL,
             response_format={"type": "json_object"},
             messages=[{"role": "user", "content": prompt}],
             timeout=15,
@@ -650,7 +651,7 @@ async def write_shoot_script(business_name: str, category: str, goal: str,
     try:
         client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
         resp = await client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=ai_models.SMALL,
             response_format={"type": "json_object"},
             messages=[{"role": "user", "content": prompt}],
             timeout=15,
@@ -803,7 +804,7 @@ async def describe_ad_image(image_url: str) -> str:
     try:
         client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
         resp = await client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=ai_models.SMALL,
             messages=[{"role": "user", "content": [
                 {"type": "text", "text": (
                     "Describe what this image shows in ONE concrete sentence — subject, "

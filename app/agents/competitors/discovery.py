@@ -7,6 +7,7 @@ otherwise invent plausible names. A candidate survives only if its website, or t
 search found it on, loads and actually mentions it. Owners see only businesses that exist.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import asyncio
@@ -20,7 +21,7 @@ from app.agents.brand_intel.html_read import read_page
 from app.agents.brand_intel.safe_fetch import FetchError, fetch, site_key
 from app.core.config import settings
 
-MODELS = ("gpt-5.5", "gpt-5.4", "gpt-4o")
+MODELS = ("gpt-5.5", "gpt-5.4", ai_models.WRITER)
 SEARCH_TOOLS = ({"type": "web_search"}, {"type": "web_search_preview"})
 MAX_CANDIDATES = 10
 

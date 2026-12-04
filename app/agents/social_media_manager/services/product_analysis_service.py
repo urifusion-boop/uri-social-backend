@@ -7,6 +7,7 @@ Replicates what ChatGPT does internally when you upload a product photo.
 
 PRD: URI-Social-Product-Preservation-Pipeline.docx - Step 3
 """
+from app.core import ai_models
 
 import json
 import asyncio
@@ -124,7 +125,7 @@ CRITICAL RULES:
                         {"type": "text", "text": forensic_prompt}
                     ]
                 }],
-                model="gpt-4o-mini",
+                model=ai_models.SMALL,
                 temperature=0,  # Deterministic analysis
                 max_tokens=800,
             )
@@ -432,7 +433,7 @@ Be strict but fair. Minor lighting differences are OK. Changed text or colors ar
                         {"type": "text", "text": validation_prompt}
                     ]
                 }],
-                model="gpt-4o-mini",
+                model=ai_models.SMALL,
                 temperature=0,
                 max_tokens=300,
             )

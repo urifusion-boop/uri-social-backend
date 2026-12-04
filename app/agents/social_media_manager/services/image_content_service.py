@@ -1,3 +1,4 @@
+from app.core import ai_models
 # app/agents/social_media_manager/services/image_content_service.py
 
 from app.core.ai_credit import is_out_of_credit
@@ -223,7 +224,7 @@ class ImageContentService:
             response = await asyncio.get_event_loop().run_in_executor(
                 None,
                 lambda: openai_client.chat.completions.create(
-                    model="gpt-4o-mini",
+                    model=ai_models.SMALL,
                     messages=[{
                         "role": "user",
                         "content": [
@@ -1826,7 +1827,7 @@ rich tonal range, no pure black or pure white."""
             response = await loop.run_in_executor(
                 None,
                 lambda: _oai_client.chat.completions.create(
-                    model="gpt-4o-mini",
+                    model=ai_models.SMALL,
                     messages=[
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_message},
@@ -3021,7 +3022,7 @@ Return JSON only, no markdown, no explanations outside the JSON:
                         {"type": "image_url", "image_url": {"url": image_url}},
                     ],
                 }],
-                model="gpt-4o-mini",
+                model=ai_models.SMALL,
                 temperature=0,
                 max_tokens=500,
             )
@@ -3076,7 +3077,7 @@ Answer with exactly one word: "yes" or "no"."""
                         {"type": "image_url", "image_url": {"url": composited_data_url}},
                     ],
                 }],
-                model="gpt-4o-mini",
+                model=ai_models.SMALL,
                 temperature=0,
                 max_tokens=10,
             )
@@ -3959,7 +3960,7 @@ Write the complete blog post now."""
             blog_response = await loop.run_in_executor(
                 None,
                 lambda: openai_client.chat.completions.create(
-                    model="gpt-4o",
+                    model=ai_models.WRITER,
                     messages=[
                         {
                             "role": "system",
@@ -4047,7 +4048,7 @@ Return ONLY a JSON object:
             social_response = await loop.run_in_executor(
                 None,
                 lambda: openai_client.chat.completions.create(
-                    model="gpt-4o",
+                    model=ai_models.WRITER,
                     messages=[
                         {"role": "system", "content": "You are a social media expert who writes engaging promotional posts."},
                         {"role": "user", "content": social_prompt}

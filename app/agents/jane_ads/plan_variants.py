@@ -19,6 +19,7 @@ applies everywhere else a number reaches the client (decision_engine, summary.py
 plan_defence.py).
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import json
@@ -253,7 +254,7 @@ async def generate_plan_variants(
     try:
         client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
         resp = await client.chat.completions.create(
-            model="gpt-4o",
+            model=ai_models.WRITER,
             response_format={"type": "json_object"},
             messages=[{"role": "user", "content": prompt}],
             timeout=35,
@@ -270,7 +271,7 @@ async def generate_plan_variants(
         if offenders:
             print(f"[PlanVariants] label-shaped who_its_for, retrying: {offenders}", flush=True)
             retry = await client.chat.completions.create(
-                model="gpt-4o",
+                model=ai_models.WRITER,
                 response_format={"type": "json_object"},
                 messages=[
                     {"role": "user", "content": prompt},

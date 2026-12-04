@@ -21,6 +21,7 @@ awaiting_publish_confirm    → preview shown, waiting for yes / edit / cancel
 """
 
 from __future__ import annotations
+from app.core import ai_models
 
 import asyncio
 import re
@@ -171,7 +172,7 @@ async def _analyze_product_image(image_url: str) -> str:
 
         resp = await asyncio.to_thread(
             _ai_client.chat.completions.create,
-            model="gpt-4o",
+            model=ai_models.WRITER,
             messages=[{
                 "role": "user",
                 "content": [
@@ -205,7 +206,7 @@ async def _analyze_product_image(image_url: str) -> str:
 # ── Jane personality & conversation memory ────────────────────────────────────
 
 _CONV_MODEL = "gpt-5.5"       # Jane's conversational brain (rich context, natural replies)
-_CLASS_MODEL = "gpt-4o-mini"  # Intent classifier (fast, cheap)
+_CLASS_MODEL = ai_models.SMALL  # Intent classifier (fast, cheap)
 _MAX_HISTORY = 20             # Sliding window kept per user
 
 

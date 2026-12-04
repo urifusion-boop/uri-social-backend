@@ -25,6 +25,7 @@ ad set on its existing geo-only targeting — broad-on-this-axis is always a val
 launchable ad, so a failure here must never block the build.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import json
@@ -120,7 +121,7 @@ def _extraction_prompt(audience_text: str) -> str:
 async def _extract_hints(audience_text: str) -> dict:
     client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
     resp = await client.chat.completions.create(
-        model="gpt-4o",
+        model=ai_models.WRITER,
         response_format={"type": "json_object"},
         messages=[{"role": "user", "content": _extraction_prompt(audience_text)}],
         timeout=20,

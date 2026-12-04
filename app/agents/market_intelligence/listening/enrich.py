@@ -8,6 +8,7 @@ need, sentiment, buying intent, and the 0-3 specific things it is about
 Posts are untrusted text: they are fenced as data and never obeyed.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 import asyncio
 from enum import Enum
@@ -93,7 +94,7 @@ For every post return one item with its idx:
 Do not invent facts or locations."""
 
 
-async def read_batch(market_label: str, posts: list[dict], model: str = "gpt-4o-mini") -> dict[int, _Item]:
+async def read_batch(market_label: str, posts: list[dict], model: str = ai_models.SMALL) -> dict[int, _Item]:
     """{idx: reading}. Missing idx = could not be read (left for the next run).
 
     PRD §8 stage 3 ("basic filters... spam/bot/promo patterns... drops most
