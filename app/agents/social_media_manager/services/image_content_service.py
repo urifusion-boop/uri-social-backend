@@ -257,51 +257,6 @@ class ImageContentService:
             }
 
     @staticmethod
-    async def remove_background(image_url: str) -> Optional[str]:
-        """
-        Background removal (PRD Section 3: Step 4 - Background Removal).
-        Extracts the product as a clean cutout on transparent background.
-
-        NOTE: This uses GPT-Image-2 edit mode ONLY for background removal,
-        NOT for the final graphic generation.
-
-        Returns:
-            URL of the product cutout with transparent background, or None if failed
-        """
-        try:
-            from app.services.AIService import client as openai_client
-            import requests
-            import io
-
-            # Download the image
-            response = requests.get(image_url, timeout=10)
-            response.raise_for_status()
-            image_bytes = io.BytesIO(response.content)
-
-            # Use GPT-Image-2 edit mode for background removal ONLY
-            result = await asyncio.get_event_loop().run_in_executor(
-                None,
-                lambda: openai_client.images.edit(
-                    model="dall-e-2",  # edit mode only available in dall-e-2
-                    image=image_bytes,
-                    prompt="Remove the background completely. Keep only the product on a transparent background. Do not modify the product in any way — preserve exact colours, details, and proportions.",
-                    n=1,
-                    size="1024x1024"
-                )
-            )
-
-            cutout_url = result.data[0].url
-            print(f"✂️ Background removed: {cutout_url}")
-
-            return cutout_url
-
-        except Exception as e:
-            print(f"⚠️ Background removal error: {str(e)}")
-            # If background removal fails, return original image
-            # The generation will still work, just without clean cutout
-            return image_url
-
-    @staticmethod
     def get_product_composition_guidelines(product_category: str) -> Dict[str, str]:
         """
         Product-specific composition guidelines (PRD Section 5.2).
@@ -810,7 +765,6 @@ class ImageContentService:
         reference_image_meta: Optional[List[Dict[str, Any]]] = None,
         feedback: Optional[str] = None,
         image_type: str = "post_image",
-        image_model: Optional[str] = None,
         slide_index: Optional[int] = None,
         total_slides: Optional[int] = None,
     ) -> Dict[str, Any]:
@@ -834,10 +788,6 @@ class ImageContentService:
         ("product", "background", "logo", ...) that feeds directly into the prompt.
         """
         try:
-            # ALWAYS use GPT-Image-2 generation mode for final graphics (PRD Section 8)
-            # Background removal uses edit mode, but final generation uses generation mode
-            image_model = "openai/gpt-image-2"
-
             ref_imgs: List[str] = [
                 i for i in (reference_images if reference_images else ([reference_image] if reference_image else []))
                 if i
@@ -1545,7 +1495,6 @@ OVERALL:
                     prompt=image_prompt,
                     size=f"{specs['width']}x{specs['height']}",
                     reference_images=processed_imgs,
-                    image_model=image_model,
                 )
             else:
                 # Use cutout_url (background-removed) if preservation pipeline ran, otherwise original
@@ -1555,7 +1504,6 @@ OVERALL:
                     prompt=image_prompt,
                     size=f"{specs['width']}x{specs['height']}",
                     reference_image=final_reference_image,
-                    image_model=image_model,
                 )
 
             if image_response.get('success'):
@@ -1743,7 +1691,6 @@ rich tonal range, no pure black or pure white."""
                 prompt=background_prompt,
                 size=f"{specs['width']}x{specs['height']}",
                 reference_image=None,
-                image_model="openai/gpt-image-2",
             )
             if not background_response.get("success"):
                 return UriResponse.error_response(f"Background generation failed: {background_response.get('error')}")
@@ -3350,403 +3297,158 @@ Answer with exactly one word: "yes" or "no"."""
         size: str = "1024x1024",
         reference_image: Optional[str] = None,
         reference_images: Optional[List[str]] = None,
-        image_model: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Generate an image using Nano Banana 2 (Google Imagen via Gemini API).
-        Falls back to gpt-image-1 if the Gemini key is not configured.
+        One image at the platform's exact size, from OpenAI's GPT-Image models.
 
-        When reference_image (base64 data URL or public URL) is provided, uses
-        gpt-image-1's edit endpoint so the reference appears exactly as-is and
-        only brand/design overlays are added — bypassing Imagen which would
-        reimagine the scene from scratch. reference_images (plural) does the
-        same but passes MULTIPLE images to that same edit endpoint in one call —
-        gpt-image-1's edit endpoint natively accepts a list (up to 16), and the
-        model uses all of them together for a single output; this was already
-        supported by the API, just never exercised since every caller here used
-        to pass exactly one image.
+        With reference image(s) (data URLs or public URLs) it's an edit on
+        ai_models.IMAGE_EDIT, which keeps products and logos as given; several references
+        go in one call. Without, it's a new image on ai_models.IMAGE_GENERATE. If that
+        fails, one plain new image without the references is tried before giving up.
         """
         from app.utils.image_usage import bump as _count_image_call
         _count_image_call()
-        import base64 as _b64
-        import io
-
         try:
-            from app.core.config import settings as _cfg
-
             # Parse requested dimensions for post-generation crop
             try:
                 target_w, target_h = map(int, size.split("x"))
             except (ValueError, AttributeError):
                 target_w, target_h = 1024, 1024
 
-            # ── Image-edit path (reference image(s) provided) ──────────────────
-            # Skip Imagen (text-to-image only) and use gpt-image-1 edit endpoint,
-            # which takes the reference(s) as a base and applies the prompt as
-            # overlays/instructions. GPT-Image-2 handles its own reference image
-            # path below. reference_images (plural) takes priority when both are
-            # given, but a single reference_image resolves to a 1-item list here
-            # too, so everything downstream is written against one list either way.
+            # Every caller wants OpenAI's GPT-Image models: edits (reference images) go to
+            # ai_models.IMAGE_EDIT, fresh images to ai_models.IMAGE_GENERATE.
             all_refs: List[str] = [r for r in (reference_images or ([reference_image] if reference_image else [])) if r]
-            if all_refs and (image_model or "") not in ("openai/gpt-image-2", "fal-ai/openai/gpt-image-2"):
-                try:
-                    from app.services.AIService import client as _ai_client
-                    from PIL import Image as _PILImage
 
-                    # Same target canvas bucket for every image in the set, so a
-                    # multi-image edit call gets consistently-sized inputs.
-                    if target_w > target_h:
-                        edit_size = "1536x1024"
-                    elif target_h > target_w:
-                        edit_size = "1024x1536"
-                    else:
-                        edit_size = "1024x1024"
-                    tw, th = map(int, edit_size.split("x"))
+            try:
+                from app.services.AIService import client as _oai_client
+                import base64 as _b64
+                from PIL import Image as _PILImage
+                import io as _io
 
-                    image_tuples = []
-                    for idx, ref in enumerate(all_refs):
-                        if ref.startswith("data:"):
-                            import re as _re_ref
-                            _m = _re_ref.match(r"data:[^;]+;base64,(.+)", ref, _re_ref.DOTALL)
-                            raw_bytes = _b64.b64decode(_m.group(1)) if _m else b""
+                if target_w > target_h:
+                    _gpt2_bucket = "1536x1024"
+                elif target_h > target_w:
+                    _gpt2_bucket = "1024x1536"
+                else:
+                    _gpt2_bucket = "1024x1024"
+                # The target's own shape where the bucket isn't it, so there is no crop to cut the post.
+                _gpt2_size = ImageContentService._gpt2_exact_size(target_w, target_h) or _gpt2_bucket
+
+                if all_refs:
+                    _tw2, _th2 = map(int, _gpt2_size.split("x"))
+                    _gpt2_image_tuples = []
+                    for _idx2, _ref2 in enumerate(all_refs):
+                        if _ref2.startswith("data:"):
+                            import re as _re_ref2
+                            _m2 = _re_ref2.match(r"data:[^;]+;base64,(.+)", _ref2, _re_ref2.DOTALL)
+                            _ref_bytes = _b64.b64decode(_m2.group(1)) if _m2 else None
                         else:
-                            import httpx as _httpx
-                            async with _httpx.AsyncClient(timeout=20) as _c:
-                                r = await _c.get(ref)
-                                raw_bytes = r.content if r.status_code == 200 else b""
+                            import httpx as _httpx2
+                            async with _httpx2.AsyncClient(timeout=20) as _c2:
+                                _r2 = await _c2.get(_ref2)
+                                _ref_bytes = _r2.content if _r2.status_code == 200 else None
 
-                        if not raw_bytes:
-                            raise ValueError(f"Could not load reference image bytes (index {idx})")
+                        if not _ref_bytes:
+                            raise ValueError(f"Could not load reference image bytes for GPT-Image edit (index {_idx2})")
 
-                        # Fit-within + transparent-pad instead of a plain resize —
-                        # preserves the original's proportions and full content
-                        # instead of stretching/squashing it to the target bucket.
-                        img = _PILImage.open(io.BytesIO(raw_bytes))
-                        img = ImageContentService._resize_contain_pad(img, tw, th)
+                        _ref_img = _PILImage.open(_io.BytesIO(_ref_bytes))
+                        _ref_img = ImageContentService._resize_contain_pad(_ref_img, _tw2, _th2)
+                        _ref_png_buf = _io.BytesIO()
+                        _ref_img.save(_ref_png_buf, format="PNG")
+                        _ref_png_buf.seek(0)
+                        _gpt2_image_tuples.append((f"reference_{_idx2}.png", _ref_png_buf, "image/png"))
 
-                        buf = io.BytesIO()
-                        img.save(buf, format="PNG")
-                        buf.seek(0)
-                        image_tuples.append((f"reference_{idx}.png", buf, "image/png"))
+                    _gpt2_edit_image_arg = _gpt2_image_tuples[0] if len(_gpt2_image_tuples) == 1 else _gpt2_image_tuples
 
-                    # images.edit's `image` param accepts either a single file tuple
-                    # or a list — pass the bare tuple for the single-image case
-                    # (matches the original call shape exactly) and the list for
-                    # multi-reference combine mode.
-                    edit_image_arg = image_tuples[0] if len(image_tuples) == 1 else image_tuples
-
+                    print(f"🎨 GPT-Image edit with {len(_gpt2_image_tuples)} reference image(s) ({_gpt2_size})…")
                     loop = asyncio.get_running_loop()
-                    response = await asyncio.wait_for(
+                    _gpt2_resp = await asyncio.wait_for(
                         loop.run_in_executor(
                             None,
-                            lambda: _ai_client.images.edit(
+                            lambda: ImageContentService._gpt2_call(
+                                _oai_client.images.edit, _gpt2_size, _gpt2_bucket,
                                 model=ai_models.IMAGE_EDIT,
-                                image=edit_image_arg,
+                                image=_gpt2_edit_image_arg,
                                 prompt=prompt,
                                 n=1,
-                                size=edit_size,
                                 quality="medium",
-                            )
+                                output_format="webp",
+                                # NOTE: gpt-image-2 does NOT support input_fidelity at all
+                                # (OpenAI rejects it with a 400 — that param is gpt-image-1
+                                # only). Do not add it back here; variation/fidelity for V2
+                                # guides has to be steered through the prompt text instead
+                                # (see identity_instruction/variation_directive in
+                                # custom_visual_guide_v2_service.py).
+                            ),
                         ),
-                        timeout=90,
+                        timeout=300,  # 5 minutes timeout
                     )
-
-                    b64 = response.data[0].b64_json
-                    b64 = ImageContentService._crop_to_ratio(b64, target_w, target_h)
-
-                    # Convert to WebP and resize to exact target dimensions
-                    out_img = _PILImage.open(io.BytesIO(_b64.b64decode(b64))).convert("RGB")
-
-                    # Resize to exact platform dimensions
-                    gen_w, gen_h = out_img.size
-                    if (gen_w, gen_h) != (target_w, target_h):
-                        print(f"🔄 Resizing from {gen_w}×{gen_h} to {target_w}×{target_h} (exact platform dimensions)")
-                        out_img = out_img.resize((target_w, target_h), _PILImage.LANCZOS)
-
-                    webp_buf = io.BytesIO()
-                    out_img.save(webp_buf, format="WEBP", quality=97, method=6)
-                    b64_webp = _b64.b64encode(webp_buf.getvalue()).decode()
-
-                    print(f"🎨 gpt-image-1 edit generated (reference image preserved, {target_w}×{target_h})")
-                    return {
-                        "success": True,
-                        "url": f"data:image/webp;base64,{b64_webp}",
-                        "model": ai_models.IMAGE_EDIT,
-                    }
-                except Exception as _edit_err:
-                    print(f"⚠️ gpt-image-1 edit failed: {_edit_err} — falling back to standard generation")
-                    # Fall through to standard generation below
-
-            # ── GPT-Image-2 direct OpenAI path ────────────────────────────────
-            if (image_model or "") in ("openai/gpt-image-2", "fal-ai/openai/gpt-image-2"):
-                try:
-                    from app.services.AIService import client as _oai_client
-                    import base64 as _b64
-                    from PIL import Image as _PILImage
-                    import io as _io
-
-                    if target_w > target_h:
-                        _gpt2_bucket = "1536x1024"
-                    elif target_h > target_w:
-                        _gpt2_bucket = "1024x1536"
-                    else:
-                        _gpt2_bucket = "1024x1024"
-                    # The target's own shape where the bucket isn't it, so there is no crop to cut the post.
-                    _gpt2_size = ImageContentService._gpt2_exact_size(target_w, target_h) or _gpt2_bucket
-
-                    if all_refs:
-                        # image_model is force-set to "openai/gpt-image-2" by every
-                        # caller of _generate_platform_image (PRD Section 8), which
-                        # means the "Image-edit path" block above — despite being
-                        # written first — can never actually run: its own guard
-                        # condition explicitly excludes this exact image_model value.
-                        # THIS is the branch every reference-image generation (single
-                        # or multi) actually goes through. Mirrors the same
-                        # multi-image + letterbox handling as that other branch so
-                        # both stay correct even though only one is reachable.
-                        _tw2, _th2 = map(int, _gpt2_size.split("x"))
-                        _gpt2_image_tuples = []
-                        for _idx2, _ref2 in enumerate(all_refs):
-                            if _ref2.startswith("data:"):
-                                import re as _re_ref2
-                                _m2 = _re_ref2.match(r"data:[^;]+;base64,(.+)", _ref2, _re_ref2.DOTALL)
-                                _ref_bytes = _b64.b64decode(_m2.group(1)) if _m2 else None
-                            else:
-                                import httpx as _httpx2
-                                async with _httpx2.AsyncClient(timeout=20) as _c2:
-                                    _r2 = await _c2.get(_ref2)
-                                    _ref_bytes = _r2.content if _r2.status_code == 200 else None
-
-                            if not _ref_bytes:
-                                raise ValueError(f"Could not load reference image bytes for GPT-Image-2 edit (index {_idx2})")
-
-                            _ref_img = _PILImage.open(_io.BytesIO(_ref_bytes))
-                            _ref_img = ImageContentService._resize_contain_pad(_ref_img, _tw2, _th2)
-                            _ref_png_buf = _io.BytesIO()
-                            _ref_img.save(_ref_png_buf, format="PNG")
-                            _ref_png_buf.seek(0)
-                            _gpt2_image_tuples.append((f"reference_{_idx2}.png", _ref_png_buf, "image/png"))
-
-                        _gpt2_edit_image_arg = _gpt2_image_tuples[0] if len(_gpt2_image_tuples) == 1 else _gpt2_image_tuples
-
-                        print(f"🎨 GPT-Image-2 edit with {len(_gpt2_image_tuples)} reference image(s) ({_gpt2_size})…")
-                        loop = asyncio.get_running_loop()
-                        _gpt2_resp = await asyncio.wait_for(
-                            loop.run_in_executor(
-                                None,
-                                lambda: ImageContentService._gpt2_call(
-                                    _oai_client.images.edit, _gpt2_size, _gpt2_bucket,
-                                    model=ai_models.IMAGE_EDIT,
-                                    image=_gpt2_edit_image_arg,
-                                    prompt=prompt,
-                                    n=1,
-                                    quality="medium",
-                                    output_format="webp",
-                                    # NOTE: gpt-image-2 does NOT support input_fidelity at all
-                                    # (OpenAI rejects it with a 400 — that param is gpt-image-1
-                                    # only). Do not add it back here; variation/fidelity for V2
-                                    # guides has to be steered through the prompt text instead
-                                    # (see identity_instruction/variation_directive in
-                                    # custom_visual_guide_v2_service.py).
-                                ),
-                            ),
-                            timeout=300,  # 5 minutes timeout for GPT-Image-2
-                        )
-                        _mode = ai_models.IMAGE_EDIT
-                    else:
-                        print(f"🎨 GPT-Image-2 direct OpenAI ({_gpt2_size})…")
-                        print(f"📝 Prompt length: {len(prompt)} chars")
-                        print(f"📝 Prompt preview: {prompt[:300]}...")
-                        loop = asyncio.get_running_loop()
-                        _gpt2_resp = await asyncio.wait_for(
-                            loop.run_in_executor(
-                                None,
-                                lambda: ImageContentService._gpt2_call(
-                                    _oai_client.images.generate, _gpt2_size, _gpt2_bucket,
-                                    model=ai_models.IMAGE_GENERATE,
-                                    prompt=prompt,
-                                    n=1,
-                                    quality="medium",
-                                    output_format="webp",
-                                ),
-                            ),
-                            timeout=300,  # 5 minutes timeout for GPT-Image-2
-                        )
-                        _mode = ai_models.IMAGE_GENERATE
-
-                    _gpt2_b64 = _gpt2_resp.data[0].b64_json
-
-                    # GPT-Image-2 only generates 3 fixed buckets (1536x1024,
-                    # 1024x1536, 1024x1024) — none of which match most
-                    # platforms' real target ratio (LinkedIn's 1200x628 is
-                    # 1.91:1 vs the landscape bucket's 1.5:1, the worst
-                    # mismatch of any platform this app targets). Center-crop
-                    # to the target RATIO first, exactly like every other
-                    # branch in this function already does (gpt-image-1 edit,
-                    # fal.ai, Gemini, gpt-image-1 fallback) — this branch was
-                    # the one missing it. Without this, the resize below
-                    # scales width and height by different factors and
-                    # visibly squashes/stretches the whole image (confirmed
-                    # live: a LinkedIn post's subject and logo both looked
-                    # warped — up to a 27% width/height scale mismatch).
-                    _gpt2_b64 = ImageContentService._crop_to_ratio(_gpt2_b64, target_w, target_h)
-
-                    _gpt2_img = _PILImage.open(_io.BytesIO(_b64.b64decode(_gpt2_b64))).convert("RGB")
-
-                    # Resize to exact target dimensions (e.g., 1080×1350 for Instagram)
-                    # — the ratio already matches post-crop, so this is now a uniform
-                    # scale, not a stretch.
-                    gen_w, gen_h = _gpt2_img.size
-                    if (gen_w, gen_h) != (target_w, target_h):
-                        print(f"🔄 Resizing from {gen_w}×{gen_h} to {target_w}×{target_h} (exact platform dimensions)")
-                        _gpt2_img = _gpt2_img.resize((target_w, target_h), _PILImage.LANCZOS)
-
-                    _gpt2_buf = _io.BytesIO()
-                    _gpt2_img.save(_gpt2_buf, format="WEBP", quality=97, method=6)
-                    _gpt2_b64 = _b64.b64encode(_gpt2_buf.getvalue()).decode()
-
-                    print(f"✅ GPT-Image-2 ready ({target_w}×{target_h}, {_mode})")
-                    return {
-                        "success": True,
-                        "url": f"data:image/webp;base64,{_gpt2_b64}",
-                        "model": _mode,
-                    }
-                except Exception as _gpt2_err:
-                    import traceback
-                    print(f"⚠️ GPT-Image-2 failed: {_gpt2_err} — falling back to Imagen/GPT")
-                    print(f"⚠️ GPT-Image-2 Error Details:")
-                    print(f"   Error Type: {type(_gpt2_err).__name__}")
-                    print(f"   Error Message: {str(_gpt2_err)}")
-                    traceback.print_exc()
-
-            # ── fal.ai path (model explicitly chosen from frontend) ────────────
-            _fal_model = image_model or ""
-            if _fal_model.startswith("fal-ai/") and _cfg.FAL_API_KEY:
-                try:
-                    import os as _os
-                    import httpx as _httpx
-                    import fal_client as _fal
-
-                    _os.environ.setdefault("FAL_KEY", _cfg.FAL_API_KEY)
-
-                    # Map pixel dimensions to fal.ai image_size strings
-                    def _fal_size(w: int, h: int) -> str:
-                        r = w / h
-                        if r >= 1.6:   return "landscape_16_9"
-                        if r >= 1.2:   return "landscape_4_3"
-                        if r <= 0.65:  return "portrait_16_9"
-                        if r <= 0.85:  return "portrait_4_3"
-                        return "square_hd"
-
-                    _fal_image_size = _fal_size(target_w, target_h)
-
-                    print(f"🎨 fal.ai [{_fal_model}] generating ({_fal_image_size})…")
-
-                    _fal_args = {
-                        "prompt": prompt,
-                        "image_size": _fal_image_size,
-                        "num_images": 1,
-                        "output_format": "jpeg",
-                        "num_inference_steps": 28,
-                        "guidance_scale": 3.5,
-                    }
-
+                    _mode = ai_models.IMAGE_EDIT
+                else:
+                    print(f"🎨 GPT-Image new image ({_gpt2_size})…")
+                    print(f"📝 Prompt length: {len(prompt)} chars")
+                    print(f"📝 Prompt preview: {prompt[:300]}...")
                     loop = asyncio.get_running_loop()
-                    _fal_result = await asyncio.wait_for(
+                    _gpt2_resp = await asyncio.wait_for(
                         loop.run_in_executor(
                             None,
-                            lambda: _fal.run(_fal_model, arguments=_fal_args),
-                        ),
-                        timeout=90,
-                    )
-
-                    _fal_images = _fal_result.get("images") or []
-                    if not _fal_images:
-                        raise ValueError(f"fal.ai returned no images: {_fal_result}")
-
-                    _fal_url = _fal_images[0].get("url") or ""
-                    if not _fal_url:
-                        raise ValueError("fal.ai image url is empty")
-
-                    # Download and convert to WebP base64
-                    async with _httpx.AsyncClient(timeout=60) as _hc:
-                        _dl = await _hc.get(_fal_url)
-                        _dl.raise_for_status()
-                    import io as _io
-                    from PIL import Image as _PILImage
-                    _fal_img = _PILImage.open(_io.BytesIO(_dl.content)).convert("RGB")
-                    _fal_buf = _io.BytesIO()
-                    _fal_img.save(_fal_buf, format="WEBP", quality=97, method=6)
-                    import base64 as _b64
-                    _fal_b64 = _b64.b64encode(_fal_buf.getvalue()).decode()
-                    _fal_b64 = ImageContentService._crop_to_ratio(_fal_b64, target_w, target_h)
-
-                    print(f"✅ fal.ai [{_fal_model}] image ready")
-                    return {
-                        "success": True,
-                        "url": f"data:image/webp;base64,{_fal_b64}",
-                        "model": _fal_model,
-                    }
-                except Exception as _fal_err:
-                    print(f"⚠️ fal.ai [{_fal_model}] failed: {_fal_err} — falling back to Imagen/GPT")
-
-            if _cfg.GOOGLE_GEMINI_API_KEY:
-                # ── Nano Banana 2 via Google GenAI SDK ────────────────────────
-                try:
-                    from google import genai as _genai
-                    from google.genai import types as _gtypes
-                    import base64 as _b64
-
-                    aspect_ratio = ImageContentService._map_to_gemini_aspect(size)
-
-                    client_g = _genai.Client(api_key=_cfg.GOOGLE_GEMINI_API_KEY)
-
-                    loop = asyncio.get_running_loop()
-                    response = await asyncio.wait_for(
-                        loop.run_in_executor(
-                            None,
-                            lambda: client_g.models.generate_images(
-                                model="imagen-4.0-ultra-generate-001",
+                            lambda: ImageContentService._gpt2_call(
+                                _oai_client.images.generate, _gpt2_size, _gpt2_bucket,
+                                model=ai_models.IMAGE_GENERATE,
                                 prompt=prompt,
-                                config=_gtypes.GenerateImagesConfig(
-                                    number_of_images=1,
-                                    aspect_ratio=aspect_ratio,
-                                    safety_filter_level="block_low_and_above",
-                                    person_generation="allow_adult",
-                                ),
-                            )
+                                n=1,
+                                quality="medium",
+                                output_format="webp",
+                            ),
                         ),
-                        timeout=90,
+                        timeout=300,  # 5 minutes timeout
                     )
+                    _mode = ai_models.IMAGE_GENERATE
 
-                    if not response.generated_images:
-                        raise ValueError("Nano Banana 2 returned no images (blocked/filtered)")
+                _gpt2_b64 = _gpt2_resp.data[0].b64_json
 
-                    generated = response.generated_images[0]
-                    b64 = _b64.b64encode(generated.image.image_bytes).decode()
+                # The models draw 3 fixed buckets (1536x1024,
+                # 1024x1536, 1024x1024) — none of which match most
+                # platforms' real target ratio (LinkedIn's 1200x628 is
+                # 1.91:1 vs the landscape bucket's 1.5:1, the worst
+                # mismatch of any platform this app targets). Center-crop
+                # to the target RATIO first, as the fallback below does.
+                # Without this, the resize below
+                # scales width and height by different factors and
+                # visibly squashes/stretches the whole image (confirmed
+                # live: a LinkedIn post's subject and logo both looked
+                # warped — up to a 27% width/height scale mismatch).
+                _gpt2_b64 = ImageContentService._crop_to_ratio(_gpt2_b64, target_w, target_h)
 
-                    # Crop to exact target ratio
-                    b64 = ImageContentService._crop_to_ratio(b64, target_w, target_h)
+                _gpt2_img = _PILImage.open(_io.BytesIO(_b64.b64decode(_gpt2_b64))).convert("RGB")
 
-                    # Nano Banana 2 returns PNG — convert to WebP for consistency
-                    import io
-                    from PIL import Image as _PILImage
-                    img = _PILImage.open(io.BytesIO(_b64.b64decode(b64)))
-                    buf = io.BytesIO()
-                    img.convert("RGB").save(buf, format="WEBP", quality=97, method=6)
-                    b64 = _b64.b64encode(buf.getvalue()).decode()
+                # Resize to exact target dimensions (e.g., 1080×1350 for Instagram)
+                # — the ratio already matches post-crop, so this is now a uniform
+                # scale, not a stretch.
+                gen_w, gen_h = _gpt2_img.size
+                if (gen_w, gen_h) != (target_w, target_h):
+                    print(f"🔄 Resizing from {gen_w}×{gen_h} to {target_w}×{target_h} (exact platform dimensions)")
+                    _gpt2_img = _gpt2_img.resize((target_w, target_h), _PILImage.LANCZOS)
 
-                    print(f"🎨 Nano Banana 2 image generated ({aspect_ratio})")
-                    data_url = f"data:image/webp;base64,{b64}"
-                    return {
-                        "success": True,
-                        "url": data_url,
-                        "model": "nano-banana-2"
-                    }
-                except Exception as _nb_err:
-                    print(f"⚠️ Nano Banana 2 failed: {_nb_err} — falling back to gpt-image-1")
+                _gpt2_buf = _io.BytesIO()
+                _gpt2_img.save(_gpt2_buf, format="WEBP", quality=97, method=6)
+                _gpt2_b64 = _b64.b64encode(_gpt2_buf.getvalue()).decode()
 
-            # ── Fallback: gpt-image-1 ──────────────────────────────────────
+                print(f"✅ GPT-Image ready ({target_w}×{target_h}, {_mode})")
+                return {
+                    "success": True,
+                    "url": f"data:image/webp;base64,{_gpt2_b64}",
+                    "model": _mode,
+                }
+            except Exception as _gpt2_err:
+                import traceback
+                print(f"⚠️ GPT-Image failed: {_gpt2_err} — trying one plain new image")
+                print(f"⚠️ GPT-Image Error Details:")
+                print(f"   Error Type: {type(_gpt2_err).__name__}")
+                print(f"   Error Message: {str(_gpt2_err)}")
+                traceback.print_exc()
+
+            # ── Last resort: one plain new image, without the references ──────────────────
             from app.services.AIService import client
 
             if target_w > target_h:
@@ -3775,7 +3477,7 @@ Answer with exactly one word: "yes" or "no"."""
             b64 = response.data[0].b64_json
             b64 = ImageContentService._crop_to_ratio(b64, target_w, target_h)
             data_url = f"data:image/webp;base64,{b64}"
-            print(f"🎨 gpt-image-1 image generated ({image_size})")
+            print(f"🎨 Fallback image generated ({image_size})")
             return {
                 "success": True,
                 "url": data_url,
@@ -3784,10 +3486,8 @@ Answer with exactly one word: "yes" or "no"."""
 
         except Exception as e:
             print(f"❌ Image generation failed: {e}")
-            # The single chokepoint for this whole function's provider-fallback
-            # chain (Imagen -> gpt-image-1 edit -> gpt-image-2 -> fal.ai ->
-            # gpt-image-1.5 above) — reached only once every provider has
-            # already failed. AIService.py wires this same alert into its own
+            # The single chokepoint for this function — reached only once the
+            # main call and its fallback have both failed. AIService.py wires this same alert into its own
             # chat/structured completions, but image generation (arguably the
             # single most credit-intensive OpenAI usage on this platform) went
             # through this separate file and was never connected to it, so an
@@ -4137,7 +3837,6 @@ CRITICAL RULES:
             image_result = await ImageContentService._call_dalle_api(
                 prompt=image_prompt,
                 size="1536x1024",  # Landscape for blog header
-                image_model="openai/gpt-image-2"
             )
 
             if not image_result.get("success"):
