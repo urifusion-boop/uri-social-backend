@@ -173,7 +173,6 @@ class TestSafeZoneMarginsInPrompt:
                 seed_content="Why simplicity beats complexity in marketing.",
                 brand_context={"brand_name": "Acme", "brand_colors": ["#E6007E"]},
                 image_type="post_image",
-                image_model="openai/gpt-image-2",
             ))
 
         prompt = captured["prompt"]
@@ -199,7 +198,6 @@ class TestSafeZoneMarginsInPrompt:
                 seed_content="A clean product shot.",
                 brand_context={"brand_name": "Acme", "brand_colors": ["#E6007E"]},
                 image_type="post_square",
-                image_model="openai/gpt-image-2",
             ))
 
         prompt = captured["prompt"]

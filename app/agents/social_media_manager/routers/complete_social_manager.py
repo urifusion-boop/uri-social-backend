@@ -265,7 +265,6 @@ class ContentGenerationRequest(BaseModel):
     platforms: List[str] = Field(..., min_items=1, max_items=5)
     seed_type: str = "text"
     include_images: bool = False
-    image_model: Optional[str] = None  # e.g. "fal-ai/flux-pro/v1.1", "fal-ai/flux/dev", "fal-ai/ideogram/v3", or None (default Imagen)
     brand_context: Optional[BrandContextRequest] = None
     reference_image: Optional[str] = None  # DEPRECATED: use reference_images. Kept for backward compatibility.
     reference_images: Optional[List[str]] = None  # base64 data URLs uploaded by user for contextual reference (multiple supported)
@@ -991,7 +990,6 @@ async def generate_content(
                                 reference_image_meta=_slide_reference_meta(slide_index),
                                 post_type=post_type,
                                 slide_index=slide_index,
-                                image_model=request.image_model,
                                 total_slides=total_slides,
                                 carousel_id=carousel_id,
                                 style_override=request.style_override,
@@ -1009,7 +1007,6 @@ async def generate_content(
                             reference_images=ref_images,
                             reference_image_meta=request.reference_image_meta,
                             post_type=post_type,
-                            image_model=request.image_model,
                             style_override=request.style_override,
                             use_true_compositing=request.use_true_compositing,
                         )))
@@ -3867,7 +3864,6 @@ async def regenerate_carousel_slide_image(
         reference_image=None,
         post_type="carousel",
         slide_index=slide_index,
-        image_model=None,
         total_slides=total_slides,
         carousel_id=carousel_id,
     )
@@ -7025,7 +7021,6 @@ async def _generate_image_bg(
     reference_image_meta: Optional[List[Dict[str, Any]]] = None,
     post_type: str = "feed",
     slide_index: Optional[int] = None,
-    image_model: Optional[str] = None,
     total_slides: Optional[int] = None,
     carousel_id: Optional[str] = None,
     style_override: Optional[List[str]] = None,
@@ -7473,7 +7468,6 @@ async def _generate_image_bg(
                     reference_images=reference_images,
                     reference_image_meta=reference_image_meta,
                     image_type=image_type,
-                    image_model=image_model,
                     slide_index=slide_index,
                     total_slides=total_slides,
                 )
