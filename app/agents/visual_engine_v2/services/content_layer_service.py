@@ -7,6 +7,7 @@ PRD Section 7 / Section 3: Content Layer
 - Can reuse existing V1 content generation logic
 - Wraps output in LayerData format
 """
+from app.core import ai_models
 
 from typing import Dict, List, Optional
 from datetime import datetime
@@ -57,7 +58,7 @@ class ContentLayerService:
 
         # Call GPT-4 for structured content
         response = await self.openai_client.chat.completions.create(
-            model="gpt-4o",
+            model=ai_models.WRITER,
             messages=[
                 {
                     "role": "system",
@@ -89,7 +90,7 @@ class ContentLayerService:
             metadata={
                 "post_intent": post_intent,
                 "platform": platform,
-                "model": "gpt-4o",
+                "model": ai_models.WRITER,
                 "cost": self.vendor_config.cost_model.content_generation_cost,
                 "generated_at": datetime.utcnow().isoformat()
             }
@@ -220,7 +221,7 @@ Output ONLY the lines above, in order. No explanations."""
         prompt = self._build_carousel_content_prompt(seed_content, brand_context, carousel_count, post_intent, platform)
 
         response = await self.openai_client.chat.completions.create(
-            model="gpt-4o",
+            model=ai_models.WRITER,
             messages=[
                 {
                     "role": "system",
@@ -249,7 +250,7 @@ Output ONLY the lines above, in order. No explanations."""
             metadata={
                 "post_intent": post_intent,
                 "platform": platform,
-                "model": "gpt-4o",
+                "model": ai_models.WRITER,
                 "cost": self.vendor_config.cost_model.content_generation_cost,
                 "generated_at": datetime.utcnow().isoformat()
             }

@@ -12,6 +12,7 @@ Handles:
 - Credit integration
 - Undo functionality
 """
+from app.core import ai_models
 
 from typing import Dict, Any, Optional
 from datetime import datetime
@@ -99,7 +100,7 @@ If you are uncertain whether something should change, DO NOT change it.
             # their own category and skip the classifier entirely — only the
             # free-text "Other" button ever depended on this actually working.
             ai_request = AIService.build_ai_model(
-                model="gpt-4o-mini",
+                model=ai_models.SMALL,
                 messages=[
                     {
                         "role": "system",
@@ -968,7 +969,7 @@ RULES FOR THIS EDIT:
             response = await loop.run_in_executor(
                 None,
                 lambda: openai_client.images.edit(
-                    model="gpt-image-2",
+                    model=ai_models.IMAGE_EDIT,
                     image=("image.png", png_buffer, "image/png"),
                     prompt=prompt,
                     n=1,

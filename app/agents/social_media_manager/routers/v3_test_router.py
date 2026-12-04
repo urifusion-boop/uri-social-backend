@@ -30,7 +30,6 @@ async def compare_v2_vs_v3(
     seed_content: str,
     platform: str = "instagram",
     reference_image: Optional[str] = None,
-    image_model: str = "gpt-image-2",
     current_user: dict = Depends(get_current_user),
     db = Depends(get_db),
 ):
@@ -81,12 +80,13 @@ async def compare_v2_vs_v3(
 
         # Generate with V2 (production system)
         print(f"\n[COMPARISON] Generating with V2 (production)...")
-        v2_result = await ImageContentService.generate_image_for_draft(
+        # The production image path (what a normal draft uses), with the same inputs.
+        v2_result = await ImageContentService._generate_platform_image(
+            platform=platform,
+            content=seed_content,
             seed_content=seed_content,
             brand_context=brand_context,
-            platform=platform,
             reference_image=reference_image,
-            image_model=image_model,
         )
 
         # Generate with V3 (test system)
@@ -97,8 +97,12 @@ async def compare_v2_vs_v3(
             platform=platform,
             reference_image=reference_image,
             user_id=user_id,
-            image_model=image_model,
         )
+
+        # A failed side has no image to compare: say which one failed instead of saving a half-empty record.
+        for name, result in (("V2", v2_result), ("V3", v3_result)):
+            if not result.get("status"):
+                raise HTTPException(status_code=502, detail=f"{name} generation failed: {result.get('responseMessage')}")
 
         # Create comparison record
         comparison_id = str(ObjectId())
@@ -162,6 +166,8 @@ async def compare_v2_vs_v3(
             "message": "Both versions generated. Choose which one to use."
         })
 
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"[COMPARISON] Error: {e}")
         import traceback
@@ -174,7 +180,6 @@ async def generate_v3_only(
     seed_content: str,
     platform: str = "instagram",
     reference_image: Optional[str] = None,
-    image_model: str = "gpt-image-2",
     current_user: dict = Depends(get_current_user),
     db = Depends(get_db),
 ):
@@ -212,7 +217,6 @@ async def generate_v3_only(
             platform=platform,
             reference_image=reference_image,
             user_id=user_id,
-            image_model=image_model,
         )
 
         # Save to test database

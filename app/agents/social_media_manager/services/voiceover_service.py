@@ -22,6 +22,7 @@ Three functions, each reusing an existing, proven pattern rather than inventing 
     loudest track.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import asyncio
@@ -94,7 +95,7 @@ async def generate_voiceover_script(
     try:
         client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
         response = await client.chat.completions.create(
-            model="gpt-5",
+            model=ai_models.WRITER,
             messages=[{"role": "user", "content": prompt}],
         )
         text = (response.choices[0].message.content or "").strip()

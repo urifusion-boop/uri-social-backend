@@ -40,6 +40,7 @@ or (for _pick_mix_from_performance) removed outright as the one function
 that directly violated PRD §2.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 import asyncio
 import json
@@ -992,7 +993,7 @@ Return ONLY a valid JSON array of exactly {n} objects with exactly these 8 keys,
         for attempt in range(2):
             try:
                 ai_request = AIService.build_ai_model(
-                    messages=[{"role": "user", "content": prompt}], model="gpt-4o", temperature=1.0,
+                    messages=[{"role": "user", "content": prompt}], model=ai_models.WRITER, temperature=1.0,
                 )
                 response = await AIService.chat_completion(ai_request)
                 # Confirmed live (Oct 2026): AIService.chat_completion returns a
@@ -1138,7 +1139,7 @@ Return ONLY a valid JSON array of exactly {len(chunk)} objects, index-aligned
 "brand_fit", "commercial_relevance", "asset_feasibility", "context_relevance", "repetition_risk"]"""
         try:
             ai_request = AIService.build_ai_model(
-                messages=[{"role": "user", "content": prompt}], model="gpt-4o", temperature=0.4,
+                messages=[{"role": "user", "content": prompt}], model=ai_models.WRITER, temperature=0.4,
             )
             response = await AIService.chat_completion(ai_request)
             if isinstance(response, dict) and response.get("error"):
@@ -1628,7 +1629,7 @@ Return ONLY valid JSON: {{"headline": "...", "primary_text": "...", "short_copy"
     try:
         ai_request = AIService.build_ai_model(
             messages=[{"role": "user", "content": prompt}],
-            model="gpt-4o",
+            model=ai_models.WRITER,
             temperature=0.8,
         )
         response = await AIService.chat_completion(ai_request)
@@ -1766,7 +1767,7 @@ async def _scrub_generic_words(items: List[Dict[str, Any]]) -> int:
         )
         try:
             ai_request = AIService.build_ai_model(
-                messages=[{"role": "user", "content": prompt}], model="gpt-4o", temperature=0.4,
+                messages=[{"role": "user", "content": prompt}], model=ai_models.WRITER, temperature=0.4,
             )
             response = await AIService.chat_completion(ai_request)
             if isinstance(response, dict) and response.get("error"):
@@ -1930,7 +1931,7 @@ qualify. Be conservative — only flag a clear case, not a borderline one.
 """
     try:
         ai_request = AIService.build_ai_model(
-            messages=[{"role": "user", "content": prompt}], model="gpt-4o", temperature=0.3,
+            messages=[{"role": "user", "content": prompt}], model=ai_models.WRITER, temperature=0.3,
         )
         response = await AIService.chat_completion(ai_request)
         if isinstance(response, dict) and response.get("error"):
@@ -2444,7 +2445,7 @@ business's actual customers, not a generic reader?
 
     async def _call_and_parse(full_prompt: str) -> List[Dict[str, Any]]:
         ai_request = AIService.build_ai_model(
-            messages=[{"role": "user", "content": full_prompt}], model="gpt-4o",
+            messages=[{"role": "user", "content": full_prompt}], model=ai_models.WRITER,
             temperature=0.95 if force else 0.9,
         )
         response = await AIService.chat_completion(ai_request)

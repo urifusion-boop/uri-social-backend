@@ -33,6 +33,7 @@ Not yet wired into a live call path: no L2 (generation-dependent) format
 exists in this codebase yet (VSG-01 step 7). This is the primitive that
 step calls on every generated image before it reaches Layer 4.
 """
+from app.core import ai_models
 import json
 from typing import Any, Dict
 
@@ -79,7 +80,7 @@ async def verify_skin_rendering(image_url: str) -> Dict[str, Any]:
                     {"type": "text", "text": _VERIFICATION_PROMPT},
                 ],
             }],
-            model="gpt-4o-mini",
+            model=ai_models.SMALL,
             temperature=0,
             max_tokens=200,
         )

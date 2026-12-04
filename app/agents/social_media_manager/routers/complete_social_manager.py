@@ -1,3 +1,4 @@
+from app.core import ai_models
 # app/agents/social_media_manager/routers/complete_social_manager.py
 
 from app.core.ai_credit import is_out_of_credit
@@ -264,7 +265,6 @@ class ContentGenerationRequest(BaseModel):
     platforms: List[str] = Field(..., min_items=1, max_items=5)
     seed_type: str = "text"
     include_images: bool = False
-    image_model: Optional[str] = None  # e.g. "fal-ai/flux-pro/v1.1", "fal-ai/flux/dev", "fal-ai/ideogram/v3", or None (default Imagen)
     brand_context: Optional[BrandContextRequest] = None
     reference_image: Optional[str] = None  # DEPRECATED: use reference_images. Kept for backward compatibility.
     reference_images: Optional[List[str]] = None  # base64 data URLs uploaded by user for contextual reference (multiple supported)
@@ -990,7 +990,6 @@ async def generate_content(
                                 reference_image_meta=_slide_reference_meta(slide_index),
                                 post_type=post_type,
                                 slide_index=slide_index,
-                                image_model=request.image_model,
                                 total_slides=total_slides,
                                 carousel_id=carousel_id,
                                 style_override=request.style_override,
@@ -1008,7 +1007,6 @@ async def generate_content(
                             reference_images=ref_images,
                             reference_image_meta=request.reference_image_meta,
                             post_type=post_type,
-                            image_model=request.image_model,
                             style_override=request.style_override,
                             use_true_compositing=request.use_true_compositing,
                         )))
@@ -3866,7 +3864,6 @@ async def regenerate_carousel_slide_image(
         reference_image=None,
         post_type="carousel",
         slide_index=slide_index,
-        image_model=None,
         total_slides=total_slides,
         carousel_id=carousel_id,
     )
@@ -7024,7 +7021,6 @@ async def _generate_image_bg(
     reference_image_meta: Optional[List[Dict[str, Any]]] = None,
     post_type: str = "feed",
     slide_index: Optional[int] = None,
-    image_model: Optional[str] = None,
     total_slides: Optional[int] = None,
     carousel_id: Optional[str] = None,
     style_override: Optional[List[str]] = None,
@@ -7472,7 +7468,6 @@ async def _generate_image_bg(
                     reference_images=reference_images,
                     reference_image_meta=reference_image_meta,
                     image_type=image_type,
-                    image_model=image_model,
                     slide_index=slide_index,
                     total_slides=total_slides,
                 )
@@ -8638,7 +8633,7 @@ async def extract_image_text(
         response = await asyncio.get_running_loop().run_in_executor(
             None,
             lambda: ai_client.chat.completions.create(
-                model="gpt-4o-mini",
+                model=ai_models.SMALL,
                 messages=[
                     {
                         "role": "user",
@@ -9183,7 +9178,7 @@ async def agent_chat_stream(
 
         try:
             stream = await async_client.chat.completions.create(
-                model="gpt-4o-mini",
+                model=ai_models.SMALL,
                 messages=messages,
                 temperature=0.4,
                 stream=True,
@@ -9302,13 +9297,13 @@ async def agent_chat(
             oai_messages = _build_oai_messages(system_prompt, request_with_prompt)
             _ac = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
             result = await _ac.chat.completions.create(
-                model="gpt-4o-mini", messages=oai_messages, temperature=0.4
+                model=ai_models.SMALL, messages=oai_messages, temperature=0.4
             )
         else:
             messages = [ChatMessage(role="system", content=system_prompt)]
             for m in request.messages:
                 messages.append(ChatMessage(role=m.role, content=m.content))
-            result = await AIService.chat_completion(ChatModel(model="gpt-4o-mini", messages=messages, temperature=0.4))
+            result = await AIService.chat_completion(ChatModel(model=ai_models.SMALL, messages=messages, temperature=0.4))
 
         if isinstance(result, dict) and "error" in result:
             return UriResponse.error_response(result["error"])
@@ -10531,7 +10526,7 @@ Rules:
     try:
         client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
         resp = await client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=ai_models.SMALL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
             max_tokens=700,

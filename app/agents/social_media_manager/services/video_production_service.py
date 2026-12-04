@@ -3,6 +3,7 @@ Video Production Service — Phase 2
 Pipeline: Upload → FFmpeg audio cleanup → Reap transcription → GPT-4o edit decisions (cuts/zooms/SFX) → Shotstack render (video + captions + SFX audio)
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import asyncio
@@ -387,7 +388,7 @@ async def _generate_hook_text(transcript: str) -> Optional[str]:
     try:
         client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
         response = await client.chat.completions.create(
-            model="gpt-5",
+            model=ai_models.WRITER,
             messages=[{"role": "user", "content": prompt}],
         )
         text = (response.choices[0].message.content or "").strip().strip('"').strip()
@@ -532,7 +533,7 @@ async def _generate_broll_image(image_prompt: str) -> Optional[str]:
     try:
         client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
         resp = await client.images.generate(
-            model="gpt-image-1",
+            model=ai_models.IMAGE_GENERATE,
             prompt=full_prompt,
             size="1024x1536",   # portrait, cover-fits 9:16
             quality="medium",
@@ -832,7 +833,7 @@ Return ONLY valid JSON, no markdown:
 
     client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
     response = await client.chat.completions.create(
-        model="gpt-5",
+        model=ai_models.DEEP,
         messages=[{"role": "user", "content": prompt}],
         response_format={"type": "json_object"},
     )

@@ -339,14 +339,8 @@ async def generate_scene(
     """
     from app.agents.social_media_manager.services.image_content_service import ImageContentService
 
-    # Explicitly pinned to gpt-image-2 (image_model="openai/gpt-image-2") —
-    # without this, ImageContentService._call_dalle_api (the name predates
-    # its current provider chain) falls through to Google Imagen 4.0 Ultra
-    # ("nano-banana-2") first, then OpenAI gpt-image-1.5, neither of which is
-    # gpt-image-2. This is the same image_model value every other
-    # gpt-image-2 caller in the app already uses (product-photo edits,
-    # brand-guide generation), just with no reference image, so it takes
-    # the text-to-image branch of that same path.
+    # No reference image, so this is a new image on ai_models.IMAGE_GENERATE
+    # (ImageContentService._call_dalle_api; the name predates GPT-Image).
     #
     # OpenAI's actual documented prompt limit for the gpt-image family is
     # 32,000 characters (confirmed: _call_dalle_api's gpt-image-2 branch
@@ -386,7 +380,7 @@ async def generate_scene(
         scene_description = scene_description[:budget].rsplit(" ", 1)[0] + "."
 
     full_prompt = f"{scene_description}{fixed_suffix}"
-    result = await ImageContentService._call_dalle_api(full_prompt, size=size, image_model="openai/gpt-image-2")
+    result = await ImageContentService._call_dalle_api(full_prompt, size=size)
     if not result.get("success"):
         raise SceneGenerationFailed(f"Layer 2 generation failed: {result.get('error')}")
 

@@ -15,6 +15,7 @@ plan/summary — never reconstruct or invent a number, and (3) re-run the SAME
 deterministic decision engine for a hypothetical change and diff the real result.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import json
@@ -100,7 +101,7 @@ async def classify_followup(message: str, current_budget_ngn: Optional[float] = 
     try:
         client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
         resp = await client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=ai_models.SMALL,
             response_format={"type": "json_object"},
             messages=[{"role": "user", "content": prompt}],
             timeout=15,
@@ -155,7 +156,7 @@ async def rewrite_ad_words(headline: str, primary_text: str, instruction: str, f
     try:
         client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
         resp = await client.chat.completions.create(
-            model="gpt-4o",
+            model=ai_models.WRITER,
             response_format={"type": "json_object"},
             messages=[{"role": "user", "content": prompt}],
             timeout=20,
@@ -210,7 +211,7 @@ async def explain_plan(
     try:
         client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
         resp = await client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=ai_models.SMALL,
             messages=[{"role": "user", "content": prompt}],
             timeout=20,
         )

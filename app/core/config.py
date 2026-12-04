@@ -292,6 +292,17 @@ class Settings(BaseSettings):
     VIDEO_GENERATION_BILLING_MODE: str = "off"
     # Credits for an ad's images by style: off | shadow | on (see jane_ads/ad_image_billing.py).
     AD_IMAGE_BILLING_MODE: str = "shadow"
+    # Which model each tier of job uses (see app/core/ai_models.py). Change with an env/SSM value,
+    # no deploy. gpt-6-luna is OpenAI's named replacement for gpt-4o, gpt-4o-mini and gpt-4.1
+    # (retired 14 Jan 2027); gpt-6.2-sol replaces gpt-5 (retired 11 Dec 2026).
+    AI_MODEL_SMALL: str = "gpt-6-luna"
+    AI_MODEL_WRITER: str = "gpt-6-luna"
+    AI_MODEL_DEEP: str = "gpt-6.2-sol"
+    # Image models (gpt-image-2 retires 10 Feb 2027). Edits that must keep a product photo or logo
+    # exactly as given use Sunburst, OpenAI's precise editor; fresh images use Flare, same price
+    # and quality on our tests but 2-3x faster.
+    AI_IMAGE_MODEL_EDIT: str = "gpt-image-2.6-sunburst"
+    AI_IMAGE_MODEL_GENERATE: str = "gpt-image-2.6-flare"
     # Jane's inbox models (no deploy needed to change them: set the env/SSM value). Labels are a
     # cheap call; replies are what customers read, so they get the smarter model, and a reply the
     # first model isn't sure of gets one more try on the escalation model before a person is asked.

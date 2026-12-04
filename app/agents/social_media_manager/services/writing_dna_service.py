@@ -6,6 +6,7 @@ Generates a persistent writing voice profile from a 16-question quiz,
 optional writing sample analysis, and aspirational writer lookup.
 The output is a 200-400 word directive prompt injected into every blog generation call.
 """
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import json
@@ -510,7 +511,7 @@ class WritingDNAService:
 
         try:
             response = await _client.chat.completions.create(
-                model="gpt-4o-mini",
+                model=ai_models.SMALL,
                 messages=[
                     {"role": "system", "content": prompt},
                     {"role": "user", "content": sample_text[:2000]},
@@ -557,7 +558,7 @@ class WritingDNAService:
 
         try:
             response = await _client.chat.completions.create(
-                model="gpt-4o-mini",
+                model=ai_models.SMALL,
                 messages=[{"role": "user", "content": prompt}],
                 max_tokens=400,
                 temperature=0.3,
@@ -765,7 +766,7 @@ class WritingDNAService:
 
         try:
             response = await _client.chat.completions.create(
-                model="gpt-4o-mini",
+                model=ai_models.SMALL,
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {
