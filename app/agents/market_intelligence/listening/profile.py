@@ -8,6 +8,7 @@ kind of business works without code changes. The brand's own name and
 competitors are private terms — never shared with other businesses.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 import hashlib
 import json
@@ -90,7 +91,7 @@ including the problem it solves. No brand names. excluded: other meanings to exc
 
 async def _define_category(facts_text: str) -> Optional[_NewCategory]:
     try:
-        req = AIService.build_ai_model(model="gpt-4o-mini", temperature=0, messages=[
+        req = AIService.build_ai_model(model=ai_models.SMALL, temperature=0, messages=[
             {"role": "system", "content": DEFINE_PROMPT},
             {"role": "user", "content": f"Business facts:\n{facts_text}"}])
         completion = await AIService.structured_chat_completion(req, response_model=_NewCategory)
@@ -109,7 +110,7 @@ async def _map(db, facts: dict) -> tuple[list[str], Optional[str]]:
     facts_text = "\n".join(f"{k}: {v}" for k, v in facts.items() if v and k not in ("brand_voice",))
     country = _country_from_text(facts.get("customer_location", ""))
     try:
-        req = AIService.build_ai_model(model="gpt-4o-mini", temperature=0, messages=[
+        req = AIService.build_ai_model(model=ai_models.SMALL, temperature=0, messages=[
             {"role": "system", "content": MAP_PROMPT},
             {"role": "user", "content": f"Categories:\n{listing}\n\nBusiness facts:\n{facts_text}"}])
         completion = await AIService.structured_chat_completion(req, response_model=_MapLLM)

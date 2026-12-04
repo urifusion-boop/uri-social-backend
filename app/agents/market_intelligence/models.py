@@ -14,6 +14,7 @@ slot in without a schema change. Confidence/relevance scoring follows PRD §12's
 5-component 0-2-point rubric; adapters follow PRD §17's contract.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from datetime import datetime
 from enum import Enum
@@ -227,7 +228,7 @@ class Classification(BaseModel):
     obstacle: Optional[str] = None
     current_alternative: Optional[str] = None
 
-    model_name: str = "gpt-4o-mini"
+    model_name: str = ai_models.SMALL
     prompt_version: str = "mi-classify-v1"
     classified_at: datetime = Field(default_factory=datetime.utcnow)
 

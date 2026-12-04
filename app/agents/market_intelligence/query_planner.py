@@ -19,6 +19,7 @@ so each "keep updating" run searches a little more sharply than the last,
 without the owner editing keywords.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 import re
 from datetime import datetime
@@ -29,7 +30,7 @@ from pydantic import BaseModel, Field
 from app.services.AIService import AIService
 
 PLAN_VERSION = "mi-plan-v1"
-MODEL_NAME = "gpt-4o-mini"
+MODEL_NAME = ai_models.SMALL
 
 MAX_TERMS_PER_GROUP = 12
 MAX_GROUPS = 6

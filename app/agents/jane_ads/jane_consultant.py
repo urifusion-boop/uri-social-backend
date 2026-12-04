@@ -15,6 +15,7 @@ summary) keep working completely unchanged — only the geo section in router.py
 new strategic fields (geo_mode/geo_areas) when the consultant has populated them.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import json
@@ -479,7 +480,7 @@ async def consult(message: str, business_name: str = "", category: str = "",
         # even once budget and area were both already established); gpt-4o handles the
         # long, nuanced system prompt far more coherently.
         resp = await client.chat.completions.create(
-            model="gpt-4o",
+            model=ai_models.WRITER,
             response_format={"type": "json_object"},
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},

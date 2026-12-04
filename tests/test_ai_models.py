@@ -1,0 +1,105 @@
+"""The model tiers and the adapter that keeps every OpenAI call valid after the 2026-27 retirements."""
+import asyncio
+import subprocess
+
+import pytest
+
+from app.core import ai_models
+
+
+def test_retired_names_map_to_current_tiers():
+    assert ai_models.current("gpt-4o-mini") == ai_models.SMALL
+    assert ai_models.current("gpt-4o") == ai_models.WRITER
+    assert ai_models.current("gpt-4.1") == ai_models.WRITER
+    assert ai_models.current("gpt-5") == ai_models.DEEP
+    # Models that are not retiring are left alone.
+    for name in ("gpt-5.4", "gpt-5.5", "gpt-5.6-luna", "gpt-image-2", "whisper-1", "text-embedding-3-small"):
+        assert ai_models.current(name) == name
+
+
+def test_defaults_are_openais_named_replacements():
+    assert ai_models.SMALL == "gpt-6-luna"
+    assert ai_models.WRITER == "gpt-6-luna"
+    assert ai_models.DEEP == "gpt-6.2-sol"
+
+
+def test_old_style_call_is_rewritten_for_luna():
+    out = ai_models.adapt_chat({"model": "gpt-4o-mini", "temperature": 0.4, "max_tokens": 300,
+                                "presence_penalty": 0.2, "frequency_penalty": 0.1, "stop": ["\n"], "top_p": 0.9,
+                                "messages": []})
+    assert out == {"model": "gpt-6-luna", "reasoning_effort": "none", "max_completion_tokens": 556, "messages": []}
+
+
+def test_sol_gets_low_effort_and_reasoning_headroom():
+    out = ai_models.adapt_chat({"model": "gpt-5", "max_tokens": 100, "messages": []})
+    assert out["model"] == "gpt-6.2-sol"
+    assert out["reasoning_effort"] == "low"
+    assert out["max_completion_tokens"] == 1700
+
+
+def test_explicit_settings_are_kept():
+    out = ai_models.adapt_chat({"model": "gpt-6-luna", "reasoning_effort": "low", "max_completion_tokens": 900,
+                                "temperature": 1, "messages": []})
+    assert out == {"model": "gpt-6-luna", "reasoning_effort": "low", "max_completion_tokens": 900,
+                   "temperature": 1, "messages": []}
+
+
+def test_empty_max_tokens_is_dropped_not_sent():
+    out = ai_models.adapt_chat({"model": "gpt-4o-mini", "max_tokens": None, "temperature": 0, "messages": []})
+    assert "max_tokens" not in out and "max_completion_tokens" not in out and "temperature" not in out
+
+
+def test_adapting_twice_changes_nothing():
+    once = ai_models.adapt_chat({"model": "gpt-4o", "temperature": 0.7, "max_tokens": 50, "messages": []})
+    assert ai_models.adapt_chat(dict(once)) == once
+
+
+def test_other_models_untouched():
+    args = {"model": "gpt-5.4", "temperature": 0.3, "max_completion_tokens": 400, "messages": []}
+    assert ai_models.adapt_chat(dict(args)) == args
+
+
+def test_responses_api_drops_temperature_for_gpt6():
+    out = ai_models.adapt_responses({"model": "gpt-4o", "temperature": 0.2, "input": "x"})
+    assert out == {"model": "gpt-6-luna", "input": "x"}
+
+
+def test_install_rewrites_real_sdk_calls():
+    """After install(), the SDK's own create() receives the adapted arguments (sync and async)."""
+    import openai
+    
+    ai_models.install()
+    ai_models.install()  # idempotent
+    seen = []
+
+    def fake_post(path, *, body=None, **kw):
+        seen.append(body)
+        raise RuntimeError("stop")
+
+    async def fake_apost(path, *, body=None, **kw):
+        seen.append(body)
+        raise RuntimeError("stop")
+
+    sync = openai.OpenAI(api_key="x")
+    sync.chat.completions._post = fake_post
+    with pytest.raises(RuntimeError):
+        sync.chat.completions.create(model="gpt-4o-mini", temperature=0.5, max_tokens=10,
+                                     messages=[{"role": "user", "content": "hi"}])
+    client = openai.AsyncOpenAI(api_key="x")
+    client.chat.completions._post = fake_apost
+    with pytest.raises(RuntimeError):
+        asyncio.run(client.chat.completions.create(model="gpt-4o", temperature=0.5,
+                                                   messages=[{"role": "user", "content": "hi"}]))
+    assert seen[0]["model"] == "gpt-6-luna" and "temperature" not in seen[0]
+    assert seen[0]["max_completion_tokens"] == 266 and "max_tokens" not in seen[0]
+    assert seen[1]["model"] == "gpt-6-luna" and seen[1]["reasoning_effort"] == "none"
+
+
+def test_no_retired_model_names_left_in_code():
+    """Retired names may appear only in the replacement table, price tables and comments."""
+    out = subprocess.run(["git", "grep", "-nE", r"[\"'](gpt-4o|gpt-4o-mini|gpt-4\.1|gpt-5)[\"']", "--", "app/*.py"],
+                         capture_output=True, text=True).stdout
+    allowed = ("app/core/ai_models.py", "app/agents/inbox/onebox.py", "app/agents/inbox/evals/runner.py",
+               "app/agents/inbox/llm.py", "content_generation_service.py")
+    left = [line for line in out.splitlines() if not any(a in line.split(':', 1)[0] for a in allowed)]
+    assert left == []

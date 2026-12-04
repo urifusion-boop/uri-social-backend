@@ -14,6 +14,7 @@ Connection flow:
   3. User authorises → LinkedIn redirects to GET /linkedin/callback?code=...&state=...
   4. Backend stores tokens, redirects browser to frontend with ?connected=true&platform=linkedin
 """
+from app.core import ai_models
 
 import secrets
 import urllib.parse
@@ -442,7 +443,7 @@ async def _send_linkedin_daily_push(db: AsyncIOMotorDatabase) -> dict:
                     ),
                 )
             ]
-            request = ChatModel(model="gpt-4o-mini", messages=messages, temperature=0.9)
+            request = ChatModel(model=ai_models.SMALL, messages=messages, temperature=0.9)
             result = await AIService.chat_completion(request)
 
             if isinstance(result, dict) and result.get("error"):
