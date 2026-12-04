@@ -1,21 +1,15 @@
 """
-V3 Toggle Endpoint - Production Integration
-Adds V3 support to existing content generation with frontend toggle.
-
-This modifies the production flow to check brand_profile.use_v3_prompts flag
-and route to V3 system if enabled.
+V3 Toggle Endpoint
+Turns the V3 prompt system on or off for a user (brand_profiles.use_v3_prompts)
+and reports its current state.
 """
 
 from fastapi import APIRouter, Depends, HTTPException
-from motor.motor_asyncio import AsyncIOMotorDatabase
-from typing import Optional
 from datetime import datetime
 
 from app.database import get_db
 from app.dependencies import get_current_user
 from app.domain.responses.uri_response import UriResponse
-from app.agents.social_media_manager.services.image_content_service import ImageContentService
-from app.agents.social_media_manager.services.v3_image_content_service import V3ImageContentService
 from app.services.PostHogService import track_event
 
 
@@ -106,85 +100,3 @@ async def get_v3_status(
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to get V3 status: {str(e)}")
-
-
-# ========== HELPER FUNCTION FOR MAIN ROUTER ==========
-
-async def generate_image_with_v3_check(
-    seed_content: str,
-    brand_context: dict,
-    platform: str,
-    reference_image: Optional[str],
-    user_id: str,
-    db,
-) -> dict:
-    """
-    Helper function to check use_v3_prompts flag and route to appropriate service.
-
-    This should be called from the main content generation router.
-
-    Args:
-        seed_content: User's content/request
-        brand_context: Brand profile dict
-        platform: Target platform
-        reference_image: Product image URL (optional)
-        user_id: User ID
-        db: Database connection
-
-    Returns:
-        Image generation result from V2 or V3 service
-    """
-    # Check if user has V3 enabled
-    use_v3 = brand_context.get("use_v3_prompts", False)
-
-    if use_v3:
-        print(f"[V3 ROUTING] User {user_id} has V3 enabled - using V3 service")
-
-        # Track usage
-        track_event(user_id, "v3_generation_production", {
-            "platform": platform,
-            "has_reference": bool(reference_image),
-        })
-
-        # Use V3 service
-        result = await V3ImageContentService.generate_image_for_draft_v3(
-            seed_content=seed_content,
-            brand_context=brand_context,
-            platform=platform,
-            reference_image=reference_image,
-            user_id=user_id,
-        )
-
-        # Extract image URL from V3 response format
-        if result.get("status"):
-            response_data = result.get("responseData", {})
-            return {
-                "image_url": response_data.get("image_url"),
-                "prompt_used": response_data.get("v3_metadata", {}).get("prompt"),
-                "v3_metadata": response_data.get("v3_metadata"),
-                "system_used": "v3",
-            }
-        else:
-            raise Exception(result.get("responseMessage", "V3 generation failed"))
-
-    else:
-        print(f"[V3 ROUTING] User {user_id} using V2 (production) service")
-
-        # Use V2 (production) service
-        result = await ImageContentService.generate_image_for_draft(
-            seed_content=seed_content,
-            brand_context=brand_context,
-            platform=platform,
-            reference_image=reference_image,
-        )
-
-        # Extract image URL from V2 response format
-        if result.get("status"):
-            response_data = result.get("responseData", {})
-            return {
-                "image_url": response_data.get("image_url"),
-                "prompt_used": response_data.get("prompt_used"),
-                "system_used": "v2",
-            }
-        else:
-            raise Exception(result.get("responseMessage", "V2 generation failed"))
