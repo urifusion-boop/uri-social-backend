@@ -21,7 +21,9 @@ from typing import Optional
 RE_EMAIL_COOLDOWN_MINUTES = 60  # don't re-email on every failed call during a sustained outage
 
 
-async def raise_alert(db, kind: str, title: str, detail: str, now: Optional[datetime] = None) -> None:
+async def raise_alert(db, kind: str, title: str, detail: str, now: Optional[datetime] = None,
+                      email: bool = True) -> None:
+    """email=False: dashboard only, for callers that send their own fuller email."""
     now = now or datetime.utcnow()
     existing = await db["platform_alerts"].find_one({"kind": kind})
     await db["platform_alerts"].update_one(
@@ -41,7 +43,7 @@ async def raise_alert(db, kind: str, title: str, detail: str, now: Optional[date
         or not last_emailed
         or (now - last_emailed) >= timedelta(minutes=RE_EMAIL_COOLDOWN_MINUTES)
     )
-    if should_email:
+    if email and should_email:
         occurrences = ((existing or {}).get("occurrences") or 0) + 1
         first_seen = (existing or {}).get("first_seen") or now
         await _email_admins(title, detail, occurrences, first_seen)
