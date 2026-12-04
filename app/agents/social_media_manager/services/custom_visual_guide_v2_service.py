@@ -910,7 +910,6 @@ Do NOT style it as a button or banner."""
                 prompt=final_prompt,
                 size=f"{image_width}x{image_height}",
                 reference_image=reference_image_url,  # ← ACTUAL reference image for style
-                image_model="openai/gpt-image-2",
             )
 
             if not image_response.get('success'):
