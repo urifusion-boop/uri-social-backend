@@ -436,3 +436,31 @@ def test_products_copied_as_shouted_headings_read_normally_and_names_are_kept():
     raw = {"key_products_services": {"value": ["SHOW UP CONSISTENTLY", "IBM", "Web design"], "basis": "stated"}}
     out = extractor.clean(raw, {"url": "https://x.com", "text": "", "pages": []})
     assert out["key_products_services"]["value"] == ["Show up consistently", "IBM", "Web design"]
+
+
+def test_a_connection_failure_logs_its_real_cause(capsys, monkeypatch):
+    import asyncio
+    import httpx
+    from app.agents.brand_intel import safe_fetch as sf
+
+    async def public(host):
+        return "93.184.216.34"
+
+    class Boom(httpx.AsyncClient):
+        async def send(self, *a, **k):
+            try:
+                raise ssl_error("certificate verify failed")
+            except Exception as inner:
+                raise httpx.ConnectError("tls handshake failed") from inner
+
+    class ssl_error(Exception):
+        pass
+
+    monkeypatch.setattr(sf, "resolve_public", public)
+    try:
+        asyncio.get_event_loop().run_until_complete(sf.fetch("https://example.com", client=Boom()))
+    except sf.FetchError as e:
+        assert e.code == "connect"
+    out = capsys.readouterr().out
+    assert "[safe_fetch] example.com (93.184.216.34) failed: ConnectError: tls handshake failed" in out
+    assert "certificate verify failed" in out

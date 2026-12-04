@@ -112,6 +112,14 @@ async def resolve_public(host: str) -> str:
     return addrs[0]
 
 
+def _log_failure(host: str, ip: str, error: BaseException) -> None:
+    cause = error.__cause__ or error.__context__
+    detail = f"{type(error).__name__}: {str(error)[:200]}"
+    if cause is not None:
+        detail += f" <- {type(cause).__name__}: {str(cause)[:200]}"
+    print(f"[safe_fetch] {host} ({ip}) failed: {detail}", flush=True)
+
+
 async def fetch(url: str, *, accept: tuple[str, ...] = ("text/html", "application/xhtml"),
                 client: Optional[httpx.AsyncClient] = None, max_bytes: int = MAX_BYTES) -> Page:
     """GET `url` under the rules above. Raises FetchError with an owner-readable reason."""
@@ -131,9 +139,13 @@ async def fetch(url: str, *, accept: tuple[str, ...] = ("text/html", "applicatio
             try:
                 req = client.build_request("GET", pinned, headers={"Host": parts.netloc}, extensions=extensions)
                 resp = await client.send(req, stream=True)
-            except httpx.TimeoutException:
+            except httpx.TimeoutException as e:
+                _log_failure(host, ip, e)
                 raise FetchError("Your website took too long to answer.", "timeout")
-            except httpx.HTTPError:
+            except httpx.HTTPError as e:
+                # The owner sees one plain sentence; the log keeps the real cause (DNS, refused,
+                # certificate, reset), which "couldn't connect" alone never told us.
+                _log_failure(host, ip, e)
                 raise FetchError("We couldn't connect to your website.", "connect")
             try:
                 if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
