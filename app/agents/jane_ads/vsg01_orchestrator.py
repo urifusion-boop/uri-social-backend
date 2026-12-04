@@ -98,6 +98,7 @@ itself failing. Never raises; `select_and_render_vsg01_creative` returns None
 on any of these, exactly like `generate_ad_image` already does.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import asyncio
@@ -596,7 +597,7 @@ async def _call_content_model(prompt: str) -> Optional[dict]:
         import openai
         client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
         resp = await client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=ai_models.SMALL,
             response_format={"type": "json_object"},
             messages=[{"role": "user", "content": prompt}],
             timeout=15,
@@ -1952,7 +1953,7 @@ async def _locate_reveal_region(photo_url: str, zone_width: int, zone_height: in
                     {"type": "text", "text": prompt},
                 ],
             }],
-            model="gpt-4o-mini",
+            model=ai_models.SMALL,
             temperature=0,
             max_tokens=150,
         )

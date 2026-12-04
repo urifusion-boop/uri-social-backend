@@ -11,6 +11,7 @@ The mapping from parsed fields → CampaignRequest is pure and unit-tested; the 
 itself is live (non-deterministic) and degrades gracefully to "ask for more".
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import json
@@ -119,7 +120,7 @@ async def parse_message(message: str, business_name: str = "", category: str = "
     try:
         client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
         resp = await client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=ai_models.SMALL,
             response_format={"type": "json_object"},
             messages=[{"role": "user", "content": prompt}],
             timeout=15,

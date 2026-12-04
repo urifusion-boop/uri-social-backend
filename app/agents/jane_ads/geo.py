@@ -18,6 +18,7 @@ Pure orchestration + injectable providers → the static providers make it fully
 unit-testable now; the LLM proposer and Google geocoder are the production impls.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import json
@@ -153,7 +154,7 @@ class LLMPinProposer(PinProposer):
         try:
             client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
             resp = await client.chat.completions.create(
-                model="gpt-4o-mini",
+                model=ai_models.SMALL,
                 response_format={"type": "json_object"},
                 messages=[{"role": "user", "content": prompt}],
                 timeout=15,

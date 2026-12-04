@@ -9,6 +9,7 @@ created. Never used to auto-create a topic; the frontend shows these as
 editable chips, matching "the owner reviews them before starting collection."
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from typing import Optional
 
@@ -17,7 +18,7 @@ from pydantic import BaseModel, Field
 from app.services.AIService import AIService
 
 PROMPT_VERSION = "mi-keywords-v1"
-MODEL_NAME = "gpt-4o-mini"
+MODEL_NAME = ai_models.SMALL
 
 
 class _KeywordLLMOutput(BaseModel):

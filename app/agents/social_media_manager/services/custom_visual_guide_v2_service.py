@@ -14,6 +14,7 @@ V2 Flow:
 2. Generation: Art director meta-prompt transforms style + brand + content
 3. GPT-Image-2 edit mode uses reference image + generated prompt
 """
+from app.core import ai_models
 
 from typing import Dict, Any, List, Optional
 import asyncio
@@ -321,7 +322,7 @@ Return only the JSON. No preamble, no explanation."""
             ai_response = await loop.run_in_executor(
                 None,
                 lambda: client.chat.completions.create(
-                    model="gpt-4o",
+                    model=ai_models.WRITER,
                     messages=[{
                         "role": "user",
                         "content": [

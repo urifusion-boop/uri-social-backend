@@ -6,6 +6,7 @@ data — per environment, without a deploy — and every change is visible in
 one place.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 import copy
 from typing import Any
@@ -52,7 +53,7 @@ DEFAULTS: dict[str, Any] = {
     },
     # Enrichment
     "enrich_batch_size": 15,
-    "enrich_model": "gpt-4o-mini",
+    "enrich_model": ai_models.SMALL,
     # Detection
     "detect": {
         "baseline_days": 28,
@@ -82,7 +83,7 @@ DEFAULTS: dict[str, Any] = {
         "max_signals_judged": 12,
         "max_cards_per_run": 4,
         "card_ttl_days": 7,
-        "model": "gpt-4o-mini",
+        "model": ai_models.SMALL,
         # PRD §9.2: "Evergreen content opportunities (recurring needs) are
         # ranked on their own track so they are not crowded out by trends."
         # recurring_need's momentum score is flat and low by design (it's
