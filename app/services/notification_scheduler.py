@@ -409,6 +409,17 @@ def _job_listening_retention():
     _run_async("listening_retention", _run)
 
 
+def _job_model_retirement_check():
+    """Monthly: check every AI model we call against OpenAI's and Google's retirement notices
+    and email the admins a report (app/model_watch)."""
+    async def _run():
+        from app.database import get_db
+        from app.model_watch import check
+        report = await check.run(get_db(), send_email=True)
+        print(f"🤖 AI model check: {report['needs_action']} need attention, {report['counts']}")
+    _run_async("model_retirement_check", _run)
+
+
 def _job_publish_scheduled_content():
     async def _run():
         from app.database import get_db
@@ -676,6 +687,14 @@ def start_notification_scheduler():
         _job_sweep_publish_jobs,
         CronTrigger(minute="*/10"),
         id="sweep_publish_jobs",
+        **_JOB_DEFAULTS,
+    )
+
+    # AI models: 1st of each month, 07:00 UTC — retirement check and report to the admins.
+    _scheduler.add_job(
+        _job_model_retirement_check,
+        CronTrigger(day=1, hour=7, minute=0),
+        id="model_retirement_check",
         **_JOB_DEFAULTS,
     )
 

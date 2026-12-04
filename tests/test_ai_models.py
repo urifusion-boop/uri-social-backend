@@ -100,6 +100,6 @@ def test_no_retired_model_names_left_in_code():
     out = subprocess.run(["git", "grep", "-nE", r"[\"'](gpt-4o|gpt-4o-mini|gpt-4\.1|gpt-5)[\"']", "--", "app/*.py"],
                          capture_output=True, text=True).stdout
     allowed = ("app/core/ai_models.py", "app/agents/inbox/onebox.py", "app/agents/inbox/evals/runner.py",
-               "app/agents/inbox/llm.py", "content_generation_service.py")
+               "app/agents/inbox/llm.py", "content_generation_service.py", "app/model_watch/")
     left = [line for line in out.splitlines() if not any(a in line.split(':', 1)[0] for a in allowed)]
     assert left == []
