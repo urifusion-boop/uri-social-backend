@@ -59,6 +59,25 @@ def _make_smtp_client() -> "aiosmtplib.SMTP":
     )
 
 
+
+async def _report_send_failure(to_email: str, error: Exception) -> None:
+    """Every email the platform sends (sign-ups, notifications, admin alerts) goes through this
+    service, so when sending itself breaks nothing else notices: on 2-4 Dec 2026 Gmail refused
+    our login and every email failed for days with no one told. This puts it on the Admin
+    dashboard (not by email; email is what's broken). Never breaks the caller."""
+    try:
+        from app.database import get_db
+        from app.services import platform_alerts
+        await platform_alerts.raise_alert(
+            get_db(), kind="email_sending_failed", title="Emails are not being sent",
+            detail=(f"Sending email failed (last to {to_email}: {str(error)[:200]}). Sign-up, notification "
+                    "and alert emails are not reaching anyone. Check the SMTP account and its app password "
+                    "(SMTP_USERNAME / SMTP_PASSWORD in SSM)."),
+            email=False,
+        )
+    except Exception as e:
+        print(f"[EmailService] could not raise the email-failure alert: {e}")
+
 class EmailService:
     """
     Async SMTP email delivery service.
@@ -137,6 +156,7 @@ class EmailService:
                     await asyncio.sleep(2 ** attempt)
 
         print(f"❌ Email send failed after {MAX_RETRIES} attempts to {to_email}: {last_error}")
+        await _report_send_failure(to_email, last_error)
         return False
 
     async def send_raw_email(
@@ -189,6 +209,7 @@ class EmailService:
                     await asyncio.sleep(2 ** attempt)
 
         print(f"❌ Raw email send failed after {MAX_RETRIES} attempts: {last_error}")
+        await _report_send_failure(to_email, last_error)
         return False
 
 

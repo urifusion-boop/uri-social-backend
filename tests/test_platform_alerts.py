@@ -143,3 +143,56 @@ def test_a_broken_email_send_does_not_block_recording_the_alert(monkeypatch):
     run(platform_alerts.raise_alert(db, "openai_insufficient_quota", "t", "d"))  # must not raise
     doc = run(db["platform_alerts"].find_one({"kind": "openai_insufficient_quota"}))
     assert doc["occurrences"] == 1
+
+
+def test_an_email_nobody_received_is_not_recorded_as_sent(monkeypatch):
+    """On 4 Dec 2026 Gmail refused every send, yet the alert said "emailed": the next
+    occurrence must try again, and the reason must be kept for the dashboard."""
+    db = fresh_db()
+
+    async def refused(*a, **kw):
+        return False
+    from app.services.EmailService import email_service
+    monkeypatch.setattr(email_service, "send_email", refused)
+
+    run(platform_alerts.raise_alert(db, "k", "T", "d"))
+    doc = run(db["platform_alerts"].find_one({"kind": "k"}))
+    assert doc["last_emailed_at"] is None and "send failed" in doc["last_email_error"]
+
+    calls = _email_spy(monkeypatch)
+    run(platform_alerts.raise_alert(db, "k", "T", "d"))
+    doc = run(db["platform_alerts"].find_one({"kind": "k"}))
+    assert calls and doc["last_emailed_at"] is not None and doc["last_email_error"] is None
+
+
+def test_two_workers_raising_at_once_send_one_email(monkeypatch):
+    db = fresh_db()
+    sent = []
+
+    async def slow_send(to_email, *a, **kw):
+        sent.append(to_email)
+        await asyncio.sleep(0.01)
+        return True
+    from app.services.EmailService import email_service
+    monkeypatch.setattr(email_service, "send_email", slow_send)
+
+    async def both():
+        await asyncio.gather(platform_alerts.raise_alert(db, "k", "T", "d"),
+                             platform_alerts.raise_alert(db, "k", "T", "d"))
+    run(both())
+    from app.core.config import settings
+    n = len([e for e in settings.PLATFORM_ALERT_EMAILS.split(",") if e.strip()])
+    assert len(sent) == n  # each admin once, not twice
+    assert run(db["platform_alerts"].find_one({"kind": "k"}))["occurrences"] == 2
+
+
+def test_email_sending_failure_shows_on_the_dashboard(monkeypatch):
+    """When email itself is broken, an admin sees it on the dashboard (it can't be emailed)."""
+    from app.services import EmailService as es
+
+    db = fresh_db()
+    monkeypatch.setattr("app.database.get_db", lambda: db)
+    run(es._report_send_failure("a@b.com", ConnectionError("Unexpected EOF received")))
+    doc = run(db["platform_alerts"].find_one({"kind": "email_sending_failed"}))
+    assert doc["title"] == "Emails are not being sent" and "Unexpected EOF" in doc["detail"]
+    assert doc.get("last_emailed_at") is None  # not emailed: email is what's broken
