@@ -112,7 +112,7 @@ def test_names_the_adapter_reroutes_are_reported_as_what_they_reach(monkeypatch)
 
 def test_other_services_are_in_the_inventory():
     usage = inventory.collect()
-    assert "jane-whatsapp-reply" in usage["gpt-4o-mini"]
+    assert "jane-whatsapp-reply" in usage["gpt-6-luna"]
     assert "shiplog-backend" in usage["whisper-1"]
 
 

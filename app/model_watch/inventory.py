@@ -36,22 +36,18 @@ NOT_MODELS = {
     "gpt-image-1-edit", "gpt-image-2-edit",  # image_content_service.py: which edit path produced an image
 }
 
-# Our other services. Update this list when one of them changes model (each line says where).
+# Our other services, as of their release branches (whatsapp-agent PRs #4 and #6, jane-whatsapp-reply
+# #2). Update this list whenever one of them changes model; each line says where the model is used.
 OTHER_SERVICES: dict[str, dict[str, str]] = {
     "whatsapp-agent": {
-        "gpt-4o-mini": "app/services (chat, flows, Jane intelligence)",
-        "gpt-4o": "app/services/image_content_service.py, AIService.py",
-        "gpt-5.5": "app/services (conversation model)",
-        "gpt-image-2": "app/services/image_content_service.py",
-        "gpt-image-1.5": "app/services/image_content_service.py (fallback)",
-        "gpt-image-1": "app/services/image_content_service.py (fallback)",
-        "dall-e-2": "app/services/image_content_service.py (fallback)",
-        "imagen-4.0-ultra-generate-001": "app/services/image_content_service.py (fallback)",
-        "text-embedding-3-small": "app/services (embeddings)",
-        "text-embedding-ada-002": "app/services (embeddings)",
+        "gpt-6-luna": "app/core/ai_models.py SMALL / WRITER tiers (chat, flows, Jane intelligence)",
+        "gpt-6.2-sol": "app/core/ai_models.py DEEP tier",
+        "gpt-5.5": "app/services/whatsapp_flow_service.py (Jane's conversation model)",
+        "gpt-image-2.6-sunburst": "app/core/ai_models.py IMAGE_EDIT (reference-image edits)",
+        "gpt-image-2.6-flare": "app/core/ai_models.py IMAGE_GENERATE (new images)",
     },
     "jane-whatsapp-reply": {
-        "gpt-4o-mini": "app/services/reply_engine.py",
+        "gpt-6-luna": "app/core/config.py REPLY_MODEL (app/services/reply_engine.py)",
     },
     "shiplog-backend": {
         "gpt-5.5": "src (AI features)",
