@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block content %}
+<div style="display:inline-flex; align-items:center; gap:8px; padding:6px 14px; border-radius:20px; font-size:12px; font-weight:700; {% if attention %}background:rgba(220,38,38,.08); color:#DC2626;{% else %}background:rgba(22,163,74,.08); color:#15803D;{% endif %} margin-bottom:16px;">
+  AI model check &middot; {{ checked_on }}
+</div>
+{% if attention %}
+<h1>{{ attention|length }} AI model{{ 's' if attention|length != 1 else '' }} need{{ 's' if attention|length == 1 else '' }} attention</h1>
+<p style="text-align:left;">These are switched off already, shut down within {{ warn_days }} days, or can't be found on the provider's list. Each needs its replacement put in before the date.</p>
+<table style="width:100%; border-collapse:collapse; font-size:13px; text-align:left; margin:16px 0;">
+  <tr style="color:#6B7280;">
+    <th style="padding:6px 8px; border-bottom:1px solid #E5E7EB;">Model</th>
+    <th style="padding:6px 8px; border-bottom:1px solid #E5E7EB;">Status</th>
+    <th style="padding:6px 8px; border-bottom:1px solid #E5E7EB;">Replace with</th>
+    <th style="padding:6px 8px; border-bottom:1px solid #E5E7EB;">Used in</th>
+  </tr>
+  {% for i in attention %}
+  <tr>
+    <td style="padding:8px; border-bottom:1px solid #F3F4F6; font-family:monospace;">{{ i.model }}</td>
+    <td style="padding:8px; border-bottom:1px solid #F3F4F6; color:{% if i.status == 'shut_down' %}#DC2626{% elif i.status == 'retiring_soon' %}#D97706{% else %}#6B7280{% endif %}; font-weight:600;">
+      {% if i.status == 'shut_down' %}Switched off {{ i.shutdown }}{% elif i.status == 'retiring_soon' %}Shuts down {{ i.shutdown }} ({{ i.days_left }} days){% else %}Not on provider list{% endif %}
+    </td>
+    <td style="padding:8px; border-bottom:1px solid #F3F4F6;">{{ i.replacement or '—' }}</td>
+    <td style="padding:8px; border-bottom:1px solid #F3F4F6; color:#6B7280;">{{ i.used_in.keys()|join(', ') }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% else %}
+<h1>All AI models are fine this month</h1>
+<p style="text-align:left;">None of the {{ total }} models we use is switched off or shuts down in the next {{ warn_days }} days.</p>
+{% endif %}
+{% if later %}
+<p style="text-align:left; font-size:13px; color:#6B7280;"><strong>Further out:</strong>
+{% for i in later %}{{ i.model }}{% if i.shutdown %} ({{ i.shutdown }}){% endif %}{{ ', ' if not loop.last }}{% endfor %}.</p>
+{% endif %}
+{% if source_errors %}
+<div style="background:rgba(217,119,6,.06); border:1px solid rgba(217,119,6,.2); border-radius:10px; padding:12px 16px; margin:16px 0; text-align:left; font-size:13px; color:#92400E;">
+  Some sources couldn't be read, so this report may be incomplete:<br>{% for e in source_errors %}{{ e }}<br>{% endfor %}
+</div>
+{% endif %}
+<p style="text-align:left; font-size:13px; color:#6B7280;">{{ ok_count }} of {{ total }} models are fine.</p>
+<a href="{{ app_url }}/workspace?tab=admin" class="cta">Open Admin → AI models →</a>
+{% endblock %}
