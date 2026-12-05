@@ -13,6 +13,7 @@ class ChatModel(BaseModel):
     messages: List[ChatMessage]
     temperature: float = 0.5
     max_tokens: Optional[int] = None
+    reasoning_effort: Optional[str] = None
 
 
 class EmbeddingModel(BaseModel):

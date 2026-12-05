@@ -118,3 +118,39 @@ def test_every_model_setting_used_in_code_exists():
             for name in re.findall(r"\bai_models\.([A-Za-z_]\w*)", f.read_text(encoding="utf-8")) if name != "py"}
     assert used, "no uses found: is the search looking in the right folder?"
     assert sorted(n for n in used if not hasattr(ai_models, n)) == []
+
+
+def test_no_gpt5x_model_names_left_in_code():
+    """gpt-5.4 / 5.4-mini / 5.5 / 5.6-luna were replaced by the GPT-6 tiers after the 2026-12-05
+    staging side-by-side test. Only price tables and the eval judge (kept for comparable scores) name them."""
+    out = subprocess.run(["git", "grep", "-nE", r"[\"']gpt-5\.[0-9][a-z0-9.-]*[\"']", "--", "app/*.py"],
+                         capture_output=True, text=True).stdout
+    allowed = ("app/core/ai_models.py", "app/agents/inbox/onebox.py", "app/agents/inbox/evals/runner.py",
+               "app/model_watch/")
+    left = [line for line in out.splitlines() if not any(a in line.split(':', 1)[0] for a in allowed)]
+    assert left == []
+
+
+def test_chat_completion_passes_reasoning_effort():
+    from app.domain.models.chat_model import ChatMessage, ChatModel
+    from app.services import AIService as svc
+
+    seen = {}
+
+    class Fake:
+        class chat:
+            class completions:
+                @staticmethod
+                def create(**kw):
+                    seen.update(kw)
+                    return "ok"
+
+    real = svc.client
+    svc.client = Fake
+    try:
+        req = ChatModel(model=ai_models.DEEP, messages=[ChatMessage(content="hi")], temperature=1,
+                        reasoning_effort=ai_models.RICH_EFFORT)
+        assert asyncio.run(svc.AIService.chat_completion(req)) == "ok"
+    finally:
+        svc.client = real
+    assert seen["reasoning_effort"] == "medium" and seen["model"] == "gpt-6.2-sol"

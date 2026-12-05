@@ -300,6 +300,7 @@ async def _send_x_daily_push(db: AsyncIOMotorDatabase) -> dict:
     from app.agents.social_media_manager.services.whatsapp_session_service import (
         WhatsAppSessionService,
     )
+    from app.core import ai_models
     from app.domain.models.chat_model import ChatMessage, ChatModel
     from app.services.AIService import AIService
 
@@ -335,7 +336,7 @@ async def _send_x_daily_push(db: AsyncIOMotorDatabase) -> dict:
                     ),
                 )
             ]
-            request = ChatModel(model="gpt-5.4-mini", messages=messages, temperature=0.9)
+            request = ChatModel(model=ai_models.SMALL, messages=messages, temperature=0.9)
             result = await AIService.chat_completion(request)
 
             if isinstance(result, dict) and result.get("error"):
