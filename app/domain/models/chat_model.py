@@ -17,8 +17,7 @@ class ChatModel(BaseModel):
 
 
 class EmbeddingModel(BaseModel):
-    model: str = "text-embedding-ada-002"
-    input: str
+    input: str  # AIService.create_embedding picks the embedding model itself
 
 
 class ImageModel(BaseModel):
