@@ -155,12 +155,14 @@ def model_llm(model: str, timeout: float = 40) -> Llm:
     The one chokepoint every inbox AI call goes through: it peeks at an error purely for the
     alert, then re-raises it unchanged so every caller sees the exception it always did."""
     async def _call(system: str, user: str) -> dict:
+        from app.core.config import settings
         from .llm import chat_json
         usage: list = []
         try:
             # A short customer-service answer should never become an essay: the cap keeps one
             # reply's cost bounded however the model is prompted.
             return await chat_json(model, system, user, max_output=onebox.DEFAULT_CONFIG["max_output_tokens"],
+                                   reasoning_effort=settings.INBOX_REASONING_EFFORT,
                                    timeout=timeout, usage_sink=usage)
         except Exception as e:
             if is_out_of_credit(e):
