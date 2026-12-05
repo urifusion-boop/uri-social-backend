@@ -139,3 +139,23 @@ def test_chat_completion_passes_reasoning_effort():
     finally:
         svc.client = real
     assert seen["reasoning_effort"] == "medium" and seen["model"] == "gpt-6.2-sol"
+
+
+def test_inbox_calls_use_the_configured_reasoning_effort():
+    import asyncio as _a
+    from app.agents.inbox import agent, llm
+    from app.core.config import settings
+
+    seen = {}
+
+    async def fake(model, system, user, **kw):
+        seen.update(kw)
+        return {}
+
+    real = llm.chat_json
+    llm.chat_json = fake
+    try:
+        _a.run(agent.model_llm("gpt-6-luna")("s", "u"))
+    finally:
+        llm.chat_json = real
+    assert settings.INBOX_REASONING_EFFORT == "medium" and seen["reasoning_effort"] == "medium"

@@ -304,6 +304,10 @@ class Settings(BaseSettings):
     INBOX_CLASSIFY_MODEL: str = "gpt-6-luna"
     INBOX_REPLY_MODEL: str = "gpt-6-luna"
     INBOX_ESCALATE_MODEL: str = "gpt-6.2-sol"
+    # Thinking effort for all three. Staging check 2026-12-05 (132 cases, 2 runs each): "medium"
+    # passed 95.1% vs 92.8% on "low" and 94.0% for the old gpt-5.6-luna/gpt-5.4, at about the same
+    # cost as "low" (~45% less than the old models).
+    INBOX_REASONING_EFFORT: str = "medium"
 
     # jane-whatsapp-reply — shared secret this backend presents (as
     # X-Internal-Service) when proxying support-team requests to jane's own
