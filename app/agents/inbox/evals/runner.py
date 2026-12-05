@@ -111,10 +111,12 @@ def role_llms(model_override: str, usage: list) -> dict:
     from ..agent import models
     from ..llm import chat_json
     from ..onebox import DEFAULT_CONFIG
+    from app.core.config import settings
 
     def one(model: str, timeout: float = 40):
         async def _llm(system: str, user: str) -> dict:
             return await chat_json(model, system, user, max_output=DEFAULT_CONFIG["max_output_tokens"],
+                                   reasoning_effort=settings.INBOX_REASONING_EFFORT,
                                    timeout=timeout, usage_sink=usage)
         _llm.model = model                  # type: ignore[attr-defined]
         return _llm
