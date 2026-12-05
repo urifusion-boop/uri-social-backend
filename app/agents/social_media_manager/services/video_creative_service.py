@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+from app.core import ai_models
 from app.database import get_db
 from app.services.AIService import client as openai_client
 from app.utils.s3_upload import upload_bytes
@@ -31,15 +32,9 @@ def _creative_storyboard_jobs_collection():
     return get_db()["creative_storyboard_jobs"]
 
 
-# Script + creative-direction writing for the "describe it" flow — a GPT text
-# model, not gpt-image-2 (that one only generates/edits images). gpt-5.4
-# matches the existing precedent for creative long-form text generation in
-# this codebase (see auto_content_service.py's content-seed writer); unlike
-# video_storyboard_service.py's Gemini Flash-Lite step (a grounded, "read
-# these real photos and extract structured scenes" task), this one is an
-# imaginative, from-a-brief task — a different shape that doesn't fit the
-# same cheap-extraction justification, so it stays on a full text model.
-SCRIPT_MODEL = "gpt-5.4"
+# Script + creative-direction writing for the "describe it" flow: an imaginative, from-a-brief task,
+# so it uses the DEEP text model (gpt-6.2-sol; replaced gpt-5.4 after the 2026-12-05 staging test).
+SCRIPT_MODEL = ai_models.DEEP
 
 _SYSTEM_PROMPT = """You are a creative director and scriptwriter for short-form social video ads.
 
@@ -335,14 +330,8 @@ class VideoCreativeService:
                         {"role": "user", "content": content},
                     ],
                     temperature=0.8,
-                    # gpt-5.4 rejects max_tokens outright — live-confirmed
-                    # 2026-10-02: "Unsupported parameter: 'max_tokens' is not
-                    # supported with this model. Use 'max_completion_tokens'
-                    # instead." The one other gpt-5.4 call site in this
-                    # codebase (auto_content_service.py) never hit this
-                    # because it never passes a token limit at all. Doubled
-                    # from 3000 — duration now goes up to 60s (12 scenes,
-                    # same scene-count increase as video_storyboard_service.py).
+                    # Reasoning models reject max_tokens; this cap also covers hidden reasoning.
+                    # 60s videos can have 12 scenes.
                     max_completion_tokens=6000,
                     response_format={"type": "json_object"},
                 ),

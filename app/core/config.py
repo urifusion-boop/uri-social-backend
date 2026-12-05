@@ -306,9 +306,9 @@ class Settings(BaseSettings):
     # Jane's inbox models (no deploy needed to change them: set the env/SSM value). Labels are a
     # cheap call; replies are what customers read, so they get the smarter model, and a reply the
     # first model isn't sure of gets one more try on the escalation model before a person is asked.
-    INBOX_CLASSIFY_MODEL: str = "gpt-5.6-luna"
-    INBOX_REPLY_MODEL: str = "gpt-5.6-luna"
-    INBOX_ESCALATE_MODEL: str = "gpt-5.4"
+    INBOX_CLASSIFY_MODEL: str = "gpt-6-luna"
+    INBOX_REPLY_MODEL: str = "gpt-6-luna"
+    INBOX_ESCALATE_MODEL: str = "gpt-6.2-sol"
 
     # jane-whatsapp-reply — shared secret this backend presents (as
     # X-Internal-Service) when proxying support-team requests to jane's own
