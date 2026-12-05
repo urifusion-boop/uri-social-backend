@@ -1803,7 +1803,7 @@ rich tonal range, no pure black or pure white."""
         font_prompt: str = "",
     ) -> Optional[str]:
         """
-        Use GPT-5.4 to select the most appropriate image type for the content,
+        Use the DEEP model (gpt-6.2-sol) to select the most appropriate image type for the content,
         then write a detailed flowing prompt for GPT-Image-2.
         style_fragment and font_prompt are injected as hard creative directives
         so they are reliably woven into the final image prompt.
@@ -2208,12 +2208,14 @@ rich tonal range, no pure black or pure white."""
             response = await loop.run_in_executor(
                 None,
                 lambda: ai_client.chat.completions.create(
-                    model="gpt-5.4",
+                    model=ai_models.DEEP,
+                    reasoning_effort=ai_models.RICH_EFFORT,
                     messages=[
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_message_content}
                     ],
-                    max_completion_tokens=1600,
+                    # Covers the hidden reasoning too; the brief itself is ~300 words.
+                    max_completion_tokens=4000,
                     temperature=0.85
                 )
             )
