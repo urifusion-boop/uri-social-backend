@@ -108,6 +108,8 @@ class AIService:
             )
             if request.max_tokens:
                 kwargs["max_tokens"] = request.max_tokens
+            if getattr(request, "reasoning_effort", None):
+                kwargs["reasoning_effort"] = request.reasoning_effort
             completion = await loop.run_in_executor(
                 None,
                 lambda: client.chat.completions.create(**kwargs),

@@ -26,6 +26,12 @@ SMALL: str = settings.AI_MODEL_SMALL
 WRITER: str = settings.AI_MODEL_WRITER
 DEEP: str = settings.AI_MODEL_DEEP
 
+# Reasoning effort for the GPT-6 calls that replaced gpt-5.5 / gpt-5.4 on writing where quality shows
+# (Jane on WhatsApp, image briefs, reading a website, competitor search, ad analysis). In the staging
+# side-by-side test on 2026-12-05, gpt-6.2-sol on "low" lost to gpt-5.5 on WhatsApp replies and image
+# briefs; on "medium" it won, and still cost 70-80% less.
+RICH_EFFORT: str = "medium"
+
 # Retired (or retiring) name -> the model that takes its place.
 RETIRED: dict[str, str] = {
     "gpt-4o-mini": SMALL, "gpt-4o-mini-2024-07-18": SMALL,

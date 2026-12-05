@@ -5,6 +5,7 @@ from typing import List, Optional, Dict, Any
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
+from app.core import ai_models
 from app.services.AIService import AIService
 from .content_generation_service import ContentGenerationService
 from .image_content_service import ImageContentService
@@ -423,7 +424,7 @@ class AutoContentService:
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
-                model="gpt-5.4",
+                model=ai_models.DEEP,
                 temperature=0.6,
             )
             ai_response = await AIService.chat_completion(ai_request)
