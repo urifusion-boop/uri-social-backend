@@ -36,13 +36,12 @@ NOT_MODELS = {
     "gpt-image-1-edit", "gpt-image-2-edit",  # image_content_service.py: which edit path produced an image
 }
 
-# Our other services, as of their release branches (whatsapp-agent PRs #4 and #6, jane-whatsapp-reply
+# Our other services, as of their release branches (whatsapp-agent PRs #4, #6 and the gpt-6 move, jane-whatsapp-reply
 # #2). Update this list whenever one of them changes model; each line says where the model is used.
 OTHER_SERVICES: dict[str, dict[str, str]] = {
     "whatsapp-agent": {
         "gpt-6-luna": "app/core/ai_models.py SMALL / WRITER tiers (chat, flows, Jane intelligence)",
-        "gpt-6.2-sol": "app/core/ai_models.py DEEP tier",
-        "gpt-5.5": "app/services/whatsapp_flow_service.py (Jane's conversation model)",
+        "gpt-6.2-sol": "app/core/ai_models.py DEEP tier (incl. Jane's conversation model, medium effort)",
         "gpt-image-2.6-sunburst": "app/core/ai_models.py IMAGE_EDIT (reference-image edits)",
         "gpt-image-2.6-flare": "app/core/ai_models.py IMAGE_GENERATE (new images)",
     },
