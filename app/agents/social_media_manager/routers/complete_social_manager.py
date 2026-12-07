@@ -3,6 +3,8 @@ from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import asyncio
+import functools
+import os
 import json
 import re
 import subprocess
@@ -7009,6 +7011,33 @@ async def _resolve_carousel_shared_context(
     return resolved
 
 
+# How many image generations one worker process runs at the same time.
+# Each one decodes the customer's product photos, runs the product-
+# preservation pipeline and holds the model's full-size output in memory.
+# A 3-slide carousel posted to two platforms starts six at once; on prod's
+# 2 GB task (4 uvicorn workers, ~73% used at idle) that pushed a worker over
+# the memory limit and the OS killed it (5 times in the week to 7 Dec 2026,
+# each one seconds after several image jobs started). The jobs live inside
+# that worker, so they died with it and their drafts showed "Generating
+# image..." forever. Queuing the extra jobs costs a little wall-clock time;
+# the drafts stuck by a crash are recovered by sweep_stuck_images in
+# notification_scheduler.py.
+_IMAGE_GEN_MAX_CONCURRENT = int(os.getenv("IMAGE_GEN_MAX_CONCURRENT", "2"))
+_image_gen_semaphore: Optional[asyncio.Semaphore] = None
+
+
+def _limit_image_generation(fn):
+    @functools.wraps(fn)
+    async def _wrapped(*args, **kwargs):
+        global _image_gen_semaphore
+        if _image_gen_semaphore is None:
+            _image_gen_semaphore = asyncio.Semaphore(max(1, _IMAGE_GEN_MAX_CONCURRENT))
+        async with _image_gen_semaphore:
+            return await fn(*args, **kwargs)
+    return _wrapped
+
+
+@_limit_image_generation
 async def _generate_image_bg(
     draft_id: str,
     platform: str,

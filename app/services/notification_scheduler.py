@@ -125,6 +125,18 @@ def _job_sweep_publish_jobs():
     _run_async("sweep_publish_jobs", _run)
 
 
+def _job_sweep_stuck_images():
+    """Images lost when their worker died (or the task was replaced mid-generation) are marked
+    failed, so the customer can regenerate instead of watching "Generating image..." forever."""
+    async def _run():
+        from app.database import get_db
+        from app.agents.social_media_manager.services.stuck_image_sweeper import mark_stuck_images
+        result = await mark_stuck_images(get_db())
+        if result["drafts"]:
+            print(f"🧹 sweep_stuck_images: marked {result['drafts']} draft(s) / {result['slides']} slide(s) as failed")
+    _run_async("sweep_stuck_images", _run)
+
+
 def _job_weekly_reports():
     _brand_alert_job("brand_weekly_reports", "run_weekly_reports")
 
@@ -687,6 +699,14 @@ def start_notification_scheduler():
         _job_sweep_publish_jobs,
         CronTrigger(minute="*/10"),
         id="sweep_publish_jobs",
+        **_JOB_DEFAULTS,
+    )
+
+    # Fail image generations lost to a worker restart, so drafts don't show "Generating image..." forever.
+    _scheduler.add_job(
+        _job_sweep_stuck_images,
+        CronTrigger(minute="*/5"),
+        id="sweep_stuck_images",
         **_JOB_DEFAULTS,
     )
 
