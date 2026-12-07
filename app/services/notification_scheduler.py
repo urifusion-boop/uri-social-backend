@@ -130,10 +130,17 @@ def _job_sweep_stuck_images():
     failed, so the customer can regenerate instead of watching "Generating image..." forever."""
     async def _run():
         from app.database import get_db
-        from app.agents.social_media_manager.services.stuck_image_sweeper import mark_stuck_images
-        result = await mark_stuck_images(get_db())
+        from app.agents.social_media_manager.services.stuck_image_sweeper import (
+            mark_stuck_images, refund_failed_images,
+        )
+        db = get_db()
+        result = await mark_stuck_images(db)
         if result["drafts"]:
             print(f"🧹 sweep_stuck_images: marked {result['drafts']} draft(s) / {result['slides']} slide(s) as failed")
+        # Then give back the credits for every failed image (whatever made it fail).
+        refunds = await refund_failed_images(db)
+        if refunds["credits"]:
+            print(f"💸 sweep_stuck_images: refunded {refunds['credits']} credit(s) across {refunds['requests']} request(s) for failed images")
     _run_async("sweep_stuck_images", _run)
 
 

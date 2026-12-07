@@ -85,3 +85,131 @@ async def mark_stuck_images(db, now: Optional[datetime] = None) -> Dict[str, int
             if getattr(result, "modified_count", 0):
                 drafts_marked += 1
     return {"drafts": drafts_marked, "slides": slides_marked}
+
+
+# --------------------------------------------------------------------------
+# Refunds for images that never arrived
+# --------------------------------------------------------------------------
+# Credits are taken when a request's text is generated, before its images
+# exist. Any image that later fails (a model error, a refusal, a timeout, or a
+# worker dying, all of which end with image_failed=True, the last via
+# mark_stuck_images above) gets its credit back here, in one place, whatever
+# the cause.
+#
+# What one credit buys (the rule generate_content charges by):
+#   carousel: one credit per slide, shared by every platform it was made for, so
+#             slide N is refunded if it failed on any platform (the carousel
+#             can't be posted complete);
+#   anything else: one credit for the whole request, refunded if any
+#             platform's image failed.
+# Never more than the request was charged, and never twice: each refunded unit
+# is claimed first in image_refund_claims (unique _id), so overlapping runs or
+# workers can't both pay it.
+
+_REFUND_CLAIMS = "image_refund_claims"
+
+
+def _failed_units(drafts: List[Dict[str, Any]]) -> List[str]:
+    """The charged units of one request whose image never arrived, in order."""
+    if any(d.get("post_type") == "carousel" for d in drafts):
+        failed = set()
+        for d in drafts:
+            for i, s in enumerate(d.get("slides") or []):
+                if isinstance(s, dict) and s.get("image_failed") and not s.get("image_url"):
+                    failed.add(i)
+            # Draft-level failure with no slide images at all means every slide failed.
+            if d.get("image_failed") and not any((s or {}).get("image_url") for s in d.get("slides") or []):
+                failed.update(range(len(d.get("slides") or [])))
+        return [f"slide-{i}" for i in sorted(failed)]
+    if any(d.get("image_failed") and not d.get("image_url") for d in drafts):
+        return ["post"]
+    return []
+
+
+async def _charged_wallet(db, user_id: str, deductions: List[Dict[str, Any]]) -> str:
+    """Which wallet paid. Recorded on the charge since 7 Dec 2026; for older charges,
+    a trial that was still running when the charge happened means the trial wallet."""
+    for d in deductions:
+        if d.get("wallet") in ("trial", "paid"):
+            return d["wallet"]
+    trial = await db["user_trials"].find_one({"user_id": user_id}, {"trial_end_date": 1, "trial_start_date": 1})
+    charged_at = min((d.get("created_at") for d in deductions if d.get("created_at")), default=None)
+    end = (trial or {}).get("trial_end_date")
+    if trial and charged_at and end and isinstance(end, datetime) and charged_at <= end:
+        return "trial"
+    return "paid"
+
+
+async def refund_failed_images(db, now: Optional[datetime] = None, credit_service=None, trial_service=None) -> Dict[str, int]:
+    """Give back the credits for failed images. Returns counts for logging."""
+    if credit_service is None:
+        from app.services.CreditService import credit_service
+    if trial_service is None:
+        from app.services.TrialService import trial_service
+    now = now or datetime.utcnow()
+    oldest = now - timedelta(days=LOOKBACK_DAYS)
+    query = {
+        "request_id": {"$exists": True, "$ne": None},
+        "$and": [
+            {"$or": [{"image_failed": True}, {"slides.image_failed": True}]},
+            {"$or": [{"created_at": {"$gte": oldest}}, {"created_at": {"$gte": oldest.isoformat()}}]},
+        ],
+    }
+    request_ids = sorted({d["request_id"] async for d in db["content_drafts"].find(query, {"_id": 0, "request_id": 1})})
+
+    refunded = 0
+    requests = 0
+    for request_id in request_ids:
+        drafts = [d async for d in db["content_drafts"].find(
+            {"request_id": request_id},
+            {"_id": 0, "post_type": 1, "image_failed": 1, "image_url": 1,
+             "slides.image_url": 1, "slides.image_failed": 1},
+        )]
+        units = _failed_units(drafts)
+        if not units:
+            continue
+        # Only what the original generation charged (SDK/API-key requests aren't
+        # charged to a wallet, so they have no deduction and get nothing back).
+        # The refund goes to whoever the charge record says paid.
+        deductions = [t async for t in db["credit_transactions"].find(
+            {"campaign_id": request_id, "type": "deduction", "reason": "campaign_generation"})]
+        user_id = next((t.get("user_id") for t in deductions if t.get("user_id")), None)
+        charged = sum(-int(t.get("amount") or 0) for t in deductions)
+        if charged <= 0 or not user_id:
+            continue
+        already = await db[_REFUND_CLAIMS].count_documents({"request_id": request_id})
+        budget = charged - already
+        if budget <= 0:
+            continue
+        wallet = await _charged_wallet(db, user_id, deductions)
+
+        paid_back = 0
+        for unit in units:
+            if paid_back >= budget:
+                break
+            claim_id = f"{request_id}:{unit}"
+            try:
+                await db[_REFUND_CLAIMS].insert_one({
+                    "_id": claim_id, "request_id": request_id, "user_id": user_id,
+                    "unit": unit, "wallet": wallet, "claimed_at": now,
+                })
+            except Exception as e:  # DuplicateKeyError: already refunded
+                if "duplicate" in str(e).lower() or type(e).__name__ == "DuplicateKeyError":
+                    continue
+                raise
+            notes = f"Image generation failed ({unit.replace('-', ' ')}): credit returned automatically"
+            if wallet == "trial":
+                ok = await trial_service.refund_trial_credit(user_id=user_id, campaign_id=request_id,
+                                                             reason="refund", amount=1, notes=notes)
+            else:
+                ok = await credit_service.refund_credit(user_id=user_id, campaign_id=request_id,
+                                                        reason="refund", amount=1, notes=notes)
+            if ok:
+                paid_back += 1
+            else:
+                # Nothing was refunded: release the claim so the next run tries again.
+                await db[_REFUND_CLAIMS].delete_one({"_id": claim_id})
+        if paid_back:
+            refunded += paid_back
+            requests += 1
+    return {"requests": requests, "credits": refunded}

@@ -877,8 +877,11 @@ async def generate_content(
 
             # Calculate credits to deduct based on content type
             if post_type == "carousel":
-                # Carousel: 1 credit per slide/image (default 3 slides if not specified)
-                credits_to_deduct = len(drafts) if drafts else num_slides
+                # Carousel: 1 credit per slide image, not per platform draft. This
+                # used to be len(drafts), which charged per platform: a 3-slide
+                # carousel for Facebook + Instagram cost 2 instead of 3.
+                from app.services.CreditService import carousel_credit_cost
+                credits_to_deduct = carousel_credit_cost(drafts, num_slides)
             else:
                 # Text-only posts (feed, story): 1 credit total
                 credits_to_deduct = 1
