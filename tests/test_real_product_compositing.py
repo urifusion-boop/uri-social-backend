@@ -64,6 +64,14 @@ def test_small_pieces_beside_a_product_stay_with_it():
     assert products[0].size == (155, 300)  # bottle plus the date lying next to it
 
 
+def test_real_product_goes_right_and_is_never_blown_up():
+    x, y, w, h = pcs.real_product_rect(1080, 1350, (183, 516))
+    assert (w, h) == (int(183 * pcs.MAX_UPSCALE), int(516 * pcs.MAX_UPSCALE))  # small photo: capped, stays sharp
+    assert x >= 1080 * 0.56 and y + h == int(1350 * 0.86)
+    x, y, w, h = pcs.real_product_rect(1080, 1350, (1200, 3000))
+    assert h == int(1350 * 0.86) - int(1350 * 0.20) and x + w <= 1080 * 0.94  # big photo: shrunk into the column
+
+
 def test_fit_placement_keeps_shape_and_stands_on_the_box_bottom():
     x, y, w, h = pcs.fit_placement((100, 100, 400, 600), (120, 300))
     assert (w, h) == (240, 600)
@@ -136,7 +144,7 @@ async def test_real_product_is_pasted_not_redrawn():
     result, calls, forensic = await _generate(True, _cutout((_bottle(), (300, 200))))
     assert result["status"], result
     assert calls["reference_image"] is None  # the AI never sees the product to redraw it
-    assert "DO NOT DRAW IT" in calls["prompt"]
+    assert "TEXT ON THE LEFT, THE REAL PRODUCT ON THE RIGHT" in calls["prompt"]
     forensic.assert_not_called()  # no label reading needed
     img = Image.open(io.BytesIO(base64.b64decode(result["responseData"]["image_url"].split(",", 1)[1]))).convert("RGB")
     reds = sum(1 for px in img.getdata() if px[0] > 170 and px[1] < 70 and px[2] < 70)
@@ -148,7 +156,7 @@ async def test_no_clean_product_falls_back_to_the_redraw():
     result, calls, forensic = await _generate(True, _cutout((_bottle(), (300, 200))), pick=None)
     assert result["status"]
     assert calls["reference_image"] is not None
-    assert "DO NOT DRAW IT" not in calls["prompt"]
+    assert "THE REAL PRODUCT ON THE RIGHT" not in calls["prompt"]
     forensic.assert_called_once()
 
 

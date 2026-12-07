@@ -165,6 +165,29 @@ def fit_placement(
     return (x + (box_w - fw) // 2, y + box_h - fh, fw, fh)
 
 
+# Never blow the customer's photo up more than this: past it the label goes soft.
+MAX_UPSCALE = 1.35
+
+
+def real_product_rect(
+    canvas_w: int, canvas_h: int, product_size: Tuple[int, int]
+) -> Tuple[int, int, int, int]:
+    """Where the real product goes: (x, y, w, h) on the final image.
+
+    Always the right-hand column, standing on a line 86% down (the CTA can run
+    along the bottom below it). The image model follows "text on the left, product
+    on the right" far more reliably than an area given in percentages — told only
+    the percentages, it put the headline right where the product was then pasted
+    (staging, 7 Dec 2026)."""
+    box_x, box_w = int(canvas_w * 0.56), int(canvas_w * 0.38)
+    floor = int(canvas_h * 0.86)
+    box_h = floor - int(canvas_h * 0.20)
+    pw, ph = product_size
+    scale = min(box_w / pw, box_h / ph, MAX_UPSCALE)
+    w, h = max(1, int(pw * scale)), max(1, int(ph * scale))
+    return (box_x + (box_w - w) // 2, floor - h, w, h)
+
+
 def _fit_within(img: Image.Image, box_w: int, box_h: int) -> Image.Image:
     """Resize img (preserving aspect ratio) to fit entirely within box_w x box_h."""
     src_w, src_h = img.size

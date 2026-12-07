@@ -1315,14 +1315,9 @@ Follow these rules precisely for every image. No exceptions.
             # (combine mode gets its own multi-reference block further down instead —
             # this one is written for "redraw the scene around one exact product").
             if real_product is not None:
-                from app.agents.social_media_manager.services.product_compositing_service import (
-                    compute_product_placement,
-                    fit_placement,
-                )
+                from app.agents.social_media_manager.services.product_compositing_service import real_product_rect
                 _cw, _ch = specs["width"], specs["height"]
-                real_product_rect = fit_placement(
-                    compute_product_placement(_cw, _ch, composition_mode), real_product.size
-                )
+                real_product_rect = real_product_rect(_cw, _ch, real_product.size)
                 _rx, _ry, _rw, _rh = real_product_rect
                 if logo_position == "bottom_center":
                     # The logo is pasted last; lift the product so it doesn't sit under it.
@@ -1331,20 +1326,27 @@ Follow these rules precisely for every image. No exceptions.
                     real_product_rect = (_rx, _ry, _rw, _rh)
                 _l, _r = round(100 * _rx / _cw), round(100 * (_rx + _rw) / _cw)
                 _t, _b = round(100 * _ry / _ch), round(100 * (_ry + _rh) / _ch)
+                _text_edge = max(35, _l - 4)
                 image_prompt = image_prompt.rstrip() + "\n" + f"""
-=== THE PRODUCT IS ADDED AFTERWARDS — DO NOT DRAW IT ===
+=== LAYOUT: TEXT ON THE LEFT, THE REAL PRODUCT ON THE RIGHT ===
 The customer's real product photo is placed into this image after you make it. Draw the
-whole scene around it, but NOT the product itself, and no stand-in for it (no bottle, pack,
-jar, can, box or container anywhere in the image, held or standing).
+whole scene, but NOT the product itself and no stand-in for it: no bottle, pack, jar, can,
+box or container anywhere in the image, held or standing.
 
-Where it goes: from {_l}% to {_r}% across the width, {_t}% to {_b}% down the height.
-- There, show only plain, continuous background and the surface it will stand on — the
-  same table top, ground or backdrop as around it, softly lit. Nothing else there: no food,
-  props, hands, people, text, outline, frame or empty plinth.
-- The surface must reach {_b}% down, level, so the product stands naturally on it.
-- Light the scene from one clear direction so a real product placed there fits in.
-- Props, food and people go AROUND that area, never in front of it or overlapping it.
-- Headline, subtext and CTA sit elsewhere, never in that area."""
+TEXT — LEFT SIDE ONLY:
+- The headline, subtext and any other text sit entirely in the left {_text_edge}% of the
+  image. Wrap the headline onto more, shorter lines so it fits there; make it smaller
+  rather than let any letter cross into the right side.
+- Only the CTA may instead run along the very bottom edge, below {min(97, _b + 2)}% down.
+
+RIGHT SIDE — WHERE THE PRODUCT WILL STAND:
+- From {_l}% to {_r}% across and {_t}% to {_b}% down: only plain, continuous background
+  and the surface the product stands on (the same table top, ground or backdrop as around
+  it, softly lit). Nothing else there: no text, food, props, hands, people, outline,
+  frame or empty plinth.
+- The surface reaches {_b}% down, level, so the product stands naturally on it.
+- One clear light direction across the scene, so a real product there fits in.
+- Props, food and people go around that area, never in front of it."""
                 print(f"🧩 Real product will be pasted at {real_product_rect} — AI told to leave it empty")
             elif reference_image and not is_multi_reference:
                 # Get industry and dynamic details for immersive mode
