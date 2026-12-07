@@ -1290,9 +1290,19 @@ Follow these rules precisely for every image. No exceptions.
 
                     # Real product: paste the customer's own product instead of a redraw.
                     if composite_real_product and cutout_url and cutout_url != reference_image:
-                        real_product = await ImageContentService._real_product_from_cutout(
+                        _picked, _sharp = await ImageContentService._real_product_from_cutout(
                             cutout_url, f"{seed_content}\n{content}"
                         )
+                        if _sharp:
+                            real_product = _picked
+                        elif _picked is not None:
+                            # Too small to paste: the redraw below works from this one
+                            # product, not the whole collage it came from.
+                            import base64 as _b64one
+                            import io as _io_one
+                            _buf_one = _io_one.BytesIO()
+                            _picked.save(_buf_one, format="PNG")
+                            cutout_url = "data:image/png;base64," + _b64one.b64encode(_buf_one.getvalue()).decode()
 
                     if real_product is None:
                         # Step 2: Forensic product analysis (the key innovation)
@@ -1326,7 +1336,7 @@ Follow these rules precisely for every image. No exceptions.
                     real_product_rect = (_rx, _ry, _rw, _rh)
                 _l, _r = round(100 * _rx / _cw), round(100 * (_rx + _rw) / _cw)
                 _t, _b = round(100 * _ry / _ch), round(100 * (_ry + _rh) / _ch)
-                _text_edge = max(35, _l - 4)
+                _text_edge = max(35, _l - 8)
                 image_prompt = image_prompt.rstrip() + "\n" + f"""
 === LAYOUT: TEXT ON THE LEFT, THE REAL PRODUCT ON THE RIGHT ===
 The customer's real product photo is placed into this image after you make it. Draw the
@@ -1616,11 +1626,13 @@ OVERALL:
 
     @staticmethod
     async def _real_product_from_cutout(cutout_url: str, post_text: str):
-        """The customer's real product, cut out and ready to paste, or None.
+        """(product, sharp_enough): the customer's real product cut out of their upload.
 
-        A collage upload is split into its products and the one this post is about
-        is picked; None when there is no clean, whole product to use (the caller then
-        falls back to the AI redraw)."""
+        A collage upload is split into its products and the one this post is about is
+        picked. product is None when there is no clean, whole product to use. When
+        there is one but it is too small to paste sharply (a low-res screenshot),
+        sharp_enough is False: the caller has the AI redraw just that one product,
+        instead of every product in the collage."""
         from app.agents.social_media_manager.services.product_compositing_service import (
             isolate_products,
             pick_product,
@@ -1641,15 +1653,15 @@ OVERALL:
             idx = await pick_product(products, post_text)
             if idx is None:
                 print("🧩 No clean single product to paste — the AI will draw it instead")
-                return None
+                return None, False
             product = products[idx]
             if min(product.size) < 120:
-                print(f"🧩 Product too small to paste sharply ({product.size}) — the AI will draw it instead")
-                return None
-            return product
+                print(f"🧩 Product too small to paste sharply ({product.size}) — the AI will redraw just this one")
+                return product, False
+            return product, True
         except Exception as e:
             print(f"⚠️ Real product cut-out failed ({e}) — the AI will draw it instead")
-            return None
+            return None, False
 
     @staticmethod
     def _paste_real_product(image_data_url: str, product, rect, target_size) -> str:

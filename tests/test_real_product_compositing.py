@@ -161,6 +161,17 @@ async def test_no_clean_product_falls_back_to_the_redraw():
 
 
 @pytest.mark.asyncio
+async def test_product_too_small_to_paste_is_redrawn_alone_not_the_whole_collage():
+    collage = _cutout((_bottle(100, 250), (60, 60)), (_bottle(300, 400, (230, 140, 20, 255)), (420, 40)))
+    result, calls, forensic = await _generate(True, collage, pick=1)  # picks the 100x250 bottle
+    assert result["status"]
+    assert "THE REAL PRODUCT ON THE RIGHT" not in calls["prompt"]
+    sent = Image.open(io.BytesIO(base64.b64decode(calls["reference_image"].split(",", 1)[1])))
+    assert sent.size == (100, 250)  # only the picked product goes to the redraw
+    forensic.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_switched_off_keeps_the_redraw():
     result, calls, forensic = await _generate(False, _cutout((_bottle(), (300, 200))))
     assert calls["reference_image"] is not None
