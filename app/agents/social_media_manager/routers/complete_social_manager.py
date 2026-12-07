@@ -281,10 +281,11 @@ class ContentGenerationRequest(BaseModel):
     reference_image_meta: Optional[List[Dict[str, Any]]] = None
     slide_image_map: Optional[List[Optional[int]]] = None  # carousel only: per-slide index into reference_images (or null for no image). Defaults to cycling image N -> slide N when omitted.
     post_type: str = "feed"   # feed | carousel | story
-    # Opt-in, develop-only experiment (default False everywhere): paste the real
-    # product cutout onto an AI-generated background instead of asking the AI to
-    # redraw the product — see ImageContentService._generate_platform_image_composited.
-    use_true_compositing: bool = False
+    # Paste the customer's real product (cut out of their photo) into the image instead
+    # of having the AI redraw it — redraws got labels, phone numbers and logos wrong
+    # (prod, 7 Dec 2026). On by default; PRODUCT_REAL_COMPOSITING=0 turns it off for
+    # everyone. See ImageContentService._generate_platform_image(composite_real_product).
+    use_true_compositing: bool = True
     num_slides: int = 3        # carousel only (2–10; 10 is Instagram's carousel limit)
     acknowledged_incomplete_profile: bool = False  # OPTION 1: User acknowledged incomplete profile warning
     override_cta: Optional[str] = None  # One-time CTA for this generation only (not saved to brand playbook)
@@ -7056,18 +7057,17 @@ async def _generate_image_bg(
     total_slides: Optional[int] = None,
     carousel_id: Optional[str] = None,
     style_override: Optional[List[str]] = None,
-    use_true_compositing: bool = False,
+    use_true_compositing: bool = True,
 ):
     """
     Background task: generate an image for an existing draft and save it to DB.
     Runs after the text-only response has already been returned to the frontend.
 
-    use_true_compositing: opt-in only, default False — every existing caller keeps
-    today's behaviour unchanged. When True (and a reference_image is present),
-    routes to ImageContentService._generate_platform_image_composited instead of
-    the standard AI-redraw path — see that method's docstring for why. (Not
-    combinable with reference_images having more than one entry — true
-    compositing is single-product only; see its own docstring.)
+    use_true_compositing: on by default. With one product photo, the customer's real
+    product is pasted into the image instead of redrawn by the AI (see
+    ImageContentService._generate_platform_image's composite_real_product). Falls back
+    to the redraw when no clean product can be cut out; never applies when several
+    images are being combined. PRODUCT_REAL_COMPOSITING=0 switches it off everywhere.
     reference_images/reference_image_meta: see ImageContentService.
     _generate_platform_image's docstring — more than one entry switches to the
     multi-reference combine path there.
@@ -7478,31 +7478,20 @@ async def _generate_image_bg(
                     reference_image = v2_reference_image
                     print(f"📸 Using V2 reference image (legacy): {reference_image[:80]}...")
 
-            if use_true_compositing and reference_image:
-                print(f"🧩 True compositing requested — pasting real product cutout instead of AI-redrawing it")
-                image_result = await ImageContentService._generate_platform_image_composited(
-                    platform=platform,
-                    content=content,
-                    seed_content=seed_content,
-                    brand_context=brand_context,
-                    reference_image=reference_image,
-                    image_type=image_type,
-                    slide_index=slide_index,
-                    total_slides=total_slides,
-                )
-            else:
-                image_result = await ImageContentService._generate_platform_image(
-                    platform=platform,
-                    content=content,
-                    seed_content=seed_content,
-                    brand_context=brand_context,
-                    reference_image=reference_image,
-                    reference_images=reference_images,
-                    reference_image_meta=reference_image_meta,
-                    image_type=image_type,
-                    slide_index=slide_index,
-                    total_slides=total_slides,
-                )
+            image_result = await ImageContentService._generate_platform_image(
+                platform=platform,
+                content=content,
+                seed_content=seed_content,
+                brand_context=brand_context,
+                reference_image=reference_image,
+                reference_images=reference_images,
+                reference_image_meta=reference_image_meta,
+                image_type=image_type,
+                slide_index=slide_index,
+                total_slides=total_slides,
+                composite_real_product=use_true_compositing
+                and os.getenv("PRODUCT_REAL_COMPOSITING", "1") != "0",
+            )
 
         if not image_result.get("status"):
             print(f"⚠️ BG image gen failed for draft {draft_id}: {image_result.get('responseMessage')}")

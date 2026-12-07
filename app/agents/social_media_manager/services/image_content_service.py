@@ -767,9 +767,16 @@ class ImageContentService:
         image_type: str = "post_image",
         slide_index: Optional[int] = None,
         total_slides: Optional[int] = None,
+        composite_real_product: bool = False,
     ) -> Dict[str, Any]:
         """
         Generate an AI image optimized for a specific platform.
+
+        composite_real_product: with one product photo, put the customer's REAL product
+        (its own pixels, cut out) into the image instead of having the AI redraw it,
+        which gets label text, phone numbers and logos wrong. The AI draws the scene
+        with the product's spot left empty, then the product is pasted there. Falls
+        back to the AI redraw when no clean single product can be cut out.
         image_type: "post_image" (default), "story" (9:16), or any key in IMAGE_SPECS[platform].
         For carousel slides: slide_index and total_slides provide context for slide numbering.
 
@@ -1262,6 +1269,8 @@ Follow these rules precisely for every image. No exceptions.
             # This is the KEY innovation that prevents product distortion
             product_preservation_block = ""
             cutout_url = reference_image  # Default to original if background removal fails
+            real_product = None  # PIL image of the customer's real product, when it gets pasted
+            real_product_rect = None  # where it goes, (x, y, w, h) on the final image
 
             if reference_image and not is_multi_reference:
                 try:
@@ -1279,14 +1288,21 @@ Follow these rules precisely for every image. No exceptions.
                     else:
                         print("✂️  Background removal skipped (per-image toggle off)")
 
-                    # Step 2: Forensic product analysis (the key innovation)
-                    from app.agents.social_media_manager.services.product_analysis_service import ProductAnalysisService
-                    product_spec = await ProductAnalysisService.analyze_product_forensically(cutout_url)
+                    # Real product: paste the customer's own product instead of a redraw.
+                    if composite_real_product and cutout_url and cutout_url != reference_image:
+                        real_product = await ImageContentService._real_product_from_cutout(
+                            cutout_url, f"{seed_content}\n{content}"
+                        )
 
-                    # Step 3: Build preservation block
-                    product_preservation_block = ProductAnalysisService.build_preservation_block(product_spec)
+                    if real_product is None:
+                        # Step 2: Forensic product analysis (the key innovation)
+                        from app.agents.social_media_manager.services.product_analysis_service import ProductAnalysisService
+                        product_spec = await ProductAnalysisService.analyze_product_forensically(cutout_url)
 
-                    print(f"✅ Product preservation block generated ({len(product_preservation_block)} chars)")
+                        # Step 3: Build preservation block
+                        product_preservation_block = ProductAnalysisService.build_preservation_block(product_spec)
+
+                        print(f"✅ Product preservation block generated ({len(product_preservation_block)} chars)")
                     print(f"{'='*60}\n")
 
                 except Exception as e:
@@ -1298,7 +1314,39 @@ Follow these rules precisely for every image. No exceptions.
             # When a reference image is provided, choose composition style based on the visual style
             # (combine mode gets its own multi-reference block further down instead —
             # this one is written for "redraw the scene around one exact product").
-            if reference_image and not is_multi_reference:
+            if real_product is not None:
+                from app.agents.social_media_manager.services.product_compositing_service import (
+                    compute_product_placement,
+                    fit_placement,
+                )
+                _cw, _ch = specs["width"], specs["height"]
+                real_product_rect = fit_placement(
+                    compute_product_placement(_cw, _ch, composition_mode), real_product.size
+                )
+                _rx, _ry, _rw, _rh = real_product_rect
+                if logo_position == "bottom_center":
+                    # The logo is pasted last; lift the product so it doesn't sit under it.
+                    _floor = int(_ch * (1 - (reserve_height_pct + 3) / 100))
+                    _ry = max(0, min(_ry, _floor - _rh))
+                    real_product_rect = (_rx, _ry, _rw, _rh)
+                _l, _r = round(100 * _rx / _cw), round(100 * (_rx + _rw) / _cw)
+                _t, _b = round(100 * _ry / _ch), round(100 * (_ry + _rh) / _ch)
+                image_prompt = image_prompt.rstrip() + "\n" + f"""
+=== THE PRODUCT IS ADDED AFTERWARDS — DO NOT DRAW IT ===
+The customer's real product photo is placed into this image after you make it. Draw the
+whole scene around it, but NOT the product itself, and no stand-in for it (no bottle, pack,
+jar, can, box or container anywhere in the image, held or standing).
+
+Where it goes: from {_l}% to {_r}% across the width, {_t}% to {_b}% down the height.
+- There, show only plain, continuous background and the surface it will stand on — the
+  same table top, ground or backdrop as around it, softly lit. Nothing else there: no food,
+  props, hands, people, text, outline, frame or empty plinth.
+- The surface must reach {_b}% down, level, so the product stands naturally on it.
+- Light the scene from one clear direction so a real product placed there fits in.
+- Props, food and people go AROUND that area, never in front of it or overlapping it.
+- Headline, subtext and CTA sit elsewhere, never in that area."""
+                print(f"🧩 Real product will be pasted at {real_product_rect} — AI told to leave it empty")
+            elif reference_image and not is_multi_reference:
                 # Get industry and dynamic details for immersive mode
                 industry = bc.get("industry", "general_other")
                 dynamic_motion = ImageContentService._get_dynamic_motion_detail(industry)
@@ -1499,11 +1547,18 @@ OVERALL:
             else:
                 # Use cutout_url (background-removed) if preservation pipeline ran, otherwise original
                 final_reference_image = cutout_url if (reference_image and cutout_url != reference_image) else reference_image
+                if real_product is not None:
+                    final_reference_image = None  # the AI draws only the scene; the product is pasted
 
                 image_response = await ImageContentService._call_dalle_api(
                     prompt=image_prompt,
                     size=f"{specs['width']}x{specs['height']}",
                     reference_image=final_reference_image,
+                )
+
+            if image_response.get('success') and real_product is not None:
+                image_response['url'] = ImageContentService._paste_real_product(
+                    image_response['url'], real_product, real_product_rect, (specs["width"], specs["height"])
                 )
 
             if image_response.get('success'):
@@ -1556,6 +1611,65 @@ OVERALL:
 
         except Exception as e:
             return UriResponse.error_response(f"Platform image generation failed: {str(e)}")
+
+    @staticmethod
+    async def _real_product_from_cutout(cutout_url: str, post_text: str):
+        """The customer's real product, cut out and ready to paste, or None.
+
+        A collage upload is split into its products and the one this post is about
+        is picked; None when there is no clean, whole product to use (the caller then
+        falls back to the AI redraw)."""
+        from app.agents.social_media_manager.services.product_compositing_service import (
+            isolate_products,
+            pick_product,
+        )
+        try:
+            if cutout_url.startswith("data:"):
+                import base64 as _b64r
+                cutout_bytes = _b64r.b64decode(cutout_url.split(",", 1)[1])
+            else:
+                import httpx as _httpx_r
+                async with _httpx_r.AsyncClient(timeout=20) as _c:
+                    _r = await _c.get(cutout_url)
+                    _r.raise_for_status()
+                    cutout_bytes = _r.content
+            loop = asyncio.get_running_loop()
+            products = await loop.run_in_executor(None, isolate_products, cutout_bytes)
+            print(f"🧩 Cut-out holds {len(products)} product(s)")
+            idx = await pick_product(products, post_text)
+            if idx is None:
+                print("🧩 No clean single product to paste — the AI will draw it instead")
+                return None
+            product = products[idx]
+            if min(product.size) < 120:
+                print(f"🧩 Product too small to paste sharply ({product.size}) — the AI will draw it instead")
+                return None
+            return product
+        except Exception as e:
+            print(f"⚠️ Real product cut-out failed ({e}) — the AI will draw it instead")
+            return None
+
+    @staticmethod
+    def _paste_real_product(image_data_url: str, product, rect, target_size) -> str:
+        """Pastes the real product onto the generated image (a data URL) at `rect`,
+        which is in final-image pixels. Returns a webp data URL."""
+        import base64 as _b64p
+        import io as _io_p
+        from PIL import Image as _PILp
+        from app.agents.social_media_manager.services.product_compositing_service import paste_product
+
+        raw = _b64p.b64decode(image_data_url.split(",", 1)[1])
+        scene = _PILp.open(_io_p.BytesIO(raw))
+        if scene.size != tuple(target_size):
+            # The rect was worked out for the final size; scale it if the image differs.
+            sx, sy = scene.width / target_size[0], scene.height / target_size[1]
+            x, y, w, h = rect
+            rect = (int(x * sx), int(y * sy), max(1, int(w * sx)), max(1, int(h * sy)))
+        png = paste_product(raw, product, rect)
+        out = _io_p.BytesIO()
+        _PILp.open(_io_p.BytesIO(png)).convert("RGB").save(out, format="WEBP", quality=95)
+        print(f"🧩 Real product pasted at {rect}")
+        return f"data:image/webp;base64,{_b64p.b64encode(out.getvalue()).decode()}"
 
     @staticmethod
     async def _generate_platform_image_composited(

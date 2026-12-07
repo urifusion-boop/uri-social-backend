@@ -22,8 +22,9 @@ naive centred paste.
 """
 
 import io
-from typing import Tuple
+from typing import List, Optional, Tuple
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
 
@@ -70,6 +71,100 @@ def compute_product_placement(canvas_w: int, canvas_h: int, composition_mode: st
     return (x, y, w, h)
 
 
+# A pixel counts as product when it is at least this opaque. The cut-out model leaves
+# faint "ghosts" of things it half-removed (a phone's back button, a pack behind
+# another one); those sit well below this and must not be pasted.
+_SOLID_ALPHA = 200
+
+
+def trim_to_product(cutout: Image.Image) -> Image.Image:
+    """The cut-out cropped to its visible pixels, so the product fills its own box
+    and lands where the placement says, not shrunk and shifted by empty margins."""
+    cutout = cutout.convert("RGBA")
+    bbox = cutout.getchannel("A").point(lambda v: 255 if v >= _SOLID_ALPHA else 0).getbbox()
+    return cutout.crop(bbox) if bbox else cutout
+
+
+def isolate_products(cutout_bytes: bytes, max_products: int = 6) -> List[Image.Image]:
+    """Splits a cut-out into the separate products it holds, largest first.
+
+    Customers often upload a screenshot of several products, not one product photo.
+    The cut-out of that keeps every product, so pasting it whole would put a collage
+    into the ad. Each solid region is a candidate product; small pieces next to one
+    (dates lying beside a bottle) stay with it; tiny specks and faint ghosts are
+    dropped. A plain single-product photo comes back as a list of one.
+    """
+    from scipy import ndimage
+
+    img = Image.open(io.BytesIO(cutout_bytes)).convert("RGBA")
+    rgba = np.asarray(img)
+    h, w = rgba.shape[:2]
+    mask = rgba[:, :, 3] >= _SOLID_ALPHA
+    mask = ndimage.binary_closing(mask, structure=np.ones((5, 5)), iterations=2)
+    mask = ndimage.binary_fill_holes(mask)
+    labels, n = ndimage.label(mask)
+    if n == 0:
+        return []
+    areas = ndimage.sum(np.ones_like(labels), labels, index=range(1, n + 1))
+    boxes = ndimage.find_objects(labels)
+    biggest = float(max(areas))
+    main = [i for i in range(n) if areas[i] >= max(0.15 * biggest, 0.01 * h * w)]
+    main.sort(key=lambda i: -areas[i])
+
+    products: List[Image.Image] = []
+    for i in main[:max_products]:
+        ys, xs = boxes[i]
+        y0, y1, x0, x1 = ys.start, ys.stop, xs.start, xs.stop
+        pad_y, pad_x = 0.08 * (y1 - y0), 0.08 * (x1 - x0)
+        members = [i + 1]
+        for j in range(n):
+            if j in main or areas[j] < 0.0005 * h * w:
+                continue
+            sy, sx = boxes[j]
+            if sy.start < y1 + pad_y and sy.stop > y0 - pad_y and sx.start < x1 + pad_x and sx.stop > x0 - pad_x:
+                members.append(j + 1)
+        keep = np.isin(labels, members)
+        part = rgba.copy()
+        part[:, :, 3] = np.where(keep, part[:, :, 3], 0)
+        products.append(trim_to_product(Image.fromarray(part, "RGBA")))
+    return products
+
+
+def contact_sheet(products: List[Image.Image], cell: int = 320) -> bytes:
+    """The candidate products side by side on white, numbered 1..n, as a JPEG for a
+    vision model to choose from."""
+    pad, label_h = 16, 44
+    sheet = Image.new("RGB", (len(products) * (cell + pad) + pad, cell + label_h + pad * 2), "white")
+    draw = ImageDraw.Draw(sheet)
+    for k, prod in enumerate(products):
+        fitted = _fit_within(prod, cell, cell)
+        x = pad + k * (cell + pad) + (cell - fitted.width) // 2
+        y = pad + label_h + (cell - fitted.height) // 2
+        tile = Image.new("RGBA", fitted.size, (255, 255, 255, 255))
+        tile.alpha_composite(fitted)
+        sheet.paste(tile.convert("RGB"), (x, y))
+        cx = pad + k * (cell + pad) + cell // 2
+        draw.ellipse([cx - 18, pad, cx + 18, pad + 36], fill=(224, 21, 107))
+        draw.text((cx, pad + 18), str(k + 1), fill="white", anchor="mm", font_size=24)
+    buf = io.BytesIO()
+    sheet.save(buf, format="JPEG", quality=88)
+    return buf.getvalue()
+
+
+def fit_placement(
+    placement: Tuple[int, int, int, int], product_size: Tuple[int, int]
+) -> Tuple[int, int, int, int]:
+    """Where the product will actually sit inside `placement` once its own shape is
+    kept: (x, y, w, h). Used both to tell the image model which area to leave empty
+    and to paste the product there, so the two always match."""
+    x, y, box_w, box_h = placement
+    pw, ph = product_size
+    scale = min(box_w / pw, box_h / ph)
+    fw, fh = max(1, int(pw * scale)), max(1, int(ph * scale))
+    # Sits on the bottom of its box (a product stands on something), centred across.
+    return (x + (box_w - fw) // 2, y + box_h - fh, fw, fh)
+
+
 def _fit_within(img: Image.Image, box_w: int, box_h: int) -> Image.Image:
     """Resize img (preserving aspect ratio) to fit entirely within box_w x box_h."""
     src_w, src_h = img.size
@@ -111,7 +206,7 @@ def composite_product_onto_background(
     ImageContentService._overlay_logo. Returns PNG bytes (RGBA preserved, since
     further compositing — logo overlay, text — may still follow)."""
     background = Image.open(io.BytesIO(background_bytes)).convert("RGBA")
-    cutout = Image.open(io.BytesIO(cutout_bytes)).convert("RGBA")
+    cutout = trim_to_product(Image.open(io.BytesIO(cutout_bytes)))
 
     x, y, box_w, box_h = placement
     fitted = _fit_within(cutout, box_w, box_h)
@@ -129,3 +224,82 @@ def composite_product_onto_background(
     out_buf = io.BytesIO()
     background.save(out_buf, format="PNG")
     return out_buf.getvalue()
+
+
+def paste_product(
+    background_bytes: bytes,
+    product: Image.Image,
+    rect: Tuple[int, int, int, int],
+    add_shadow: bool = True,
+) -> bytes:
+    """Pastes the real product into `rect` (from fit_placement) on the generated
+    scene: the product's own pixels, scaled to the rect, with a soft contact shadow
+    at its base. Returns PNG bytes."""
+    background = Image.open(io.BytesIO(background_bytes)).convert("RGBA")
+    x, y, w, h = rect
+    fitted = product.convert("RGBA").resize((w, h), Image.LANCZOS)
+    if add_shadow:
+        _draw_soft_shadow(background, (x, y, w, h))
+    background.alpha_composite(fitted, (x, y))
+    out_buf = io.BytesIO()
+    background.save(out_buf, format="PNG")
+    return out_buf.getvalue()
+
+
+async def pick_product(products: List[Image.Image], post_text: str) -> Optional[int]:
+    """Index of the product to paste into this post, or None when none of them is a
+    clean, whole product photo (the caller then lets the AI draw the product, as before).
+
+    One plain product photo is used as it is. With several (a collage upload), a
+    vision model looks at them numbered and picks the one this post is about. It also
+    rejects pieces the cut-out mangled (a pack sliced in half, two products fused
+    together), since pasting those would look worse than a redraw.
+    """
+    if not products:
+        return None
+    if len(products) == 1:
+        return 0
+
+    import base64
+    import json
+    import re
+
+    from app.core import ai_models
+    from app.services.AIService import AIService
+
+    sheet_b64 = base64.b64encode(contact_sheet(products)).decode()
+    prompt = (
+        f"These are {len(products)} product images cut out from a customer's upload, numbered 1 to "
+        f"{len(products)}.\n\nThe social media post they are for says:\n\"\"\"\n{post_text.strip()[:1200]}\n\"\"\"\n\n"
+        "Pick the ONE image to show as the featured product in this post:\n"
+        "- It must be the product the post is about (if the post names several, the one it leads with).\n"
+        "- It must be ONE complete product, cleanly cut out: not sliced off at an edge, not missing a "
+        "chunk, not two different products stuck together.\n"
+        "If no image is both, answer 0.\n\n"
+        'Reply with JSON only: {"pick": <number>, "reason": "<short>"}'
+    )
+    try:
+        request = AIService.build_ai_model(
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{sheet_b64}"}},
+                    {"type": "text", "text": prompt},
+                ],
+            }],
+            model=ai_models.SMALL,
+            temperature=0,
+            max_tokens=400,
+        )
+        response = await AIService.chat_completion(request)
+        if isinstance(response, dict) and "error" in response:
+            raise RuntimeError(response["error"])
+        raw = response.choices[0].message.content or ""
+        match = re.search(r"\{.*\}", raw, re.DOTALL)
+        data = json.loads(match.group(0)) if match else {}
+        pick = int(data.get("pick", 0))
+        print(f"🧩 Product pick: {pick} of {len(products)} — {data.get('reason', '')}")
+        return pick - 1 if 1 <= pick <= len(products) else None
+    except Exception as e:
+        print(f"⚠️ Product pick failed ({e}) — the AI will draw the product instead")
+        return None
