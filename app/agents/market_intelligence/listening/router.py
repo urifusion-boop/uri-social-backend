@@ -450,11 +450,10 @@ async def create_from_card(card_id: str, overrides: CreateFromCardOverrides = Cr
     draft_ids = [d["id"] for d in drafts if d.get("id")]
     request_id = (result.get("responseData") or {}).get("request_id")
 
-    # Same credit deduction generate_content does — 1 for a plain post/faq,
-    # 1 per carousel draft (the drafts list is per-platform; a known,
-    # pre-existing quirk in that same formula upstream, not something this
-    # endpoint should silently diverge from).
-    credits_to_deduct = len(drafts) if post_type == "carousel" and drafts else 1
+    # Same credit rule generate_content uses: 1 for a plain post/faq, 1 per
+    # slide image for a carousel (not per platform draft).
+    from app.services.CreditService import carousel_credit_cost
+    credits_to_deduct = carousel_credit_cost(drafts, num_slides) if post_type == "carousel" else 1
     if request_id:
         if is_trial_user:
             await trial_service.deduct_trial_credit(
