@@ -784,7 +784,13 @@ async def whatsapp_connect(
     waba_id = str(payload.get("waba_id") or "").strip()
     phone_number_id = str(payload.get("phone_number_id") or "").strip()
     if not (waba_id.isdigit() and phone_number_id.isdigit()):
-        raise HTTPException(status_code=400, detail="waba_id and phone_number_id are required.")
+        raise HTTPException(status_code=400, detail="Meta's window closed before a number was chosen. "
+                                                    "Please click Connect WhatsApp and finish all the steps.")
+    # Without Meta's sign-in code, a number is connected with a token given here or URI's own
+    # system token. That token can reach URI's own numbers, so only platform admins may use it:
+    # otherwise any customer could attach URI's WhatsApp number to their workspace.
+    if not payload.get("code") and not await _is_platform_admin(db, brand_ctx.get("user_id", "")):
+        raise HTTPException(status_code=403, detail="Please connect WhatsApp with the Continue with Facebook button.")
     try:
         if payload.get("code"):
             token = await whatsapp.exchange_code(str(payload["code"]))
@@ -801,8 +807,32 @@ async def whatsapp_connect(
             phone_number_id=phone_number_id, coexistence=bool(payload.get("coexistence")),
             actor=brand_ctx.get("user_id", ""))
     except whatsapp.WhatsAppConnectError as e:
-        raise HTTPException(status_code=502, detail=f"WhatsApp: {e}")
+        print(f"[Inbox] WhatsApp connect failed for workspace {brand_ctx.get('brand_id')}: {e}", flush=True)
+        raise HTTPException(status_code=502, detail=whatsapp.friendly_error(str(e)))
     return {"connected": number}
+
+
+@router.get("/whatsapp/numbers")
+async def whatsapp_numbers(
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """This workspace's WhatsApp numbers: Meta's live status in plain words, and when the
+    last customer message arrived (the connect screen waits for the first one)."""
+    from . import whatsapp
+    return {"numbers": await whatsapp.number_status(db, brand_ctx.get("brand_id"))}
+
+
+async def _is_platform_admin(db, user_id: str) -> bool:
+    """A Uri Social platform admin (ADMIN_EMAILS or the users.is_admin flag)."""
+    if not user_id:
+        return False
+    from app.routers.admin_router import _is_admin_email
+    query: dict = {"$or": [{"userId": user_id}, {"user_id": user_id}]}
+    if ObjectId.is_valid(user_id):
+        query["$or"].append({"_id": ObjectId(user_id)})
+    user = await db["users"].find_one(query, {"email": 1})
+    return bool(user and user.get("email") and await _is_admin_email(user["email"], db))
 
 
 async def _whatsapp_conversation(db, workspace_id: str, conversation_id: str) -> tuple[dict, dict]:
