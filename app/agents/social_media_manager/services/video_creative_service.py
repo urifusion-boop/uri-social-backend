@@ -530,6 +530,12 @@ class VideoCreativeService:
         "look exactly like the photo: the same shape, colours, label, proportions and details. Do not redesign "
         "or substitute it."
     )
+    # A frame drawn from the one before used to be told to keep its setting, so a scene that moves somewhere new (the
+    # "after" of a before/after) came out looking like the one before it, whatever the brief said.
+    _SCENE_WINS = (
+        "Where the description asks for a different setting, background, lighting or arrangement from that image, "
+        "follow the description, not the image."
+    )
     MAX_OWNER_PHOTOS = 3   # photos handed to each frame (the writer still sees all of them)
 
     @staticmethod
@@ -567,7 +573,8 @@ class VideoCreativeService:
                 # image model's lettering is misspelt and the clip model then smears it. So none goes in the picture.
                 + ("The on-screen text is added in editing, so draw NO text, captions, titles or lettering of your own in the "
                 "picture, and keep the lower third of the frame calm and uncluttered. " if text else "")
-                + "Photorealistic, dramatic lighting. Vertical 9:16 composition. "
+                + "Photorealistic. Light it as described above; if no lighting is described, use flattering natural light. "
+                "Vertical 9:16 composition. "
                 # The picture model draws only what it is told: without this it invents a brand on every box.
                 + VideoCreativeService._frame_branding(brand_context, "")
                 # Who any person or hand in the shot is: the brief's people, never the picture model's default.
@@ -600,8 +607,8 @@ class VideoCreativeService:
                 # keeps subject/setting/style consistent scene-to-scene.
                 img_bytes = await VideoCreativeService._download_image_bytes(prev_image_url)
                 chained_prompt = (
-                    "Keep the same subject, setting, and visual style as this image — "
-                    "this is the next moment in the same continuous scene. " + prompt
+                    "Keep the same subject, product, people and visual style as this image. This is the next scene "
+                    "of the same story. " + VideoCreativeService._SCENE_WINS + " " + prompt
                 )
                 # Besides the previous frame: for a frame with people, the first frame they appeared in; and the
                 # owner's photos, so faces and the real product are copied from the source, not from a copy.
@@ -615,8 +622,8 @@ class VideoCreativeService:
                     try:
                         resp = await _edit(
                             [img_bytes] + extras,
-                            "Image 1 is the previous moment of this same continuous scene: keep its setting and "
-                            "visual style. The other image(s) are the real references: the owner's own photos "
+                            "Image 1 is the previous moment of this same story: keep its subject and visual style. "
+                            + VideoCreativeService._SCENE_WINS + " The other image(s) are the real references: the owner's own photos "
                             "and/or the first frame a person appeared in. " + VideoCreativeService._REFERENCE_FIDELITY
                             + (" " + IDENTITY_LOCK if people else "") + " " + prompt,
                         )
