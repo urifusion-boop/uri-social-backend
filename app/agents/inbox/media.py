@@ -204,17 +204,19 @@ async def describe_photo(data: bytes) -> str:
     if not small:
         return ""
     import openai
-    from app.core import ai_models
     from app.core.config import settings
+    from .llm import request_args
+    # Jane's own labelling model: small, sees images, and moves with her model settings.
+    model = settings.INBOX_CLASSIFY_MODEL
     client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
     resp = await client.chat.completions.create(
-        model=ai_models.SMALL,
+        model=model,
         messages=[{"role": "user", "content": [
             {"type": "text", "text": _DESCRIBE},
             {"type": "image_url", "image_url": {
                 "url": "data:image/jpeg;base64," + base64.b64encode(small).decode(), "detail": "high"}},
         ]}],
-        max_completion_tokens=1200, timeout=40)
+        timeout=40, **request_args(model, 400, reasoning_effort="low"))
     return (resp.choices[0].message.content or "").strip()[:600]
 
 
