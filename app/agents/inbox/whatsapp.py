@@ -221,6 +221,135 @@ async def connect(db, workspace_id: str, *, token: str, waba_id: str, phone_numb
     return {k: row[k] for k in ("name", "display_phone_number", "external_account_id", "quality_rating")}
 
 
+# ── Plain-English errors ─────────────────────────────────────────────────────
+
+# Meta's own wording, matched loosely, → what the business owner should do. Order matters:
+# the first match wins. Anything unmatched falls back to a general message plus Meta's text.
+_FRIENDLY = [
+    (("authorization code has been used", "code has expired", "invalid verification code format",
+      "error validating verification code"),
+     "That sign-in has expired. Please click Connect WhatsApp and go through Meta's window again."),
+    (("already registered", "registered with another", "account already exists", "is already in use",
+      "already connected"),
+     "This number is already connected to another WhatsApp service. Disconnect it there first "
+     "(or choose \"Keep using the WhatsApp Business app\" if it's in the app on your phone), then try again."),
+    (("two step verification pin", "two-step verification", "pin mismatch"),
+     "This number has a WhatsApp two-step verification PIN. Turn it off in WhatsApp Manager "
+     "(Phone numbers → Settings → Two-step verification), then connect again."),
+    (("business verification", "not verified", "verify your business"),
+     "Meta needs your business to be verified before this number can be used. Verify it in "
+     "Meta Business Settings → Security Centre, then connect again."),
+    (("display name", "name_status", "name is not approved"),
+     "Meta hasn't approved this number's display name yet. You can connect again once it's approved "
+     "in WhatsApp Manager."),
+    (("permission", "not authorized", "does not have permission", "missing permissions"),
+     "Uri Social wasn't given access to this WhatsApp account. Connect again and, in Meta's window, "
+     "make sure the business and the number are both selected."),
+    (("rate limit", "too many", "request limit"),
+     "Meta is busy right now. Please wait a minute and try again."),
+]
+
+
+def friendly_error(raw: str) -> str:
+    text = (raw or "").lower()
+    for needles, message in _FRIENDLY:
+        if any(n in text for n in needles):
+            return message
+    return ("Meta couldn't connect this number" + (f": {raw.strip().rstrip('.')}." if raw and raw.strip() else ".")
+            + " Please try again, or contact support if it keeps happening.")
+
+
+# ── How a connected number is doing ──────────────────────────────────────────
+
+_PHONE_FIELDS = ("display_phone_number,verified_name,name_status,quality_rating,"
+                 "messaging_limit_tier,status,code_verification_status")
+_PHONE_FIELDS_MIN = "display_phone_number,verified_name,quality_rating"
+
+_DAILY_LIMIT = {"TIER_50": "50", "TIER_250": "250", "TIER_1K": "1,000", "TIER_10K": "10,000",
+                "TIER_100K": "100,000", "TIER_UNLIMITED": "unlimited"}
+
+
+def describe_number(info: dict) -> list[dict]:
+    """What a business owner needs to know about their number, in plain words.
+    Each line: {"level": "ok"|"warn"|"bad", "text": ...}."""
+    lines: list[dict] = []
+    name = info.get("verified_name") or ""
+    name_status = str(info.get("name_status") or "").upper()
+    if name_status in ("APPROVED", "AVAILABLE_WITHOUT_REVIEW"):
+        lines.append({"level": "ok", "text": f"Business name \"{name}\" is approved."})
+    elif name_status in ("PENDING_REVIEW", "NONE", ""):
+        if name_status:
+            lines.append({"level": "warn", "text": f"Meta is still reviewing the business name \"{name}\". "
+                          "You can receive and reply to messages meanwhile; the name shows once approved."})
+    elif name_status in ("DECLINED", "EXPIRED"):
+        lines.append({"level": "bad", "text": f"Meta declined the business name \"{name}\". "
+                      "Change it in WhatsApp Manager so customers see your name."})
+    quality = str(info.get("quality_rating") or "").upper()
+    if quality == "GREEN":
+        lines.append({"level": "ok", "text": "Message quality is good."})
+    elif quality == "YELLOW":
+        lines.append({"level": "warn", "text": "Message quality is dropping: customers have blocked or reported "
+                      "some messages. Send fewer unsolicited messages."})
+    elif quality == "RED":
+        lines.append({"level": "bad", "text": "Message quality is low. Meta may limit this number; "
+                      "stop sending promotional messages for a while."})
+    limit = _DAILY_LIMIT.get(str(info.get("messaging_limit_tier") or "").upper())
+    if limit:
+        lines.append({"level": "ok", "text": f"Can start conversations with {limit} new customers a day "
+                      "(replies to customers who message you first are not limited)."})
+    status = str(info.get("status") or "").upper()
+    if status in ("FLAGGED", "RESTRICTED", "BANNED", "DISCONNECTED", "OFFLINE"):
+        lines.append({"level": "bad", "text": f"Meta reports this number as {status.lower()}. "
+                      "Check it in WhatsApp Manager, then reconnect it here."})
+    return lines
+
+
+async def number_status(db, workspace_id: str) -> list[dict]:
+    """Every WhatsApp number this workspace has connected, with its live status from Meta
+    and when its last customer message arrived (so the screen can confirm it's working)."""
+    from bson import ObjectId
+    from .entities import CONVERSATIONS, Direction
+    out: list[dict] = []
+    async for acc in db[CHANNEL_ACCOUNTS].find({"workspace_id": workspace_id, "platform": Platform.WHATSAPP.value}):
+        info: dict = {}
+        problem = ""
+        token, pn = acc.get("access_token") or "", acc.get("external_account_id") or ""
+        if token and pn:
+            async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+                for fields in (_PHONE_FIELDS, _PHONE_FIELDS_MIN):
+                    try:
+                        info = await _call(client, "GET", pn, token, params={"fields": fields})
+                        problem = ""
+                        break
+                    except WhatsAppConnectError as e:
+                        problem = str(e)
+                    except httpx.HTTPError:
+                        problem = "Meta didn't answer"
+        conv_ids = [str(c["_id"]) async for c in db[CONVERSATIONS].find(
+            {"workspace_id": workspace_id, "channel_account_id": str(acc["_id"])}, {"_id": 1})]
+        last = None
+        if conv_ids:
+            last = await db[MESSAGES].find_one(
+                {"workspace_id": workspace_id, "conversation_id": {"$in": conv_ids + [ObjectId(i) for i in conv_ids]},
+                 "direction": Direction.INBOUND.value},
+                sort=[("received_at", -1)], projection={"received_at": 1})
+        lines = describe_number(info) if info else []
+        if problem:
+            lines.insert(0, {"level": "bad", "text": "Uri Social can't reach this number at Meta any more. "
+                             "Please reconnect it."})
+        out.append({
+            "external_account_id": pn,
+            "name": info.get("verified_name") or acc.get("name") or "WhatsApp",
+            "display_phone_number": info.get("display_phone_number") or acc.get("display_phone_number") or "",
+            "coexistence": bool(acc.get("coexistence")),
+            "connected_at": acc.get("connected_at"),
+            "last_customer_message_at": (last or {}).get("received_at"),
+            "needs_reconnect": bool(problem),
+            "status": lines,
+        })
+    return out
+
+
 # ── Sending ──────────────────────────────────────────────────────────────────
 
 async def _send(account: dict, payload: dict) -> str:
