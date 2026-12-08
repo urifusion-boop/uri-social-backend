@@ -101,7 +101,10 @@ def parse(payload: dict) -> list[dict]:
                     "provider_message_id": str(m["id"]),
                     "text": _text_of(m),
                     "attachments": [{"type": media_kind, "media_id": (m.get(media_kind) or {}).get("id"),
-                                     "mime_type": (m.get(media_kind) or {}).get("mime_type")}]
+                                     "mime_type": (m.get(media_kind) or {}).get("mime_type"),
+                                     # A document's own name, so the team sees "invoice.pdf".
+                                     **({"filename": (m.get(media_kind) or {})["filename"]}
+                                        if (m.get(media_kind) or {}).get("filename") else {})}]
                     if media_kind else [],
                     "provider_timestamp": _ts(m.get("timestamp")),
                     # A Click-to-WhatsApp ad says which ad opened the chat.

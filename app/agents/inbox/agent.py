@@ -885,7 +885,13 @@ async def _history(db, workspace_id: str, conversation_id: str) -> list[dict]:
     ).sort("created_at", -1).to_list(50)
     sent_drafts = {((d.get("draft") or {}).get("text") or "").strip() for d in drafts
                    if (d.get("outcome") or {}).get("type") == "sent_as_is"} - {""}
-    return [{"id": str(r["_id"]), "direction": r.get("direction"), "text": r.get("text") or "",
+    from .media import as_text
+
+    def text_of(r: dict) -> str:
+        # Photos are read as their description, so Jane knows what the customer sent.
+        return " ".join(p for p in ((r.get("text") or "").strip(), as_text(r.get("attachments") or [])) if p)
+
+    return [{"id": str(r["_id"]), "direction": r.get("direction"), "text": text_of(r),
              "actor_id": r.get("actor_id", ""),
              "approved_draft": bool(r.get("approved_draft"))
              or (r.get("text") or "").strip() in sent_drafts,

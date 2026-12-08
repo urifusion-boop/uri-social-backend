@@ -141,10 +141,28 @@ async def receive_meta_webhook(
             stored_msg = await db[MESSAGES].find_one(
                 {"_id": ObjectId(msg_id)}, {"conversation_id": 1})
             if stored_msg:
-                agent.schedule(agent.process_inbound(
-                    db, account["workspace_id"], stored_msg["conversation_id"], msg_id))
+                agent.schedule(_files_then_agent(db, account, stored_msg["conversation_id"], msg_id))
     print(f"[Inbox] webhook stored {stored}/{len(events)} event(s)", flush=True)
     return {"status": "ok", "events": len(events), "stored": stored, "matched": matched}
+
+
+def _is_recent(at) -> bool:
+    """Within the couple of minutes a file takes to be fetched after its message arrives."""
+    if not isinstance(at, datetime):
+        return False
+    at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - at < timedelta(minutes=3)
+
+
+async def _files_then_agent(db, account: dict, conversation_id: str, msg_id: str) -> None:
+    """Keep the customer's photos and files before Meta's links expire, and describe the
+    photos, so Jane sees them when she reads the message."""
+    from . import media
+    try:
+        await media.store_attachments(db, account, msg_id)
+    except Exception as e:  # a file problem must never cost the reply
+        print(f"[InboxMedia] attachments on {msg_id} skipped: {e}", flush=True)
+    await agent.process_inbound(db, account["workspace_id"], conversation_id, msg_id)
 
 
 @router.get("/conversations")
@@ -241,6 +259,7 @@ async def list_messages(
 ) -> dict:
     """One thread. The workspace filter is on the QUERY, not checked afterwards —
     a wrong id must return nothing rather than reveal that it exists."""
+    from . import media
     rows = await db[MESSAGES].find({
         "workspace_id": brand_ctx.get("brand_id"),
         "conversation_id": conversation_id,
@@ -249,7 +268,8 @@ async def list_messages(
         "id": str(r["_id"]),
         "direction": r.get("direction"),
         "text": r.get("text", ""),
-        "attachments": r.get("attachments", []),
+        "attachments": [media.for_display(a, recent=_is_recent(r.get("received_at")))
+                        for a in r.get("attachments") or [] if isinstance(a, dict)],
         "delivery": r.get("delivery"),
         "by_agent": r.get("actor_id") == agent.AGENT_ACTOR,
         "grounding": r.get("grounding"),
