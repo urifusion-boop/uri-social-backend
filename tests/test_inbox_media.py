@@ -219,12 +219,14 @@ def test_whatsapp_document_filename_is_parsed():
                                   "filename": "order.pdf"}]
 
 
-def test_photo_description_uses_the_small_vision_model():
+def test_photo_description_uses_jane_s_labelling_model():
+    from app.core.config import settings
     create = AsyncMock(return_value=MagicMock(choices=[MagicMock(message=MagicMock(content=" A blue shoe. "))]))
     fake = MagicMock()
     fake.chat.completions.create = create
     with patch("openai.AsyncOpenAI", return_value=fake):
         assert run(media.describe_photo(_png())) == "A blue shoe."
+    assert create.call_args.kwargs["model"] == settings.INBOX_CLASSIFY_MODEL
     content = create.call_args.kwargs["messages"][0]["content"]
     assert content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
 
