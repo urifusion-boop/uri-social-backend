@@ -632,7 +632,7 @@ class VideoCreativeService:
                     try:
                         resp = await _edit(
                             [img_bytes] + extras,
-                            "Image 1 is the previous scene of this same story: keep its subject and visual style. "
+                            "Image 1 is the previous moment of this same story: keep its subject and visual style. "
                             + VideoCreativeService._SCENE_WINS + " The other image(s) are the real references: the owner's own photos "
                             "and/or the first frame a person appeared in. " + VideoCreativeService._REFERENCE_FIDELITY
                             + (" " + IDENTITY_LOCK if people else "") + " " + prompt,
