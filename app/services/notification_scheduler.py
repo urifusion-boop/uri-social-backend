@@ -216,6 +216,16 @@ def _job_jane_ads_token_health():
     _run_async("jane_ads_token_health", _run)
 
 
+def _job_whatsapp_number_health():
+    """Onebox WhatsApp numbers: daily check with Meta; the owner hears once when one stops working."""
+    async def _run():
+        from app.database import get_db
+        from app.agents.inbox.whatsapp import check_numbers
+        result = await check_numbers(get_db())
+        print(f"📱 WhatsApp number health: {result}")
+    _run_async("whatsapp_number_health", _run)
+
+
 def _job_jane_ads_growth():
     """Growth Intelligence: refresh Meta snapshots, detect, diagnose, recommend, run
     authorised changes and evaluate finished ones."""
@@ -558,6 +568,14 @@ def start_notification_scheduler():
         _job_jane_ads_token_health,
         CronTrigger(hour=6, minute=0),
         id="jane_ads_token_health",
+        **_JOB_DEFAULTS,
+    )
+
+    # Onebox WhatsApp numbers: 07:00 UTC (08:00 WAT), before the working day starts.
+    _scheduler.add_job(
+        _job_whatsapp_number_health,
+        CronTrigger(hour=7, minute=0),
+        id="whatsapp_number_health",
         **_JOB_DEFAULTS,
     )
 

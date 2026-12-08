@@ -456,6 +456,10 @@ async def list_channels(
             live = bool(await db[SOCIAL_CONNECTIONS].find_one(
                 {"connection_status": "active", "platform": {"$in": ["instagram", "facebook"]},
                  "$or": [{"ig_user_id": ext}, {"page_id": ext}]}, {"_id": 1}))
+        elif r.get("platform") == "whatsapp":
+            # The daily check (whatsapp.check_numbers) found Meta no longer lets us reach it.
+            live = (r.get("health") or {}).get("kind") != "unreachable"
+        health = r.get("health") or {}
         out.append({
             "platform": r.get("platform"),
             "name": r.get("name") or "",
@@ -467,6 +471,8 @@ async def list_channels(
             "last_event_at": (last_conv[0].get("last_activity_at") if last_conv else None),
             "needs_reconnect": not live,
             "subscription_ok": (r.get("subscription") or {}).get("ok"),
+            # A problem the daily check found, in plain words (WhatsApp numbers only).
+            "health_issue": (health.get("text") or None) if health.get("ok") is False else None,
             "subscription_issue": (subscription_issue((r.get("subscription") or {}).get("error", ""), r.get("name", ""))
                                    if (r.get("subscription") or {}).get("ok") is False else None),
         })
