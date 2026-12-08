@@ -6,8 +6,10 @@ separating a real customer message from anything a stranger POSTs at the URL.
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+import re
 from typing import Optional
 
 from bson import ObjectId
@@ -146,6 +148,45 @@ async def receive_meta_webhook(
     return {"status": "ok", "events": len(events), "stored": stored, "matched": matched}
 
 
+@router.get("/media/{message_id}/{index}")
+async def inbox_media(
+    message_id: str,
+    index: int,
+    request: Request,
+    exp: int = 0,
+    sig: str = "",
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+):
+    """A customer's photo or file. An <img> or <video> can't send the login token, so the
+    link itself carries an expiring signature, issued only to people who can open the thread."""
+    from fastapi.responses import StreamingResponse
+    from . import media
+    if not (ObjectId.is_valid(message_id) and media.link_ok(message_id, index, exp, sig)):
+        raise HTTPException(status_code=404, detail="This file link has expired. Reopen the conversation.")
+    msg = await db[MESSAGES].find_one({"_id": ObjectId(message_id)}, {"attachments": 1})
+    atts = (msg or {}).get("attachments") or []
+    if not (0 <= index < len(atts)) or not (atts[index] or {}).get("key"):
+        raise HTTPException(status_code=404, detail="File not found.")
+    att = atts[index]
+    byte_range = request.headers.get("range", "")
+    if byte_range and not re.fullmatch(r"bytes=\d*-\d*", byte_range):
+        byte_range = ""
+    try:
+        obj = await asyncio.get_event_loop().run_in_executor(None, media.open_file, att, byte_range)
+    except Exception as e:
+        print(f"[InboxMedia] couldn't open {message_id}/{index}: {e}", flush=True)
+        raise HTTPException(status_code=404, detail="File not found.")
+    headers = media.serve_headers(att)
+    headers["Content-Length"] = str(obj.get("ContentLength") or 0)
+    status = 200
+    if byte_range and obj.get("ContentRange"):
+        headers["Content-Range"] = obj["ContentRange"]
+        status = 206
+    body = obj["Body"]
+    return StreamingResponse(body.iter_chunks(64 * 1024), status_code=status, headers=headers,
+                             media_type=headers["Content-Type"])
+
+
 def _is_recent(at) -> bool:
     """Within the couple of minutes a file takes to be fetched after its message arrives."""
     if not isinstance(at, datetime):
@@ -268,8 +309,9 @@ async def list_messages(
         "id": str(r["_id"]),
         "direction": r.get("direction"),
         "text": r.get("text", ""),
-        "attachments": [media.for_display(a, recent=_is_recent(r.get("received_at")))
-                        for a in r.get("attachments") or [] if isinstance(a, dict)],
+        "attachments": [media.for_display(a, recent=_is_recent(r.get("received_at")),
+                                          message_id=str(r["_id"]), index=i)
+                        for i, a in enumerate(r.get("attachments") or []) if isinstance(a, dict)],
         "delivery": r.get("delivery"),
         "by_agent": r.get("actor_id") == agent.AGENT_ACTOR,
         "grounding": r.get("grounding"),

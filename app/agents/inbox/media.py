@@ -3,7 +3,9 @@
 Meta only hands us a reference: a WhatsApp media id (downloadable with the business's
 token, for a limited time) or an Instagram/Messenger CDN link that expires. So each file
 is fetched as soon as the message is stored and kept in our own S3 bucket under an
-unguessable key; the inbox shows it through short-lived signed links.
+unguessable key. The media bucket is publicly readable (it also serves published posts), so
+that key never leaves the server: the inbox gets a link to our own endpoint, signed and
+expiring, which streams the file (see router.inbox_media).
 
 Jane can't take a picture into every step of her reply, so each photo is described once,
 on arrival, by a vision model. The description is stored on the attachment and read into
@@ -27,7 +29,7 @@ import httpx
 from .entities import MESSAGES, now
 
 MAX_BYTES = 25 * 1024 * 1024          # larger files are noted, not stored
-LINK_SECONDS = 3600
+LINK_SECONDS = 6 * 3600
 TIMEOUT = httpx.Timeout(30.0)
 FOLDER = "inbox-media"
 
@@ -102,19 +104,63 @@ async def _put(key: str, data: bytes, mime: str, filename: str, kind: str) -> No
         None, partial(s3._s3_client.put_object, Bucket=_bucket(), Key=key, Body=data, **extra))
 
 
-def signed_url(att: dict) -> str:
-    """A link the inbox can show for an hour, or "" when the file isn't stored."""
-    if not (att.get("key") and _bucket()):
-        return ""
-    try:
-        return _s3()._s3_presign_client.generate_presigned_url(
-            "get_object", Params={"Bucket": _bucket(), "Key": att["key"]}, ExpiresIn=LINK_SECONDS)
-    except Exception as e:
-        print(f"[InboxMedia] couldn't sign {att.get('key')}: {e}", flush=True)
-        return ""
+def _sig(message_id: str, index: int, exp: int) -> str:
+    import hashlib
+    import hmac
+    from app.core.config import settings
+    secret = ("inbox-media:" + (settings.AUTHJWT_SECRET_KEY or "")).encode()
+    return hmac.new(secret, f"{message_id}:{index}:{exp}".encode(), hashlib.sha256).hexdigest()[:40]
 
 
-def for_display(att: dict, recent: bool = True) -> dict:
+def signed_path(message_id: str, index: int, att: dict) -> str:
+    """Our own link to one stored file, valid for LINK_SECONDS; "" when it isn't stored.
+    Relative: the app puts its API address in front."""
+    if not att.get("key"):
+        return ""
+    import time
+    exp = int(time.time()) + LINK_SECONDS
+    exp -= exp % 600          # the same link for ten minutes, so the browser can cache it
+    exp += 600
+    return f"/inbox/media/{message_id}/{index}?exp={exp}&sig={_sig(message_id, index, exp)}"
+
+
+def link_ok(message_id: str, index: int, exp: int, sig: str) -> bool:
+    import hmac
+    import time
+    return exp > time.time() and hmac.compare_digest(_sig(message_id, index, exp), sig or "")
+
+
+# Shown in the browser only when it can't run anything; everything else is downloaded.
+_INLINE = re.compile(r"^(image/(jpeg|png|gif|webp|heic|heif)|video/(mp4|3gpp|quicktime|webm)|"
+                     r"audio/(ogg|mpeg|mp4|aac|amr|wav|webm)|application/pdf)$")
+
+
+def serve_headers(att: dict) -> dict:
+    """Headers for streaming a customer's file from the API's own domain: anything that
+    could run script (HTML, SVG...) is forced to download and sandboxed."""
+    mime = (att.get("mime_type") or "").lower()
+    safe = bool(_INLINE.match(mime))
+    name = _safe_name(att.get("filename") or "")
+    disposition = "inline" if safe and att.get("type") != "document" else "attachment"
+    if disposition == "attachment" or att.get("filename"):
+        disposition += f'; filename="{name}"'
+    return {"Content-Type": mime if safe else "application/octet-stream",
+            "Content-Disposition": disposition,
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=3600",
+            "Accept-Ranges": "bytes"}
+
+
+def open_file(att: dict, byte_range: str = "") -> dict:
+    """The stored object from S3 (optionally a byte range, for video seeking)."""
+    kw = {"Bucket": _bucket(), "Key": att["key"]}
+    if byte_range:
+        kw["Range"] = byte_range
+    return _s3()._s3_client.get_object(**kw)
+
+
+def for_display(att: dict, recent: bool = True, message_id: str = "", index: int = 0) -> dict:
     """What the inbox needs about one attachment: never the S3 key or Meta's ids. A file not
     kept yet is "pending" only on a message that just arrived; on older ones (including
     messages from before files were kept) it is "unavailable"."""
@@ -124,7 +170,7 @@ def for_display(att: dict, recent: bool = True) -> dict:
         "mime_type": att.get("mime_type") or "",
         "filename": att.get("filename") or "",
         "size": att.get("size") or 0,
-        "url": signed_url(att),
+        "url": signed_path(message_id, index, att) if message_id else "",
         "status": att.get("status") or ("stored" if att.get("key") else "pending" if recent else "unavailable"),
         "description": att.get("description") or "",
     }

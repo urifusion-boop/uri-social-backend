@@ -123,12 +123,73 @@ def test_a_photo_that_cannot_be_described_is_still_kept():
 
 
 def test_display_never_leaks_keys_or_meta_ids():
-    with patch.object(media, "signed_url", return_value="https://signed"):
-        d = media.for_display({"type": "file", "key": "inbox-media/x", "media_id": "m", "payload": {"url": "u"},
-                               "filename": "a.pdf", "size": 3, "status": "stored"})
-    assert d == {"type": "document", "mime_type": "", "filename": "a.pdf", "size": 3, "url": "https://signed",
-                 "status": "stored", "description": ""}
-    assert media.signed_url({}) == ""
+    d = media.for_display({"type": "file", "key": "inbox-media/x", "media_id": "m", "payload": {"url": "u"},
+                           "filename": "a.pdf", "size": 3, "status": "stored"}, message_id="abc", index=1)
+    assert d["url"].startswith("/inbox/media/abc/1?exp=") and "inbox-media/x" not in d["url"]
+    assert {k: v for k, v in d.items() if k != "url"} == {
+        "type": "document", "mime_type": "", "filename": "a.pdf", "size": 3, "status": "stored", "description": ""}
+    assert media.for_display({"type": "image"}, message_id="abc")["url"] == ""
+
+
+def test_links_expire_and_cannot_be_reused_for_another_file():
+    from urllib.parse import parse_qs, urlparse
+    q = parse_qs(urlparse(media.signed_path("abc", 0, {"key": "k"})).query)
+    exp, sig = int(q["exp"][0]), q["sig"][0]
+    assert media.link_ok("abc", 0, exp, sig)
+    assert not media.link_ok("abc", 1, exp, sig)          # another file on the message
+    assert not media.link_ok("abd", 0, exp, sig)          # another message
+    assert not media.link_ok("abc", 0, exp + 1, sig)      # a stretched expiry
+    assert not media.link_ok("abc", 0, 1000, media._sig("abc", 0, 1000))   # expired
+
+
+def test_files_that_could_run_script_are_downloaded_not_shown():
+    for mime in ("text/html", "image/svg+xml", "application/javascript", ""):
+        h = media.serve_headers({"type": "document", "mime_type": mime, "filename": "x"})
+        assert h["Content-Type"] == "application/octet-stream" and h["Content-Disposition"].startswith("attachment")
+        assert "sandbox" in h["Content-Security-Policy"]
+    photo = media.serve_headers({"type": "image", "mime_type": "image/jpeg"})
+    assert photo["Content-Type"] == "image/jpeg" and photo["Content-Disposition"] == "inline"
+    pdf = media.serve_headers({"type": "document", "mime_type": "application/pdf", "filename": "inv.pdf"})
+    assert pdf["Content-Disposition"] == 'attachment; filename="inv.pdf"'
+
+
+def _endpoint(db, mid, index, exp, sig, range_header="", obj=None):
+    from fastapi import HTTPException
+    from app.agents.inbox import router
+    req = MagicMock(headers={"range": range_header} if range_header else {})
+    body = MagicMock(iter_chunks=MagicMock(return_value=iter([b"abc"])))
+    opened = MagicMock(return_value=obj or {"Body": body, "ContentLength": 3})
+    with patch.object(media, "open_file", opened):
+        try:
+            return run(router.inbox_media(mid, index, req, exp, sig, db)), opened
+        except HTTPException as e:
+            return e, opened
+
+
+def test_media_endpoint_streams_only_with_a_valid_link():
+    from urllib.parse import parse_qs, urlparse
+    db, mid = run(_db([{"type": "image", "key": "inbox-media/w/k.jpg", "mime_type": "image/jpeg"}]))
+    q = parse_qs(urlparse(media.signed_path(mid, 0, {"key": "k"})).query)
+    exp, sig = int(q["exp"][0]), q["sig"][0]
+    resp, opened = _endpoint(db, mid, 0, exp, sig)
+    assert resp.status_code == 200 and resp.headers["content-type"] == "image/jpeg"
+    assert opened.call_args.args[0]["key"] == "inbox-media/w/k.jpg"
+
+    bad, opened = _endpoint(db, mid, 0, exp, "0" * 40)
+    assert bad.status_code == 404
+    opened.assert_not_called()
+    missing, _ = _endpoint(db, mid, 5, exp, media._sig(mid, 5, exp))
+    assert missing.status_code == 404
+
+
+def test_media_endpoint_answers_byte_ranges_for_video_seeking():
+    db, mid = run(_db([{"type": "video", "key": "inbox-media/w/v.mp4", "mime_type": "video/mp4"}]))
+    exp = 4102444800
+    body = MagicMock(iter_chunks=MagicMock(return_value=iter([b"ab"])))
+    resp, opened = _endpoint(db, mid, 0, exp, media._sig(mid, 0, exp), "bytes=0-1",
+                             {"Body": body, "ContentLength": 2, "ContentRange": "bytes 0-1/100"})
+    assert resp.status_code == 206 and resp.headers["content-range"] == "bytes 0-1/100"
+    assert opened.call_args.args[1] == "bytes=0-1"
 
 
 def test_jane_reads_photos_as_their_description():
