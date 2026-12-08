@@ -207,3 +207,24 @@ def test_a_clip_with_a_person_asks_for_a_steady_face(clip_prompt):
 
 def test_a_clip_without_a_person_is_sent_unchanged(clip_prompt):
     assert clip_prompt("Rice steams on a plate, slow push-in") == "Rice steams on a plate, slow push-in"
+
+
+@pytest.mark.parametrize("text", [
+    "A plain handbag on a table. No people in frame.",
+    "Close-up of the handbag. No person, no faces, no hands.",
+    "Product only, without any people.",
+    "NO people on screen: the bag alone.",
+    "A tidy desk with no visible human faces or models",
+])
+def test_saying_nobody_appears_is_not_a_person(text):
+    assert not pc.mentions_people(text)
+    assert pc.with_face_stability(text) == text
+
+
+@pytest.mark.parametrize("text", [
+    "A woman holds the bag. No other people.",
+    "No text on screen, a man smiles at the camera",
+    "A chef plates food without looking up; his face is calm",
+])
+def test_a_person_is_still_found_next_to_a_no(text):
+    assert pc.mentions_people(text)

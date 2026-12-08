@@ -56,8 +56,19 @@ _PEOPLE = re.compile(
 )
 
 
+# "No people in frame", "no person, face or hands", "without any models": the writers say who must NOT appear, and
+# reading that as a person told the video model to have "the person on camera" speak, adding the one ruled out.
+_ABSENT_WORD = (r"(?:people|persons?|humans?|faces?|hands?|models?|characters?|presenters?|speakers?|"
+                r"man|men|woman|women|customers?|staff)")
+_ABSENT = re.compile(
+    rf"\b(?:no|without|zero)\s+(?:(?:any|other|visible|human)\s+)*{_ABSENT_WORD}"
+    rf"(?:\s*(?:,|/|\bor\b|\bnor\b|\band\b)\s*(?:(?:no|any|visible|human)\s+)*{_ABSENT_WORD})*\b",
+    re.IGNORECASE,
+)
+
+
 def mentions_people(text: Optional[str]) -> bool:
-    return bool(text) and _PEOPLE.search(str(text)) is not None
+    return bool(text) and _PEOPLE.search(_ABSENT.sub(" ", str(text))) is not None
 
 
 def scene_has_people(scene: Dict[str, Any]) -> bool:
