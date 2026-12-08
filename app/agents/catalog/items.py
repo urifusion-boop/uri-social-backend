@@ -197,6 +197,17 @@ async def archive_item(db, business_id: str, item_id: str, actor: str) -> dict:
     return await get_item(db, business_id, item_id)
 
 
+async def restore_item(db, business_id: str, item_id: str, actor: str) -> dict:
+    """An archived item back on sale, exactly as it was (price, stock and history untouched)."""
+    item = await get_item(db, business_id, item_id)
+    if item.get("status") != "archived":
+        return item
+    await db[ITEMS].update_one({"_id": item_id, "business_id": business_id},
+                               {"$set": {"status": "active", "updated_at": utcnow()}})
+    await events.emit(db, business_id, "catalog.item.updated", {"item_id": item_id, "status": "active"})
+    return await get_item(db, business_id, item_id)
+
+
 async def delete_item(db, business_id: str, item_id: str, actor: str) -> None:
     """Remove an item for good. Only possible when nothing has ever been held, sold or ordered with it."""
     await get_item(db, business_id, item_id)
