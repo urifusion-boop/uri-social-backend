@@ -6,8 +6,10 @@ separating a real customer message from anything a stranger POSTs at the URL.
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+import re
 from typing import Optional
 
 from bson import ObjectId
@@ -141,10 +143,67 @@ async def receive_meta_webhook(
             stored_msg = await db[MESSAGES].find_one(
                 {"_id": ObjectId(msg_id)}, {"conversation_id": 1})
             if stored_msg:
-                agent.schedule(agent.process_inbound(
-                    db, account["workspace_id"], stored_msg["conversation_id"], msg_id))
+                agent.schedule(_files_then_agent(db, account, stored_msg["conversation_id"], msg_id))
     print(f"[Inbox] webhook stored {stored}/{len(events)} event(s)", flush=True)
     return {"status": "ok", "events": len(events), "stored": stored, "matched": matched}
+
+
+@router.get("/media/{message_id}/{index}")
+async def inbox_media(
+    message_id: str,
+    index: int,
+    request: Request,
+    exp: int = 0,
+    sig: str = "",
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+):
+    """A customer's photo or file. An <img> or <video> can't send the login token, so the
+    link itself carries an expiring signature, issued only to people who can open the thread."""
+    from fastapi.responses import StreamingResponse
+    from . import media
+    if not (ObjectId.is_valid(message_id) and media.link_ok(message_id, index, exp, sig)):
+        raise HTTPException(status_code=404, detail="This file link has expired. Reopen the conversation.")
+    msg = await db[MESSAGES].find_one({"_id": ObjectId(message_id)}, {"attachments": 1})
+    atts = (msg or {}).get("attachments") or []
+    if not (0 <= index < len(atts)) or not (atts[index] or {}).get("key"):
+        raise HTTPException(status_code=404, detail="File not found.")
+    att = atts[index]
+    byte_range = request.headers.get("range", "")
+    if byte_range and not re.fullmatch(r"bytes=\d*-\d*", byte_range):
+        byte_range = ""
+    try:
+        obj = await asyncio.get_event_loop().run_in_executor(None, media.open_file, att, byte_range)
+    except Exception as e:
+        print(f"[InboxMedia] couldn't open {message_id}/{index}: {e}", flush=True)
+        raise HTTPException(status_code=404, detail="File not found.")
+    headers = media.serve_headers(att)
+    headers["Content-Length"] = str(obj.get("ContentLength") or 0)
+    status = 200
+    if byte_range and obj.get("ContentRange"):
+        headers["Content-Range"] = obj["ContentRange"]
+        status = 206
+    body = obj["Body"]
+    return StreamingResponse(body.iter_chunks(64 * 1024), status_code=status, headers=headers,
+                             media_type=headers["Content-Type"])
+
+
+def _is_recent(at) -> bool:
+    """Within the couple of minutes a file takes to be fetched after its message arrives."""
+    if not isinstance(at, datetime):
+        return False
+    at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - at < timedelta(minutes=3)
+
+
+async def _files_then_agent(db, account: dict, conversation_id: str, msg_id: str) -> None:
+    """Keep the customer's photos and files before Meta's links expire, and describe the
+    photos, so Jane sees them when she reads the message."""
+    from . import media
+    try:
+        await media.store_attachments(db, account, msg_id)
+    except Exception as e:  # a file problem must never cost the reply
+        print(f"[InboxMedia] attachments on {msg_id} skipped: {e}", flush=True)
+    await agent.process_inbound(db, account["workspace_id"], conversation_id, msg_id)
 
 
 @router.get("/conversations")
@@ -241,6 +300,7 @@ async def list_messages(
 ) -> dict:
     """One thread. The workspace filter is on the QUERY, not checked afterwards —
     a wrong id must return nothing rather than reveal that it exists."""
+    from . import media
     rows = await db[MESSAGES].find({
         "workspace_id": brand_ctx.get("brand_id"),
         "conversation_id": conversation_id,
@@ -249,7 +309,9 @@ async def list_messages(
         "id": str(r["_id"]),
         "direction": r.get("direction"),
         "text": r.get("text", ""),
-        "attachments": r.get("attachments", []),
+        "attachments": [media.for_display(a, recent=_is_recent(r.get("received_at")),
+                                          message_id=str(r["_id"]), index=i)
+                        for i, a in enumerate(r.get("attachments") or []) if isinstance(a, dict)],
         "delivery": r.get("delivery"),
         "by_agent": r.get("actor_id") == agent.AGENT_ACTOR,
         "grounding": r.get("grounding"),
