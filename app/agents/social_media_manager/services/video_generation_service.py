@@ -1036,6 +1036,10 @@ class VideoGenerationService:
 
         prompt = scene.get("video_prompt", "")
         if model not in (_AVATAR_TALKING, _NG_LIPSYNC):
+            # The storyboard's camera movement is part of the brief; it reached the frame image but not the clip.
+            motion = str(scene.get("motion") or "").strip().rstrip(".")
+            if motion:
+                prompt = f"{prompt.rstrip()} Camera movement: {motion}."
             # Faces melt and morph in image-to-video unless told to hold still; the talking models are driven by
             # the voice, not this prompt.
             prompt = with_face_stability(prompt)
