@@ -337,13 +337,14 @@ async def _fetch_number(acc: dict) -> tuple[dict, str, bool]:
     return {}, problem, transient
 
 
-_UNREACHABLE = ("Uri Social can't reach this number at Meta any more. Please reconnect it.")
+_CANT_REACH = "Uri Social can't reach this number at Meta any more."
+_UNREACHABLE = _CANT_REACH + " Please reconnect it."
 
 
 def health_of(info: dict, problem: str) -> dict:
     """What the daily check stores on the number: ok, or the one problem the owner must fix."""
     if problem:
-        return {"ok": False, "kind": "unreachable", "text": _UNREACHABLE, "detail": problem[:300]}
+        return {"ok": False, "kind": "unreachable", "text": _CANT_REACH, "detail": problem[:300]}
     bad = [l["text"] for l in describe_number(info) if l["level"] == "bad"]
     if bad:
         return {"ok": False, "kind": "meta_problem", "text": bad[0], "detail": ""}
@@ -387,7 +388,7 @@ async def check_numbers(db, *, notify: bool = True) -> dict:
             await brand_notifier.notify(
                 db, user_id, workspace_id, "inbox_channel_problem",
                 title=f"Your WhatsApp number {number} needs attention",
-                message=(f"{health['text']} Until then, customer messages to {number} won't reach Onebox. "
+                message=(f"{health['text']} Customer messages to {number} won't reach Onebox until it's fixed. "
                          "Open Onebox → Settings → Connections and click Reconnect."),
                 link=f"{base}/workspace/?tab=messages",
                 metadata={"platform": "whatsapp", "external_account_id": acc.get("external_account_id"),
