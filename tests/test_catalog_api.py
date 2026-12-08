@@ -197,3 +197,35 @@ def test_image_upload_accepts_images_only(env, monkeypatch):
     assert ok.status_code == 201 and ok.json()["url"].endswith("x.png")
     assert env.post("/catalog/images", json={"data_url": "data:video/mp4;base64,aGVsbG8="}).status_code == 400
     assert env.post("/catalog/images", json={"data_url": "nope"}).status_code == 400
+
+
+def test_an_archived_item_can_be_restored_with_its_stock_and_price(env):
+    item = shoe(env)
+    assert env.delete(f"/catalog/items/{item['id']}").json()["status"] == "archived"
+    assert item["id"] not in [i["id"] for i in env.get("/catalog/items").json()["items"]]
+    assert item["id"] in [i["id"] for i in env.get("/catalog/items", params={"status": "archived"}).json()["items"]]
+
+    back = env.post(f"/catalog/items/{item['id']}/restore")
+    assert back.status_code == 200, back.text
+    restored = back.json()
+    assert restored["status"] == "active" and restored["price"] == 45000 and restored["stock"]["available"] == 10
+    assert item["id"] in [i["id"] for i in env.get("/catalog/items").json()["items"]]
+    # Restoring something that isn't archived changes nothing.
+    assert env.post(f"/catalog/items/{item['id']}/restore").json()["status"] == "active"
+    assert env.post("/catalog/items/nope/restore").status_code == 404
+
+
+def test_only_managers_can_restore(env):
+    item = shoe(env)
+    env.delete(f"/catalog/items/{item['id']}")
+    env.who.update(agency_id="ag1", user_id="u2")
+    from app.services import AgencyService as svc
+    original = svc.AgencyService.is_agency_admin
+
+    async def not_admin(*a, **k):
+        return False
+    svc.AgencyService.is_agency_admin = staticmethod(not_admin)
+    try:
+        assert env.post(f"/catalog/items/{item['id']}/restore").status_code == 403
+    finally:
+        svc.AgencyService.is_agency_admin = original
