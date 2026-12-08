@@ -144,7 +144,16 @@ async def apply_statuses(db, payload: dict) -> int:
 # ── Connecting a number ──────────────────────────────────────────────────────
 
 class WhatsAppConnectError(Exception):
-    pass
+    def __init__(self, message: str = "", *, status: int = 0, code: Any = None, transient: bool = False):
+        super().__init__(message)
+        self.status = status = status if isinstance(status, int) else 0
+        self.code = code
+        # Meta busy, rate-limited or down: says nothing about whether the number still works.
+        self.transient = transient or status >= 500 or code in _TRANSIENT_CODES
+
+
+# Meta's "try again later" codes: unknown/service errors, throttling, rate limits.
+_TRANSIENT_CODES = {1, 2, 4, 17, 32, 341, 613, 80007, 130429, 131016}
 
 
 async def _call(client: httpx.AsyncClient, method: str, path: str, token: str, **kw) -> dict:
@@ -156,7 +165,9 @@ async def _call(client: httpx.AsyncClient, method: str, path: str, token: str, *
         body = {"error": {"message": r.text[:200]}}
     if "error" in body:
         err = body["error"]
-        raise WhatsAppConnectError(err.get("error_user_msg") or err.get("message") or "Meta refused the request")
+        raise WhatsAppConnectError(err.get("error_user_msg") or err.get("message") or "Meta refused the request",
+                                   status=r.status_code, code=err.get("code"),
+                                   transient=bool(err.get("is_transient")))
     return body
 
 
@@ -207,6 +218,7 @@ async def connect(db, workspace_id: str, *, token: str, waba_id: str, phone_numb
         "display_phone_number": number.get("display_phone_number") or "",
         "quality_rating": number.get("quality_rating") or "",
         "coexistence": coexistence,
+        "health": {"ok": True, "kind": "", "text": "", "detail": "", "checked_at": now(), "since": now()},
         "updated_at": now(),
         "connected_by": actor,
     }
@@ -304,6 +316,90 @@ def describe_number(info: dict) -> list[dict]:
     return lines
 
 
+async def _fetch_number(acc: dict) -> tuple[dict, str, bool]:
+    """Meta's view of a connected number → (info, problem, transient). problem is empty when
+    Meta answered; transient means Meta was busy or down, so nothing is known either way."""
+    token, pn = acc.get("access_token") or "", acc.get("external_account_id") or ""
+    if not (token and pn):
+        return {}, "No access to this number is saved", False
+    problem, transient = "", False
+    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+        for fields in (_PHONE_FIELDS, _PHONE_FIELDS_MIN):
+            try:
+                return await _call(client, "GET", pn, token, params={"fields": fields}), "", False
+            except WhatsAppConnectError as e:
+                problem, transient = str(e), e.transient
+                if transient:
+                    break
+            except httpx.HTTPError:
+                problem, transient = "Meta didn't answer", True
+                break
+    return {}, problem, transient
+
+
+_CANT_REACH = "Uri Social can't reach this number at Meta any more."
+_UNREACHABLE = _CANT_REACH + " Please reconnect it."
+
+
+def health_of(info: dict, problem: str) -> dict:
+    """What the daily check stores on the number: ok, or the one problem the owner must fix."""
+    if problem:
+        return {"ok": False, "kind": "unreachable", "text": _CANT_REACH, "detail": problem[:300]}
+    bad = [l["text"] for l in describe_number(info) if l["level"] == "bad"]
+    if bad:
+        return {"ok": False, "kind": "meta_problem", "text": bad[0], "detail": ""}
+    return {"ok": True, "kind": "", "text": "", "detail": ""}
+
+
+async def check_numbers(db, *, notify: bool = True) -> dict:
+    """Daily: ask Meta about every connected WhatsApp number, save the result on the number,
+    and tell the owner (email + in-app) the first time a number stops working — once per
+    problem, not every day. Meta being busy or down is never reported as a broken number."""
+    from .agent import _owner_of
+    from app.services import brand_notifier
+    counts = {"checked": 0, "ok": 0, "broken": 0, "unknown": 0, "notified": 0, "recovered": 0}
+    base = (settings.WEB_APP_URL or "https://www.urisocial.com").strip("'\"").rstrip("/")
+    async for acc in db[CHANNEL_ACCOUNTS].find({"platform": Platform.WHATSAPP.value}):
+        counts["checked"] += 1
+        info, problem, transient = await _fetch_number(acc)
+        if transient:
+            counts["unknown"] += 1
+            continue
+        health = health_of(info, problem)
+        before = acc.get("health") or {}
+        health["checked_at"] = now()
+        health["since"] = (before.get("since") if before.get("kind") == health["kind"] and before.get("since")
+                           else now())
+        if health["ok"]:
+            counts["ok"] += 1
+            counts["recovered"] += int(before.get("ok") is False)
+        else:
+            counts["broken"] += 1
+        await db[CHANNEL_ACCOUNTS].update_one({"_id": acc["_id"]}, {"$set": {"health": health}})
+        # Tell the owner only when this problem is new (not on every daily run).
+        if health["ok"] or not notify or (before.get("ok") is False and before.get("kind") == health["kind"]):
+            continue
+        workspace_id = acc.get("workspace_id") or ""
+        user_id = await _owner_of(db, workspace_id) if workspace_id else ""
+        if not user_id:
+            continue
+        number = acc.get("display_phone_number") or acc.get("name") or "your number"
+        try:
+            await brand_notifier.notify(
+                db, user_id, workspace_id, "inbox_channel_problem",
+                title=f"Your WhatsApp number {number} needs attention",
+                message=(f"{health['text']} Customer messages to {number} won't reach Onebox until it's fixed. "
+                         "Open Onebox → Settings → Connections and click Reconnect."),
+                link=f"{base}/workspace/?tab=messages",
+                metadata={"platform": "whatsapp", "external_account_id": acc.get("external_account_id"),
+                          "kind": health["kind"]},
+                dedupe_key=f"whatsapp:{acc.get('external_account_id')}:{health['kind']}", dedupe_hours=24 * 7)
+            counts["notified"] += 1
+        except Exception as e:  # one owner's alert failing must not stop the others' checks
+            print(f"[WhatsApp] health alert failed for {workspace_id}: {e}", flush=True)
+    return counts
+
+
 async def number_status(db, workspace_id: str) -> list[dict]:
     """Every WhatsApp number this workspace has connected, with its live status from Meta
     and when its last customer message arrived (so the screen can confirm it's working)."""
@@ -311,20 +407,15 @@ async def number_status(db, workspace_id: str) -> list[dict]:
     from .entities import CONVERSATIONS, Direction
     out: list[dict] = []
     async for acc in db[CHANNEL_ACCOUNTS].find({"workspace_id": workspace_id, "platform": Platform.WHATSAPP.value}):
-        info: dict = {}
-        problem = ""
-        token, pn = acc.get("access_token") or "", acc.get("external_account_id") or ""
-        if token and pn:
-            async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-                for fields in (_PHONE_FIELDS, _PHONE_FIELDS_MIN):
-                    try:
-                        info = await _call(client, "GET", pn, token, params={"fields": fields})
-                        problem = ""
-                        break
-                    except WhatsAppConnectError as e:
-                        problem = str(e)
-                    except httpx.HTTPError:
-                        problem = "Meta didn't answer"
+        pn = acc.get("external_account_id") or ""
+        info, problem, transient = await _fetch_number(acc)
+        if not transient:
+            # Looking is checking: a number that works again clears the Reconnect warning now,
+            # not at tomorrow's daily check.
+            health = {**health_of(info, problem), "checked_at": now()}
+            prev = acc.get("health") or {}
+            health["since"] = prev.get("since") if prev.get("kind") == health["kind"] and prev.get("since") else now()
+            await db[CHANNEL_ACCOUNTS].update_one({"_id": acc["_id"]}, {"$set": {"health": health}})
         conv_ids = [str(c["_id"]) async for c in db[CONVERSATIONS].find(
             {"workspace_id": workspace_id, "channel_account_id": str(acc["_id"])}, {"_id": 1})]
         last = None
@@ -334,9 +425,10 @@ async def number_status(db, workspace_id: str) -> list[dict]:
                  "direction": Direction.INBOUND.value},
                 sort=[("received_at", -1)], projection={"received_at": 1})
         lines = describe_number(info) if info else []
-        if problem:
-            lines.insert(0, {"level": "bad", "text": "Uri Social can't reach this number at Meta any more. "
-                             "Please reconnect it."})
+        if problem and not transient:
+            lines.insert(0, {"level": "bad", "text": _UNREACHABLE})
+        elif transient:
+            lines.insert(0, {"level": "warn", "text": "Meta didn't answer just now, so this status may be out of date."})
         out.append({
             "external_account_id": pn,
             "name": info.get("verified_name") or acc.get("name") or "WhatsApp",
@@ -344,7 +436,7 @@ async def number_status(db, workspace_id: str) -> list[dict]:
             "coexistence": bool(acc.get("coexistence")),
             "connected_at": acc.get("connected_at"),
             "last_customer_message_at": (last or {}).get("received_at"),
-            "needs_reconnect": bool(problem),
+            "needs_reconnect": bool(problem) and not transient,
             "status": lines,
         })
     return out
