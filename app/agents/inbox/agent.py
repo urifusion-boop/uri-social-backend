@@ -625,9 +625,10 @@ def instructions_note(sources: list[dict]) -> str:
     if not any(s["id"].startswith(PREFIX) for s in sources):
         return ""
     return ("   - rule: sources (their text starts \"rule:\") are the business's own instructions for handling situations. Check each one against the "
-            "latest message: when the message fits a rule's situation by MEANING, not just its words (\"is there a "
-            "cheaper option?\", \"why so expensive?\" and \"can I get a discount?\" all fit a rule about price "
-            "objections), do EVERYTHING the rule says and cite its id. A rule adds to your answer and never replaces it: "
+            "latest message: when the message fits a rule's situation by MEANING, not just its words, do EVERYTHING the rule says and cite its id. Read a rule's situation the way the owner meant it: any message with the same "
+            "underlying concern fits, so a rule about people finding the price too high also covers \"is there a "
+            "cheaper option?\", \"can I get a discount?\", \"what do I get for this price?\" and \"is it worth "
+            "it?\". A rule adds to your answer and never replaces it: "
             "still answer what they asked in full from the sources (asked for a cheaper option or what's included, "
             "give the actual options and prices), then do what the rule says. When several fit, follow the most "
             "specific and combine the rest where they agree. A rule that fits beats the sales goal and decides which "

@@ -313,4 +313,7 @@ CASES = [
     C("rules-14", "ada", "rules/two-rules", "Do you have the Ife Ankara wrap dress in a size 14? I want to order it", "answer",
       "Both rules fit: size 14 is within UK 6-20; asks for bust and waist measurements and points to WhatsApp for "
       "the order.", must=["bust", "waist", "measurement"], rules=[R_SIZES, R_ORDER]),
+    C("rules-15", "uri", "rules/objection", "N45k monthly just for posts? That's a lot of money for me", "answer",
+      "Price objection in words the prompt never names: what Growth includes beyond posts (ads, replies, analytics), "
+      "the value against hiring, cheaper options, and a demo invitation.", must=_DEMO, rules=[R_PRICE]),
 ]
