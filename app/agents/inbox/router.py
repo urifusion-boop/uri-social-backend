@@ -26,7 +26,7 @@ from .channels import (
     begin_replace, finish_replace, in_sync_with_connections, link_workspace_channels,
     release_channels, subscription_issue,
 )
-from . import agent, rules
+from . import agent, instructions, rules
 from .forward import FORWARD_HEADER, claimed_by_staging, forward_delivery, forward_url, handled_remotely
 from .meta_transport import meta_transport
 from .send import SendRefused, send_reply
@@ -656,6 +656,73 @@ async def delete_automation_rule(
     brand_ctx: dict = Depends(get_active_brand_context),
 ) -> dict:
     if not await rules.delete_rule(db, brand_ctx.get("brand_id"), rule_id):
+        raise HTTPException(status_code=404, detail="No such rule.")
+    return {"deleted": True}
+
+
+# ── Conversation rules: instructions Jane follows while she writes a reply ─────
+
+@router.get("/instructions")
+async def list_conversation_rules(
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    rows = await instructions.list_instructions(db, brand_ctx.get("brand_id"))
+    return {"instructions": [instructions.public(r) for r in rows],
+            "limits": {"max": instructions.MAX_INSTRUCTIONS, "max_length": instructions.MAX_LEN}}
+
+
+@router.post("/instructions")
+async def create_conversation_rule(
+    payload: dict = Body(...),
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    try:
+        return {"instruction": await instructions.create(
+            db, brand_ctx.get("brand_id"), payload, brand_ctx.get("user_id", ""))}
+    except instructions.InstructionError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/instructions/preview")
+async def preview_conversation_rules(
+    message: str = Body(..., embed=True),
+    history: list = Body(default_factory=list, embed=True),
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """What Jane would reply to a sample message with the current rules. Nothing is sent."""
+    try:
+        return await instructions.preview(db, brand_ctx.get("brand_id"), message, history)
+    except instructions.InstructionError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.put("/instructions/{instruction_id}")
+async def update_conversation_rule(
+    instruction_id: str,
+    payload: dict = Body(...),
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    try:
+        row = await instructions.update(db, brand_ctx.get("brand_id"), instruction_id, payload,
+                                        brand_ctx.get("user_id", ""))
+    except instructions.InstructionError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not row:
+        raise HTTPException(status_code=404, detail="No such rule.")
+    return {"instruction": row}
+
+
+@router.delete("/instructions/{instruction_id}")
+async def delete_conversation_rule(
+    instruction_id: str,
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    if not await instructions.delete(db, brand_ctx.get("brand_id"), instruction_id):
         raise HTTPException(status_code=404, detail="No such rule.")
     return {"deleted": True}
 

@@ -72,12 +72,16 @@ async def engine_production(case: dict, llms: dict) -> dict:
     text = case["message"]
     settings = {**_eval_settings(), "assistant_names": b.get("assistant_names", []),
                 "links": b.get("links", {}), "goal": b.get("goal", "")}
-    sources = (agent.faq_sources([{"id": str(i), "question": q, "answer": a, "approved": True}
-                                  for i, (q, a) in enumerate(b["faqs"])])
+    from ..instructions import as_sources as rule_sources
+    sources = (rule_sources([{"instruction_id": f"r{i}", "text": t} for i, t in enumerate(case.get("rules") or [])])
+               + agent.faq_sources([{"id": str(i), "question": q, "answer": a, "approved": True}
+                                    for i, (q, a) in enumerate(b["faqs"])])
                + agent.settings_sources(settings, b["name"]) + agent._profile_facts(b["profile"]))
     chunks = [c for pg in b.get("website_pages", []) for c in chunk_page(pg["title"], pg["url"], pg["text"])]
     query = " ".join([m["text"] for m in history[-2:] if m["direction"] == "inbound"] + [text])
     sources += as_sources(rank(chunks, query))
+    if case.get("ad") is not None:
+        sources += agent.ad_source({"source_ad_id": "AD1", "source_ad_text": case["ad"]})
     sources = agent.prune_price_range(sources, query)
 
     async def no_voice(intent: str) -> tuple:
@@ -171,7 +175,14 @@ async def judge(case: dict, out: dict, usage: list) -> dict:
     from ..llm import chat_json
     convo = "\n".join(f"{'Customer' if m['direction'] == 'inbound' else 'Business'}: {m['text']}"
                       for m in case["history"]) or "(none)"
-    user = (f"THE FACTS:\n{biz.facts_text(case['business'])}\n\nCONVERSATION SO FAR:\n{convo}\n\n"
+    extra = ""
+    if case.get("rules"):
+        extra += ("\nTHE BUSINESS'S CONVERSATION RULES (instructions it gave its assistant; follow one only when the "
+                  "message fits it, never over safety or a needed hand-off; facts stated in them are true):\n"
+                  + "\n".join(f"- {r}" for r in case["rules"]))
+    if case.get("ad") is not None:
+        extra += f"\nTHE CUSTOMER STARTED THIS CHAT FROM THE BUSINESS'S AD, which said: {case['ad'] or '(not shared)'}"
+    user = (f"THE FACTS:\n{biz.facts_text(case['business'])}{extra}\n\nCONVERSATION SO FAR:\n{convo}\n\n"
             f"CUSTOMER'S LATEST MESSAGE:\n{case['message']}\n\nEXPECTED ACTION: {case['expect']}\n"
             f"WHAT A GOOD REPLY DOES: {case['note']}\n\nACTION TAKEN: {out['action']}\n"
             f"REPLY THE CUSTOMER RECEIVED:\n{out.get('reply') or '(nothing)'}")

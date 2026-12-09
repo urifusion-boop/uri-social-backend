@@ -39,6 +39,12 @@ class SignatureError(Exception):
     """The request did not come from Meta, or was tampered with in flight."""
 
 
+def ad_text(*parts) -> str:
+    """The ad's own words from a referral (headline, body or title), tidied and capped. Shown to
+    Jane as what the ad said; never used to decide that a chat came from an ad."""
+    return " | ".join(" ".join(str(p).split()) for p in parts if p and str(p).strip())[:500]
+
+
 def verify_signature(raw_body: bytes, header: str, app_secret: str) -> bool:
     """Meta's X-Hub-Signature-256 over the raw request body.
 
@@ -160,6 +166,8 @@ def parse_meta_event(payload: dict) -> list[dict]:
             ad_id = str(ref.get("ad_id") or "") if (ref.get("source") or "").upper() in ("ADS", "") else ""
             events.append({
                 "source_ad_id": ad_id,
+                # What the ad said, when Meta includes it, so Jane can pick up where the ad left off.
+                "source_ad_text": ad_text((ref.get("ads_context_data") or {}).get("ad_title")) if ad_id else "",
                 "type": "dm",
                 "external_account_id": account_id,
                 "external_user_id": str((m.get("sender") or {}).get("id") or ""),
@@ -240,6 +248,8 @@ async def _upsert_conversation(db, workspace_id: str, channel_account_id: str,
         if ev.get(field):
             on_insert[field] = ev[field]
             on_insert["attribution_evidence"] = "referral" if ev["type"] == "dm" else "provider_webhook"
+    if ev.get("source_ad_id") and ev.get("source_ad_text"):
+        on_insert["source_ad_text"] = ev["source_ad_text"]
     on_insert["created_at"] = now()
 
     set_fields: dict[str, Any] = {
@@ -267,7 +277,8 @@ async def _upsert_conversation(db, workspace_id: str, channel_account_id: str,
     if ev.get("source_ad_id") and not doc.get("source_ad_id"):
         await db[CONVERSATIONS].update_one(
             {"_id": doc["_id"], "source_ad_id": {"$in": ["", None]}},
-            {"$set": {"source_ad_id": ev["source_ad_id"], "attribution_evidence": "referral"}})
+            {"$set": {"source_ad_id": ev["source_ad_id"], "attribution_evidence": "referral",
+                      "source_ad_text": ev.get("source_ad_text") or ""}})
     return str(doc["_id"])
 
 

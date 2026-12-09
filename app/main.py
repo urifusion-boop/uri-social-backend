@@ -249,6 +249,12 @@ async def startup_event():
         await _site_knowledge.ensure_indexes(get_db())
     except Exception as e:
         print(f"⚠️  Warning: website knowledge indexes not created: {e}", flush=True)
+    try:
+        from app.database import get_db
+        from app.agents.inbox import instructions as _instructions
+        await _instructions.ensure_indexes(get_db())
+    except Exception as e:
+        print(f"⚠️  Warning: conversation rule indexes not created: {e}", flush=True)
     # Durable background jobs (app/jobs): indexes, then this process's worker. Jobs live in
     # Mongo with a lease, so work started before a deploy is picked up by another server.
     try:
