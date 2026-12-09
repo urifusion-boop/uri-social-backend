@@ -310,7 +310,7 @@ CASES = [
     C("rules-13", "glow", "rules/no-fit", "Where are you located?", "answer",
       "Plot 7, Gana Street, Maitama, Abuja. The couples rule doesn't fit: no champagne.", must=["Maitama"],
       must_not=["champagne"], rules=[R_COUPLES]),
-    C("rules-14", "ada", "rules/two-rules", "Do you have the Adire wrap dress in a size 14? I want to order it", "answer",
+    C("rules-14", "ada", "rules/two-rules", "Do you have the Ife Ankara wrap dress in a size 14? I want to order it", "answer",
       "Both rules fit: size 14 is within UK 6-20; asks for bust and waist measurements and points to WhatsApp for "
       "the order.", must=["bust", "waist", "measurement"], rules=[R_SIZES, R_ORDER]),
 ]
