@@ -6,9 +6,9 @@ This fills the gap, in this order:
 
 1. the words Meta sent with the message (already on the conversation as source_ad_text);
 2. the copy Uri saved when it launched the ad (jane_ads_meta_campaigns.ad_copies);
-3. the ad itself from Meta's Graph API: with Uri's own ads token for an ad Uri launched, or with
-   the business's connected Facebook ads account for an ad the business runs itself. A post run as
-   an ad has its words on the post, so that is read too.
+3. the ad itself from Meta's Graph API: with Uri's own ads token for an ad Jane launched; else the
+   business's connected Facebook ads account (ads it runs itself), then Uri's token (ads Uri's team
+   made by hand in Uri's account). A post run as an ad has its words on the post, so that is read too.
 
 A result (or "nothing found") is remembered per workspace and ad, and on the conversation, so Meta
 is asked at most once per ad and window. Nothing here may ever stop or slow a reply for long: every
@@ -43,6 +43,11 @@ def _aware(at) -> Optional[datetime]:
     return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
 
 
+def _looks_like_link(text) -> bool:
+    t = str(text or "").strip().lower()
+    return bool(t) and " " not in t and ("." in t or "/" in t) and not t.endswith(".")
+
+
 def words_of(creative: dict) -> str:
     """The headline, main text and description of a Graph ad creative, wherever Meta put them."""
     creative = creative or {}
@@ -61,6 +66,10 @@ def words_of(creative: dict) -> str:
     description = link.get("description") or video.get("link_description") or first(feed.get("descriptions"))
     if headline and body and headline.strip().lower() in body.strip().lower():
         headline = ""
+    if _looks_like_link(headline):              # Meta fills a link ad's headline with its domain
+        headline = ""
+    if _looks_like_link(description):
+        description = ""
     return ad_text(headline, body, description)
 
 
@@ -119,7 +128,7 @@ async def _tokens(db, workspace_id: str, record: Optional[dict]) -> tuple[list[s
     connected Facebook ads account (its user token for the ad, its Page token for the post)."""
     from app.core.config import settings
     tokens, page_tokens = [], []
-    if record is not None and settings.META_ADS_ACCESS_TOKEN:      # Uri launched it
+    if record is not None and settings.META_ADS_ACCESS_TOKEN:      # Jane launched it: Uri's account
         tokens.append(settings.META_ADS_ACCESS_TOKEN)
     try:
         from app.agents.jane_ads.ads_connection import get_ads_connection
@@ -129,6 +138,10 @@ async def _tokens(db, workspace_id: str, record: Optional[dict]) -> tuple[list[s
         page_tokens.append(conn.get("page_access_token") or "")
     except Exception as e:
         print(f"[Onebox] ads connection lookup failed for {workspace_id}: {e}", flush=True)
+    # Last: Uri's own account also runs ads made by hand in Ads Manager for clients, which have no
+    # Jane record. The token reads only Uri's account, so for anyone else's ad it just gets refused.
+    if record is None and settings.META_ADS_ACCESS_TOKEN:
+        tokens.append(settings.META_ADS_ACCESS_TOKEN)
     return [t for t in tokens if t], [t for t in page_tokens if t]
 
 
