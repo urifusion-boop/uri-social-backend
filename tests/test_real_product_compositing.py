@@ -178,6 +178,9 @@ async def test_switched_off_keeps_the_redraw():
     forensic.assert_called_once()
 
 
-def test_on_by_default_for_content_generation():
-    from app.agents.social_media_manager.routers.complete_social_manager import ContentGenerationRequest
-    assert ContentGenerationRequest.model_fields["use_true_compositing"].default is True
+def test_requested_by_default_but_gated_off_by_env():
+    """Requests still ask for it, but nothing is pasted unless PRODUCT_REAL_COMPOSITING=1."""
+    import inspect
+    from app.agents.social_media_manager.routers import complete_social_manager as csm
+    assert csm.ContentGenerationRequest.model_fields["use_true_compositing"].default is True
+    assert 'os.getenv("PRODUCT_REAL_COMPOSITING", "0") == "1"' in inspect.getsource(csm)

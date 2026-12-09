@@ -283,8 +283,8 @@ class ContentGenerationRequest(BaseModel):
     post_type: str = "feed"   # feed | carousel | story
     # Paste the customer's real product (cut out of their photo) into the image instead
     # of having the AI redraw it — redraws got labels, phone numbers and logos wrong
-    # (prod, 7 Dec 2026). On by default; PRODUCT_REAL_COMPOSITING=0 turns it off for
-    # everyone. See ImageContentService._generate_platform_image(composite_real_product).
+    # (prod, 7 Dec 2026). OFF unless PRODUCT_REAL_COMPOSITING=1 (9 Dec 2026): pasted
+    # products looked stuck on, and label accuracy is being fixed upstream first. See ImageContentService._generate_platform_image(composite_real_product).
     use_true_compositing: bool = True
     num_slides: int = 3        # carousel only (2–10; 10 is Instagram's carousel limit)
     acknowledged_incomplete_profile: bool = False  # OPTION 1: User acknowledged incomplete profile warning
@@ -7067,7 +7067,7 @@ async def _generate_image_bg(
     product is pasted into the image instead of redrawn by the AI (see
     ImageContentService._generate_platform_image's composite_real_product). Falls back
     to the redraw when no clean product can be cut out; never applies when several
-    images are being combined. PRODUCT_REAL_COMPOSITING=0 switches it off everywhere.
+    images are being combined. Off unless PRODUCT_REAL_COMPOSITING=1.
     reference_images/reference_image_meta: see ImageContentService.
     _generate_platform_image's docstring — more than one entry switches to the
     multi-reference combine path there.
@@ -7490,7 +7490,7 @@ async def _generate_image_bg(
                 slide_index=slide_index,
                 total_slides=total_slides,
                 composite_real_product=use_true_compositing
-                and os.getenv("PRODUCT_REAL_COMPOSITING", "1") != "0",
+                and os.getenv("PRODUCT_REAL_COMPOSITING", "0") == "1",
             )
 
         if not image_result.get("status"):
