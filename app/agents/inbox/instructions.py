@@ -47,12 +47,19 @@ def normalize(raw: Optional[dict]) -> dict:
     return {"text": text, "enabled": raw.get("enabled", True) is not False}
 
 
+def _iso(at) -> Optional[str]:
+    """UTC with its offset: Mongo hands datetimes back without a timezone, and a browser reads a
+    bare time as local."""
+    if not at:
+        return None
+    from datetime import timezone
+    return (at if at.tzinfo else at.replace(tzinfo=timezone.utc)).isoformat()
+
+
 def public(doc: dict) -> dict:
     return {"id": doc["instruction_id"], "text": doc["text"], "enabled": doc.get("enabled", True),
-            "followed_count": doc.get("followed_count", 0),
-            "last_followed_at": doc["last_followed_at"].isoformat() if doc.get("last_followed_at") else None,
-            "created_at": doc["created_at"].isoformat() if doc.get("created_at") else None,
-            "updated_at": doc["updated_at"].isoformat() if doc.get("updated_at") else None}
+            "followed_count": doc.get("followed_count", 0), "last_followed_at": _iso(doc.get("last_followed_at")),
+            "created_at": _iso(doc.get("created_at")), "updated_at": _iso(doc.get("updated_at"))}
 
 
 async def list_instructions(db, workspace_id: str, only_enabled: bool = False) -> list[dict]:

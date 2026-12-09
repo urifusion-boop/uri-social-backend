@@ -92,6 +92,12 @@ def test_create_edit_switch_off_and_delete():
     assert run(instructions.list_instructions(d, WS)) == []
 
 
+def test_times_always_carry_their_utc_offset():
+    naive = datetime(2026, 12, 9, 12, 0)                      # as Mongo returns it
+    out = instructions.public({"instruction_id": "a", "text": "t", "created_at": naive, "updated_at": naive})
+    assert out["created_at"].endswith("+00:00") and out["last_followed_at"] is None
+
+
 def test_a_workspace_can_have_at_most_thirty_rules():
     d = db()
     for i in range(instructions.MAX_INSTRUCTIONS):
