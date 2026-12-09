@@ -78,7 +78,11 @@ def test_wrong_small_print_is_replaced_by_the_real_label():
         return (a * b).sum() / np.sqrt((a * a).sum() * (b * b).sum())
 
     assert corr(result, expected) > 0.8
-    assert corr(result, expected) > corr(result, scene) + 0.1
+    assert corr(result, expected) > corr(result, scene)
+    # On the very pixels where the digits differ, the result is far closer to the real ones.
+    to_real = np.abs(result.astype(int) - expected.astype(int)).sum(axis=2)[differs].mean()
+    to_drawn = np.abs(result.astype(int) - scene.astype(int)).sum(axis=2)[differs].mean()
+    assert to_real < 0.5 * to_drawn
 
 
 def test_a_label_covered_by_something_is_left_alone():

@@ -33,6 +33,10 @@ MIN_LIKENESS = 0.30
 # How far the real label's colour balance moves toward the scene's light (L, a, b). Less
 # than all the way, so the label's own colours survive.
 LIGHT_MATCH = (0.6, 0.8, 0.8)
+# Only the inside of the label is replaced: the edge of what gets laid over stays this share of
+# the label's size in from its box, so the pack's own outline, seal and whatever is around it
+# stay as drawn (a box drawn a little loose otherwise brought the photo's background along).
+INSET = 0.05
 
 Box = Tuple[float, float, float, float]  # x0, y0, x1, y1 as fractions of the picture
 
@@ -54,7 +58,8 @@ def label_box(product: Image.Image) -> Optional[Box]:
     prompt = (
         "This photo shows one product. Give the box around its printed label: the sticker or "
         "printed area carrying the brand, product name and text. For a pouch, box or carton whose "
-        "whole front is printed, box that printed front. Fractions of the photo's width and height, "
+        "whole front is printed, box that printed front. Keep the box INSIDE the product: no pack "
+        "edge, seal, cap, shadow or background around it. Fractions of the photo's width and height, "
         "0 to 1, from the top left. If it has no printed label, use null.\n"
         'Reply with JSON only: {"box": [x0, y0, x1, y1]}'
     )
@@ -129,6 +134,9 @@ def put_back(scene: np.ndarray, product: Image.Image, box: Box, name: str = "") 
     x0, y0, x1, y1 = int(box[0] * rw), int(box[1] * rh), int(box[2] * rw), int(box[3] * rh)
     area = np.zeros((rh, rw), np.uint8)
     area[y0:y1, x0:x1] = 255
+    dx, dy = int(INSET * (x1 - x0)), int(INSET * (y1 - y0))
+    inner = np.zeros((rh, rw), np.uint8)
+    inner[y0 + dy:y1 - dy, x0 + dx:x1 - dx] = 255
 
     sift = cv2.SIFT_create(nfeatures=5000)
     kr, dr = sift.detectAndCompute(cv2.cvtColor(ref, cv2.COLOR_BGR2GRAY), area)
@@ -158,9 +166,7 @@ def put_back(scene: np.ndarray, product: Image.Image, box: Box, name: str = "") 
         return scene, False
 
     warped = cv2.warpPerspective(ref, H, (sw, sh), flags=cv2.INTER_LANCZOS4)
-    mask = cv2.warpPerspective(area, H, (sw, sh), flags=cv2.INTER_LINEAR)
-    # Keep clear of the label's very edge, where the drawn and real outlines differ slightly.
-    mask = cv2.erode(mask, np.ones((5, 5), np.uint8))
+    mask = cv2.warpPerspective(inner, H, (sw, sh), flags=cv2.INTER_LINEAR)
     likeness = _likeness(cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY), gray_scene, mask)
     if likeness < MIN_LIKENESS:
         print(f"🏷️ {name or 'Label'}: covered or drawn differently (likeness {likeness:.2f}) — left as drawn")
@@ -173,7 +179,8 @@ def put_back(scene: np.ndarray, product: Image.Image, box: Box, name: str = "") 
     for c, k in enumerate(LIGHT_MATCH):
         real[..., c] += k * (drawn[..., c][sel].mean() - real[..., c][sel].mean())
     warped = cv2.cvtColor(np.clip(real, 0, 255).astype(np.uint8), cv2.COLOR_LAB2BGR)
-    soft = cv2.GaussianBlur(mask, (0, 0), 2.0).astype(np.float32)[..., None] / 255.0
+    soft = cv2.GaussianBlur(cv2.erode(mask, np.ones((3, 3), np.uint8)), (0, 0), 3.0)
+    soft = soft.astype(np.float32)[..., None] / 255.0
     out = (warped * soft + scene * (1 - soft)).astype(np.uint8)
     print(f"🏷️ {name or 'Label'}: real label put back ({n_in} matching points, likeness {likeness:.2f})")
     return out, True
