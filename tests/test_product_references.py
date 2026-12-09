@@ -155,7 +155,8 @@ async def _generate_with(picked):
         return {"success": True, "url": _data_url(Image.new("RGB", (w, h), (10, 120, 200)))}
 
     spec = {"product_type": "pack", "label": {"present": True, "text_lines": ["Name"]}}
-    with patch("app.utils.background_removal.remove_background", new=AsyncMock(return_value="data:image/png;base64,AA")), \
+    with patch.dict("os.environ", {"LABEL_PUTBACK": "0"}), \
+         patch("app.utils.background_removal.remove_background", new=AsyncMock(return_value="data:image/png;base64,AA")), \
          patch.object(ImageContentService, "_call_dalle_api", new=fake_dalle), \
          patch.object(pr, "products_for_post", new=AsyncMock(return_value=picked)), \
          patch.object(ProductAnalysisService, "analyze_product_forensically", new=AsyncMock(return_value=spec)) as forensic:
@@ -198,3 +199,32 @@ def test_a_plain_photo_works_as_before():
     assert result["status"]
     assert calls["reference_image"] == "data:image/png;base64,AA"  # the background-removed cut-out
     assert "THE PRODUCTS IN THIS IMAGE" not in calls["prompt"] and "phone-screen" not in calls["prompt"]
+
+
+def test_each_picked_product_has_its_label_looked_for_while_the_image_is_made():
+    from app.agents.social_media_manager.services import label_restore
+    from app.agents.social_media_manager.services.image_content_service import ImageContentService
+    picked = [{"image": _product(300, 500, (200, 60, 40), i), "name": n} for i, n in enumerate(["A", "B"])]
+    seen = {}
+
+    async def fake_put_back(resp, products):
+        seen["names"] = [p["name"] for p in products]
+        seen["boxes"] = await asyncio.gather(*[p["box"] for p in products])
+        return resp
+
+    async def run():
+        with patch.dict("os.environ", {"LABEL_PUTBACK": "1"}), \
+             patch.object(label_restore, "label_box", return_value=(0.1, 0.2, 0.9, 0.8)), \
+             patch.object(ImageContentService, "_put_back_labels", new=fake_put_back), \
+             patch("app.utils.background_removal.remove_background", new=AsyncMock(return_value="data:image/png;base64,AA")), \
+             patch.object(ImageContentService, "_call_dalle_api",
+                          new=AsyncMock(return_value={"success": True, "url": _data_url(Image.new("RGB", (64, 64)))})), \
+             patch.object(pr, "products_for_post", new=AsyncMock(return_value=picked)), \
+             patch.object(ProductAnalysisService, "analyze_product_forensically", new=AsyncMock(return_value={})):
+            return await ImageContentService._generate_platform_image(
+                platform="instagram", content="A and B", seed_content="A and B",
+                brand_context={"brand_name": "X"}, reference_image="https://example.com/u.png")
+
+    assert asyncio.run(run())["status"]
+    assert seen["names"] == ["A", "B"]
+    assert seen["boxes"] == [(0.1, 0.2, 0.9, 0.8)] * 2

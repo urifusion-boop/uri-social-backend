@@ -3,6 +3,7 @@ from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import asyncio
+import os
 from typing import Dict, List, Any, Optional
 from datetime import datetime
 from bson import ObjectId
@@ -1272,6 +1273,9 @@ Follow these rules precisely for every image. No exceptions.
             real_product = None  # PIL image of the customer's real product, when it gets pasted
             real_product_rect = None  # where it goes, (x, y, w, h) on the final image
             product_reference_images: List[str] = []  # one per product when a grid upload names several
+            # The products whose real labels are laid back over the drawn ones afterwards
+            # (label_restore): {"image", "name", "box"} with box an awaitable until then.
+            label_products: List[dict] = []
 
             if reference_image and not is_multi_reference:
                 try:
@@ -1315,6 +1319,16 @@ Follow these rules precisely for every image. No exceptions.
                         # used, each as its own clear reference. A plain photo comes back as one.
                         picked = await products_for_post(reference_image, content or "", seed_content or "")
                         from_grid = bool(picked) and bool(picked[0]["name"])
+                        if picked and os.getenv("LABEL_PUTBACK", "1") != "0":
+                            from app.agents.social_media_manager.services.label_restore import label_box
+                            _loop_lb = asyncio.get_running_loop()
+                            for _p in picked:
+                                _big = enlarge_for_reading(_p["image"])
+                                label_products.append({
+                                    "image": _big, "name": _p["name"],
+                                    # Found while the image is being made.
+                                    "box": _loop_lb.run_in_executor(None, label_box, _big),
+                                })
 
                         if len(picked) >= 2:
                             product_reference_images = [
@@ -1622,6 +1636,8 @@ OVERALL:
                 image_response['url'] = ImageContentService._paste_real_product(
                     image_response['url'], real_product, real_product_rect, (specs["width"], specs["height"])
                 )
+            elif label_products:
+                image_response = await ImageContentService._put_back_labels(image_response, label_products)
 
             if image_response.get('success'):
                 # Composite brand logo onto generated image for all models.
@@ -1712,6 +1728,25 @@ OVERALL:
         except Exception as e:
             print(f"⚠️ Real product cut-out failed ({e}) — the AI will draw it instead")
             return None, False
+
+    @staticmethod
+    async def _put_back_labels(image_response: Dict[str, Any], label_products: List[dict]) -> Dict[str, Any]:
+        """The generated image with each product's real label laid over the drawn one (see
+        label_restore). Anything that fails leaves the image as the model made it."""
+        try:
+            boxes = await asyncio.gather(*[p["box"] for p in label_products], return_exceptions=True)
+            if not image_response.get("success") or not str(image_response.get("url", "")).startswith("data:"):
+                return image_response
+            ready = [{**p, "box": b} for p, b in zip(label_products, boxes) if b and not isinstance(b, Exception)]
+            if not ready:
+                return image_response
+            from app.agents.social_media_manager.services.label_restore import restore_in_data_url
+            loop = asyncio.get_running_loop()
+            image_response["url"] = await loop.run_in_executor(
+                None, restore_in_data_url, image_response["url"], ready)
+        except Exception as e:
+            print(f"⚠️ Label put-back skipped ({e})")
+        return image_response
 
     @staticmethod
     def _paste_real_product(image_data_url: str, product, rect, target_size) -> str:
