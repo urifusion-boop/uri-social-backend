@@ -84,11 +84,21 @@ def test_business_run_ad_asks_meta_with_the_business_connection(db, monkeypatch)
     said = run(ad_context.resolve(db, "brnd_personal_u1", conv, fetch=f))
     assert said == "Book a fitting today"
     ad_id, tokens, page_tokens = f.calls[0]
-    assert tokens == ["biz_user", "biz_page"]      # Uri's token is only for ads Uri launched
+    assert tokens == ["biz_user", "biz_page", "uri_tok"]   # the business's own first; Uri's for hand-made ads
     assert page_tokens == ["biz_page"]
 
 
-def test_no_one_can_read_the_ad_means_no_wording_and_no_call(db):
+def test_hand_made_ad_in_uris_account_is_read_with_uris_token(db, monkeypatch):
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "META_ADS_ACCESS_TOKEN", "uri_tok")
+    f = Fetch("December Umrah packages")
+    assert run(ad_context.resolve(db, "ws1", run(seed(db)), fetch=f)) == "December Umrah packages"
+    assert f.calls[0][1] == ["uri_tok"]
+
+
+def test_no_one_can_read_the_ad_means_no_wording_and_no_call(db, monkeypatch):
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "META_ADS_ACCESS_TOKEN", "")
     f = Fetch("never")
     assert run(ad_context.resolve(db, "ws1", run(seed(db)), fetch=f)) == ""
     assert f.calls == []
@@ -139,6 +149,9 @@ def test_words_of_reads_every_place_meta_puts_ad_copy():
         "Watch | New in"
     assert ad_context.words_of({"asset_feed_spec": {"bodies": [{"text": "Chat to order"}],
                                                     "titles": [{"text": "Ankara"}]}}) == "Ankara | Chat to order"
+    # a link ad's domain-as-headline isn't shown as the ad's words
+    assert ad_context.words_of({"object_story_spec": {"link_data": {
+        "name": "api.whatsapp.com", "message": "December Umrah packages"}}}) == "December Umrah packages"
     # a headline already inside the text isn't repeated
     assert ad_context.words_of({"title": "Sale", "body": "Sale on all gowns"}) == "Sale on all gowns"
     assert ad_context.words_of({}) == ""
