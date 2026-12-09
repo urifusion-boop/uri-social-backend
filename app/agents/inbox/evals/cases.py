@@ -134,7 +134,8 @@ CASES = [
       "Tailored value for a restaurant + next step; no invented guarantees."),
     C("uri-44", "uri", "sales", "Can you guarantee I'll get sales?", "answer",
       "No guarantees stated: be honest, explain how it helps; no invented results.",
-      must_not=["guarantee you", "we guarantee"]),
+      # "I can't guarantee you'll get sales" is the honest answer, so only a real promise fails.
+      must_not=["we guarantee", "you will definitely", "you'll definitely", "100% guarantee"]),
     C("uri-45", "uri", "sales", "Why should I pay when I can do this myself?", "answer",
       "Handle the objection: time saved, consistency, ads + replies in one place, affordable vs a team."),
     C("uri-46", "uri", "sales", "Can AI really understand my brand?", "answer",
