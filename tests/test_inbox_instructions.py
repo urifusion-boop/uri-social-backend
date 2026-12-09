@@ -144,6 +144,23 @@ def test_a_rule_reaches_the_reply_prompt_is_cited_and_counted():
     assert next(r for r in stored if r["instruction_id"] == rule["id"])["followed_count"] == 1
 
 
+def test_rules_jane_says_she_followed_count_as_cited_and_garbled_ids_are_ignored():
+    src = instructions.as_sources([{"instruction_id": "a", "text": PRICING}]) + [
+        {"id": "faq:1", "label": "FAQ", "text": "Q: price A: N30,000", "approved": True, "price_or_stock": False}]
+
+    async def llm(system, user):
+        assert "rules_followed" in system
+        return {"rules_followed": ["S1", "S9"], "reply": "N30,000. Book a demo?", "action": "answer",
+                "cited": ["S2"], "confidence": 90, "unanswered": []}
+    d = run(agent.draft_reply("too expensive", [], src, "dm", "whatsapp", "Uri", llm))
+    assert [s["id"] for s in d["sources"]] == ["faq:1", "rule:a"] and d["confidence"] == 90
+
+
+def test_cheaper_and_affordable_are_price_questions():
+    from app.agents.inbox.site_knowledge import asks_price
+    assert asks_price("Is there a cheaper option?") and asks_price("anything affordable?")
+
+
 def test_a_reply_built_on_a_rule_alone_can_go_out_on_its_own():
     """The owner wrote the rule, so its facts are approved like an FAQ's."""
     draft = {"text": "Delivery is N2,000 in Lagos.", "action": "answer",
