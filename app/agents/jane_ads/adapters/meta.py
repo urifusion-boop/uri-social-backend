@@ -287,6 +287,15 @@ def creative_text(creative) -> tuple[str, str]:
     return headline, description[:90].rstrip(" ,;:-")
 
 
+def ad_copy(ad_id: str, creative) -> dict:
+    """The words one launched ad runs with. A post run as an ad has no copy of its own here (its
+    caption is the post's), so its text stays blank and Onebox reads it from Meta instead."""
+    headline, description = creative_text(creative)
+    body = "" if getattr(creative, "existing_post", None) else (getattr(creative, "primary_text", "") or "").strip()
+    return {"ad_id": ad_id, "headline": "" if not body else headline, "text": body,
+            "description": "" if not body else description}
+
+
 class MetaAdPlatformAdapter(AdPlatformAdapter):
     """One instance per request/job. Backed by Mongo so the campaign_id ->
     business_id/ad_id mapping (and the conversation-count watermark) survives
@@ -896,6 +905,7 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                 creative_id, ad_id = await _creative_and_ad(
                     plan.creative, adset_id, video_id, video_thumbnail_url)
                 ad_ids = [ad_id]
+                ad_copies = [ad_copy(ad_id, plan.creative)]
                 adset_ids = [adset_id]
                 # Every other ad being tested: in an ad set already made, or a new one with
                 # the same targeting and an equal share of the budget.
@@ -917,6 +927,7 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                         extra_vid, extra_thumb = await self._upload_video_to_meta(extra.image_url)
                     _, extra_ad = await _creative_and_ad(extra, target_adset, extra_vid, extra_thumb, suffix)
                     ad_ids.append(extra_ad)
+                    ad_copies.append(ad_copy(extra_ad, extra))
         except Exception:
             await self._rollback_partial_launch(campaign_id, creative_id)
             raise
@@ -930,6 +941,8 @@ class MetaAdPlatformAdapter(AdPlatformAdapter):
                 "adset_ids": adset_ids,
                 "ad_ids": ad_ids,
                 "concepts": [c.concept for c in [plan.creative, *plan.concepts]],
+                # What each ad says, so Onebox can tell Jane what a customer who tapped it saw.
+                "ad_copies": ad_copies,
                 "business_id": plan.business_id,
                 "platform": "meta",
                 # Set only for a multi-platform campaign — see CampaignPlan.campaign_group_id.

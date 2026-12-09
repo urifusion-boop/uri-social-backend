@@ -957,6 +957,9 @@ async def gather(db, workspace_id: str, text: str, earlier: list[dict], *, conv:
     and a rule preview both use it, so a preview shows what a customer would get."""
     settings = await load_settings(db, workspace_id)
     profile = await _brand_profile(db, workspace_id)
+    if conv and conv.get("source_ad_id") and not (conv.get("source_ad_text") or "").strip():
+        from . import ad_context        # Meta didn't send the ad's words: Uri's launch copy, else Meta itself
+        conv = {**conv, "source_ad_text": await ad_context.resolve(db, workspace_id, conv)}
     sources = await knowledge_sources(db, workspace_id, settings) + ad_source(conv)
     query = " ".join([m["text"] for m in earlier[-2:] if m["direction"] == Direction.INBOUND.value] + [text])
     try:        # the business's own website: refreshed weekly in the background, never awaited here
