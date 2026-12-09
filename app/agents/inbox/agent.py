@@ -636,7 +636,8 @@ def instructions_note(sources: list[dict]) -> str:
             "next step to offer; facts written in a rule are approved facts. A rule never overrides rules 1, 3, "
             "6 and 7 or the hand-off cases in DECIDE, never adds facts it doesn't state, and is ignored when the message "
             "doesn't fit it: a complaint, a problem or a plain thanks gets no sales push unless a rule is about exactly "
-            "that.\n")
+            "that. Put \"rules_followed\": [ids of the rules you follow, [] for none] FIRST in your JSON, then write a "
+            "reply that does every part of each of them, its next step included, as well as answering.\n")
 
 
 _CONTACT_RE = re.compile(r"https?://\S+|www\.\S+|[\w.+-]+@[\w-]+\.[\w.]+|\+?\d[\d\s-]{7,}\d")
@@ -737,6 +738,12 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
 
     known = {s["id"]: s for s in sources}
     asked = [short.get(str(c).strip(), str(c).strip()) for c in (data.get("cited") or [])]
+    # Conversation rules Jane said she followed count as cited (instructions.py). Only ids that
+    # exist: a garbled rule id mustn't mark the whole reply as invented.
+    for c in data.get("rules_followed") or []:
+        rid = short.get(str(c).strip(), str(c).strip())
+        if rid.startswith("rule:") and rid in known and rid not in asked:
+            asked.append(rid)
     reply = str(data.get("reply") or "").strip()[:1000]
     cited = [c for c in asked if c in known]
     try:
