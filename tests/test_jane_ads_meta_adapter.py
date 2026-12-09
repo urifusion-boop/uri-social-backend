@@ -278,6 +278,8 @@ def test_launch_campaign_creates_full_chain_and_stores_record():
     assert record["business_id"] == "b1"
     assert record["last_conversation_count"] == 0
     assert record["conversations_measurable"] is True
+    # What the ad says is kept per ad, for Onebox to tell Jane what a customer tapped.
+    assert record["ad_copies"] == [{"ad_id": "ad_1", "headline": "h", "text": "p", "description": "p"}]
 
 
 def test_adset_always_declares_the_advantage_audience_flag():
