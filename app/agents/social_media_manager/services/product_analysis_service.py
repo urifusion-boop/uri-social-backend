@@ -187,16 +187,18 @@ CRITICAL RULES:
 
     @staticmethod
     async def _ask_vision(image_url: str, prompt: str, *, max_output: int, model: Optional[str] = None) -> str:
+        from app.agents.social_media_manager.services.product_references import vision_models
         from app.services.AIService import client
 
+        reader, _checker, effort = vision_models()
         loop = asyncio.get_running_loop()
         resp = await loop.run_in_executor(None, lambda: client.chat.completions.create(
-            model=model or ai_models.WRITER,
+            model=model or reader,
             messages=[{"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": image_url, "detail": "high"}},
                 {"type": "text", "text": prompt},
             ]}],
-            reasoning_effort=ai_models.RICH_EFFORT,
+            reasoning_effort=effort,
             max_completion_tokens=max_output + 1600,
         ))
         return (resp.choices[0].message.content or "").strip()
@@ -219,8 +221,9 @@ CRITICAL RULES:
             'Reply with JSON only: {"lines": ["..."], "changed": ["<what you fixed, if anything>"]}'
         )
         try:
+            from app.agents.social_media_manager.services.product_references import vision_models
             raw = await ProductAnalysisService._ask_vision(
-                image_url, prompt, max_output=1200, model=ai_models.DEEP)
+                image_url, prompt, max_output=1200, model=vision_models()[1])
             match = _re.search(r"\{.*\}", raw, _re.DOTALL)
             data = json.loads(match.group(0)) if match else {}
             checked = [str(x).strip() for x in data.get("lines") or [] if str(x).strip()]

@@ -31,6 +31,17 @@ _MIN_CELL_PX = 80
 # A cell this flat holds nothing (an empty margin or a black bar).
 _EMPTY_STD = 12.0
 MAX_PRODUCTS = 4
+
+
+def vision_models() -> tuple:
+    """(reader, checker, reasoning effort) for reading product photos: the shared model tiers
+    where this build has them (app.core.ai_models), else the richest model prod uses."""
+    try:
+        from app.core import ai_models
+
+        return ai_models.WRITER, ai_models.DEEP, ai_models.RICH_EFFORT
+    except ImportError:
+        return "gpt-5.5", "gpt-5.5", "medium"
 # Labels are read and redrawn from these pictures, so small screenshot crops are enlarged.
 READ_LONG_SIDE = 1400
 
@@ -112,9 +123,9 @@ def _sheet(cells: List[Image.Image], cell: int = 420) -> str:
 
 def _choose(cells: List[Image.Image], slide_text: str, context: str) -> List[dict]:
     """[{"index", "name"}] for the cells this post shows, in the order the post names them."""
-    from app.core import ai_models
     from app.services.AIService import client
 
+    reader, _checker, effort = vision_models()
     prompt = (
         f"These are {len(cells)} pictures cut from one image a business uploaded, numbered 1 to {len(cells)}.\n\n"
         f"The social media image being made says:\n\"\"\"\n{slide_text.strip()[:900]}\n\"\"\"\n"
@@ -127,12 +138,12 @@ def _choose(cells: List[Image.Image], slide_text: str, context: str) -> List[dic
         'Reply with JSON only: {"pictures": [{"n": 1, "product": "<name or null>"}], "use": [<n>, ...]}'
     )
     resp = client.chat.completions.create(
-        model=ai_models.WRITER,
+        model=reader,
         messages=[{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": _sheet(cells), "detail": "high"}},
             {"type": "text", "text": prompt},
         ]}],
-        reasoning_effort=ai_models.RICH_EFFORT,
+        reasoning_effort=effort,
         max_completion_tokens=2400,
     )
     raw = resp.choices[0].message.content or ""

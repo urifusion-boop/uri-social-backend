@@ -49,9 +49,10 @@ def label_box(product: Image.Image) -> Optional[Box]:
     """Where the printed label is on the product photo, as fractions; None if it has none.
 
     For a pouch, box or carton the whole printed front is its label."""
-    from app.agents.social_media_manager.services.product_references import to_data_url
-    from app.core import ai_models
+    from app.agents.social_media_manager.services.product_references import to_data_url, vision_models
     from app.services.AIService import client
+
+    reader, _checker, effort = vision_models()
 
     small = product.copy()
     small.thumbnail((900, 900))
@@ -65,12 +66,12 @@ def label_box(product: Image.Image) -> Optional[Box]:
     )
     try:
         resp = client.chat.completions.create(
-            model=ai_models.WRITER,
+            model=reader,
             messages=[{"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": to_data_url(small, "JPEG"), "detail": "high"}},
                 {"type": "text", "text": prompt},
             ]}],
-            reasoning_effort=ai_models.RICH_EFFORT,
+            reasoning_effort=effort,
             max_completion_tokens=1800,
         )
         raw = resp.choices[0].message.content or ""
