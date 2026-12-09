@@ -1271,6 +1271,7 @@ Follow these rules precisely for every image. No exceptions.
             cutout_url = reference_image  # Default to original if background removal fails
             real_product = None  # PIL image of the customer's real product, when it gets pasted
             real_product_rect = None  # where it goes, (x, y, w, h) on the final image
+            product_reference_images: List[str] = []  # one per product when a grid upload names several
 
             if reference_image and not is_multi_reference:
                 try:
@@ -1305,12 +1306,54 @@ Follow these rules precisely for every image. No exceptions.
                             cutout_url = "data:image/png;base64," + _b64one.b64encode(_buf_one.getvalue()).decode()
 
                     if real_product is None:
-                        # Step 2: Forensic product analysis (the key innovation)
                         from app.agents.social_media_manager.services.product_analysis_service import ProductAnalysisService
-                        product_spec = await ProductAnalysisService.analyze_product_forensically(cutout_url)
+                        from app.agents.social_media_manager.services.product_references import (
+                            enlarge_for_reading, products_for_post, to_data_url)
 
-                        # Step 3: Build preservation block
-                        product_preservation_block = ProductAnalysisService.build_preservation_block(product_spec)
+                        # A grid upload (several products, often a phone screenshot) is split
+                        # into its products, and only the ones this post or slide names are
+                        # used, each as its own clear reference. A plain photo comes back as one.
+                        picked = await products_for_post(reference_image, content or "", seed_content or "")
+                        from_grid = bool(picked) and bool(picked[0]["name"])
+
+                        if len(picked) >= 2:
+                            product_reference_images = [
+                                to_data_url(enlarge_for_reading(p["image"])) for p in picked]
+                            product_specs = await asyncio.gather(*[
+                                ProductAnalysisService.analyze_product_forensically(u)
+                                for u in product_reference_images])
+                            listing = "\n".join(f"  {i + 1}. {p['name']}" for i, p in enumerate(picked))
+                            n_products = len(picked)
+                            product_preservation_block = (
+                                "=== THE PRODUCTS IN THIS IMAGE ===\n"
+                                f"You are given {n_products} reference images, one per product, in this order:\n"
+                                f"{listing}\n"
+                                f"Show ALL {n_products} products in the scene, each EXACTLY as it looks in its own "
+                                "reference image: the same pack or bottle, label design, logo, artwork, colours and "
+                                "every line of text. Do not merge them, invent packaging, leave any out, or add "
+                                "products that are not listed.\n"
+                                "Use only the product from each reference: ignore its photo background and any "
+                                "phone-screen buttons or icons in it (a back arrow, a 'Done' button).\n"
+                                "Every label faces the camera and is fully visible and readable: not hidden behind "
+                                "another product, hands, food or text.\n\n"
+                                + "\n\n".join(
+                                    ProductAnalysisService.build_preservation_block(
+                                        spec, heading=f"PRODUCT {i + 1} OF {n_products}: {p['name']} (reference image {i + 1})")
+                                    for i, (spec, p) in enumerate(zip(product_specs, picked)))
+                            )
+                        else:
+                            if from_grid:
+                                # One product from a grid: its own enlarged picture, not the whole grid.
+                                cutout_url = to_data_url(enlarge_for_reading(picked[0]["image"]))
+                            # Step 2: Forensic product analysis (the key innovation)
+                            product_spec = await ProductAnalysisService.analyze_product_forensically(cutout_url)
+
+                            # Step 3: Build preservation block
+                            product_preservation_block = ProductAnalysisService.build_preservation_block(product_spec)
+                            if from_grid:
+                                product_preservation_block += (
+                                    "\nUse only the product from the reference image: ignore its photo background "
+                                    "and any phone-screen buttons or icons in it (a back arrow, a 'Done' button).")
 
                         print(f"✅ Product preservation block generated ({len(product_preservation_block)} chars)")
                     print(f"{'='*60}\n")
@@ -1562,11 +1605,18 @@ OVERALL:
                 if real_product is not None:
                     final_reference_image = None  # the AI draws only the scene; the product is pasted
 
-                image_response = await ImageContentService._call_dalle_api(
-                    prompt=image_prompt,
-                    size=f"{specs['width']}x{specs['height']}",
-                    reference_image=final_reference_image,
-                )
+                if product_reference_images:
+                    image_response = await ImageContentService._call_dalle_api(
+                        prompt=image_prompt,
+                        size=f"{specs['width']}x{specs['height']}",
+                        reference_images=product_reference_images,
+                    )
+                else:
+                    image_response = await ImageContentService._call_dalle_api(
+                        prompt=image_prompt,
+                        size=f"{specs['width']}x{specs['height']}",
+                        reference_image=final_reference_image,
+                    )
 
             if image_response.get('success') and real_product is not None:
                 image_response['url'] = ImageContentService._paste_real_product(

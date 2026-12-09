@@ -127,6 +127,7 @@ async def _generate(composite, cutout_bytes, pick=0):
 
     cutout_url = "data:image/png;base64," + base64.b64encode(cutout_bytes).decode()
     with patch("app.utils.background_removal.remove_background", new=AsyncMock(return_value=cutout_url)), \
+         patch("app.agents.social_media_manager.services.product_references.load_image", new=AsyncMock(return_value=None)), \
          patch.object(ImageContentService, "_call_dalle_api", new=fake_dalle), \
          patch.object(pcs, "pick_product", new=AsyncMock(return_value=pick)), \
          patch("app.agents.social_media_manager.services.product_analysis_service.ProductAnalysisService.analyze_product_forensically",
