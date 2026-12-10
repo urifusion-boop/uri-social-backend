@@ -455,7 +455,8 @@ async def _send(account: dict, payload: dict) -> str:
     token = account.get("access_token") or ""
     phone_number_id = account.get("external_account_id") or ""
     if not (token and phone_number_id):
-        raise Exception("this WhatsApp number isn't fully connected")
+        raise Exception("the WhatsApp number this chat came in on isn't connected any more. "
+                        "Open Onebox → Settings → Connections and reconnect it, then send again")
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
             r = await client.post(f"{_graph()}/{phone_number_id}/messages",
