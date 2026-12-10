@@ -7449,6 +7449,8 @@ async def _generate_image_bg(
                 cta=cta,
                 db=db,
                 override_reference_image=v2_override_reference_image,
+                product_upload=reference_image if v2_override_reference_image else None,
+                post_text=content or "",
             )
             # generate_image_with_v2_guide() returns its own {"success", "image_url",
             # ...} shape (also used as-is by the standalone /custom-guides-v2/generate
@@ -9805,7 +9807,7 @@ async def produce_video(
     from app.agents.social_media_manager.services.video_production_service import run_production_job
     from app.services.VideoBillingService import (
         charge_for_video_job,
-        refund_video_job,
+        refund_if_production_failed,
         insufficient_credits_response,
         probe_duration_strict,
         duration_undetectable_response,
@@ -9892,12 +9894,7 @@ async def produce_video(
                 template_id=template_id,
             )
         finally:
-            doc = await db.video_production_jobs.find_one({"job_id": job_id}, {"status": 1})
-            if doc and doc.get("status") == "failed":
-                await refund_video_job(user_id, job_id, billing, reason="refund")
-                await db.video_production_jobs.update_one(
-                    {"job_id": job_id}, {"$set": {"billing_status": "refunded"}}
-                )
+            await refund_if_production_failed(db, job_id)
 
     background_tasks.add_task(_run_and_refund_on_failure)
 
@@ -10056,7 +10053,14 @@ async def start_produce_video_render(
         {"$set": {"status": "processing", "status_message": "Rendering…", "progress": 56}}
     )
 
-    background_tasks.add_task(run_render_phase, job_id, db)
+    async def _render_and_refund_on_failure():
+        from app.services.VideoBillingService import refund_if_production_failed
+        try:
+            await run_render_phase(job_id, db)
+        finally:
+            await refund_if_production_failed(db, job_id)
+
+    background_tasks.add_task(_render_and_refund_on_failure)
 
     return UriResponse.get_single_data_response(
         "start_render", {"job_id": job_id, "status": "processing"}
