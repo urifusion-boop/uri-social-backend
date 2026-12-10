@@ -717,6 +717,25 @@ class ImageContentService:
         )
 
     @staticmethod
+    def build_logo_final_check(brand_context: Optional[Dict[str, Any]]) -> str:
+        """The logo corner named again, for the end of a long prompt: after a page of product
+        detail, headlines ran into the logo although build_logo_space_note opened the prompt.
+        The size here is the logo plus its edge margin and a gap, not the logo alone."""
+        bc = brand_context or {}
+        if not bc.get("logo_url"):
+            return ""
+        pos = str(bc.get("logo_position") or "bottom_right").replace("_", "-")
+        pct = {"small": 14, "medium": 18, "large": 22}.get(bc.get("logo_size", "small"), 14)
+        edge = "below" if pos.startswith("top") else "above"
+        return (
+            "=== FINAL LAYOUT CHECK ===\n"
+            f"The brand's logo is added to the {pos} of this image afterwards and fills about {pct}% of the "
+            f"width and {pct}% of the height there. No letter, line, frame, shape or product may enter that "
+            f"area. Set the headline {edge} it, or clearly to its side with a visible gap; make the headline "
+            f"smaller or wrap it rather than let it come close. {NO_MARK_LOGO}"
+        )
+
+    @staticmethod
     def build_bottom_margin_rule(brand_context: Optional[Dict[str, Any]], bottom_pct: int = 20) -> str:
         """The large 30% bottom reservation only earns its keep when the
         logo is actually going to be composited into THAT strip afterward —

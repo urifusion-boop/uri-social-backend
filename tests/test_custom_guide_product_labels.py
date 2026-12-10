@@ -20,7 +20,7 @@ BARE = {"product_type": "person", "label": {"present": False, "text_lines": []}}
 CUTOUT = "data:image/png;base64,QUE="
 
 
-def _generate(picked, spec, medium="photographic", products_error=None):
+def _generate(picked, spec, medium="photographic", products_error=None, brand=None):
     calls = {}
     put_back = AsyncMock(side_effect=lambda resp, products: {**resp, "url": "data:image/png;base64,UkVBTA=="})
 
@@ -37,7 +37,7 @@ def _generate(picked, spec, medium="photographic", products_error=None):
              patch.object(pr, "products_for_post", new=AsyncMock(return_value=picked, side_effect=products_error)) as split, \
              patch.object(ProductAnalysisService, "analyze_product_forensically", new=AsyncMock(return_value=spec)):
             out = await CustomVisualGuideV2Service.generate_image_with_v2_guide(
-                guide_id="507f1f77bcf86cd799439011", brand_context={"brand_name": "Macariusville"},
+                guide_id="507f1f77bcf86cd799439011", brand_context=brand or {"brand_name": "Macariusville"},
                 seed_content="Our drinks", headline="h", subtext="", cta="Order now", platform="instagram", db=db,
                 override_reference_image=CUTOUT, product_upload="https://example.com/upload.png",
                 post_text="Try the Tamarind Drink")
@@ -57,6 +57,19 @@ def test_a_grid_is_split_from_the_original_upload_and_each_product_sent_with_its
     assert "PRODUCT 1 OF 2: Tamarind Drink" in calls["prompt"] and "+234 706 648 5458" in calls["prompt"]
     assert [p["name"] for p in put_back.await_args.args[1]] == ["Tamarind Drink", "Date Biscuit"]
     assert out["image_url"].endswith("UkVBTA==")  # the image with the real labels on it
+
+
+def test_the_logo_corner_is_named_again_after_the_product_details():
+    """On staging the headline ran into the logo once the product details made the prompt long."""
+    brand = {"brand_name": "M", "logo_url": "https://example.com/l.png", "logo_position": "top_left", "logo_size": "large"}
+    with patch.object(ImageContentService, "_overlay_logo", return_value=("ZmFrZQ==", {"x": 1, "y": 1, "width": 2, "height": 2})), \
+         patch("app.utils.s3_upload.upload_bytes", new=AsyncMock(return_value="https://cdn.example/f.png")):
+        _, calls, _, _ = _generate(_grid("Tamarind Drink"), LABELLED, brand=brand)
+    assert calls["prompt"].strip().startswith("🚨 CRITICAL - KEEP THE TOP-LEFT")
+    last = calls["prompt"].split("=== ")[-1]
+    assert last.startswith("FINAL LAYOUT CHECK") and "top-left" in last and "22%" in last
+    _, calls, _, _ = _generate(_grid("Tamarind Drink"), LABELLED)
+    assert "FINAL LAYOUT CHECK" not in calls["prompt"]  # no logo
 
 
 def test_one_product_from_a_grid_is_sent_alone_not_the_whole_grid():
