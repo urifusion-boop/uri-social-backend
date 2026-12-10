@@ -65,7 +65,11 @@ FORMAT = AdFormatDef(
 )
 
 _FONT_REVEAL = 48
+_FONT_TEASER = 56
+_FONT_REVEAL_UNDER = 44  # the reveal date when a teaser line leads
+_TEASER_GAP = 10
 _PADDING = 56
+_MIN_PADDING = 36
 
 # §2.10: "Prohibited: obscuring price." Best-effort, defense-in-depth —
 # this can only inspect the caller's own description of what's hidden,
@@ -96,6 +100,23 @@ def _check_reveal_fits(reveal_content_height: int, reveal_zone_height: int) -> N
         )
 
 
+def _words(reveal_text: str, teaser: Optional[str], max_width: int) -> tuple:
+    if not teaser:
+        lines = wrap_text(reveal_text, max_width, _FONT_REVEAL, 700)
+        return [], lines, len(lines) * int(_FONT_REVEAL * 1.3)
+    teaser_lines = wrap_text(teaser, max_width, _FONT_TEASER, 700)
+    lines = wrap_text(reveal_text, max_width, _FONT_REVEAL_UNDER)
+    return teaser_lines, lines, (len(teaser_lines) * int(_FONT_TEASER * 1.3) + _TEASER_GAP
+                                 + len(lines) * int(_FONT_REVEAL_UNDER * 1.3))
+
+
+def photo_zone(reveal_text: str, teaser: Optional[str], canvas_size: Tuple[int, int]) -> int:
+    """The photo's height: what the words under it leave, at most 78% and at least 60% of the canvas."""
+    width, height = canvas_size
+    needed = 2 * _MIN_PADDING + _words(reveal_text, teaser, width - 2 * _PADDING)[2]
+    return max(int(height * 0.60), min(int(height * 0.78), height - needed))
+
+
 def build_document(
     product_image_url: str,
     obscure_x: int,
@@ -107,8 +128,12 @@ def build_document(
     background_image_url: Optional[str] = None,
     canvas_size: Tuple[int, int] = (1080, 1080),
     tokens: Dict[str, str] = None,
+    teaser: Optional[str] = None,
+    photo_zone_height: Optional[int] = None,
 ) -> Dict:
     """
+    teaser: what is coming, in a few words ("Our new lid design"), above the reveal date.
+    photo_zone_height: the photo's height when the caller fitted the photo (and placed the bar) itself.
     product_image_url: the real, unaltered product photo — never generated
     (§1.2). obscure_x/y/width/height: where the redaction bar sits over
     it, in the caller's own coordinates against canvas_size — this module
@@ -123,7 +148,7 @@ def build_document(
     `recomposite` path — see render_recomposite) — omit for a plain
     upload_as_is photo against the brand's own surface token.
     """
-    if _PRICE_WORD.search(what_is_obscured):
+    if _PRICE_WORD.search(what_is_obscured) or (teaser and _PRICE_WORD.search(teaser)):
         raise ObscuresPriceRejected(
             f"what_is_obscured={what_is_obscured!r} reads as hiding a price — "
             "not permitted regardless of framing (§2.10)"
@@ -133,7 +158,8 @@ def build_document(
     width, height = canvas_size
     max_text_width = width - 2 * _PADDING
 
-    photo_zone_height = int(height * 0.78)
+    if photo_zone_height is None:
+        photo_zone_height = photo_zone(reveal_text, teaser, canvas_size)
     reveal_zone_height = height - photo_zone_height
 
     layers = []
@@ -161,10 +187,10 @@ def build_document(
         "fill_color": t["ink"],
     })
 
-    reveal_lines = wrap_text(reveal_text, max_text_width, _FONT_REVEAL, 700)
-    reveal_line_height = int(_FONT_REVEAL * 1.3)
-    reveal_content_height = 2 * _PADDING + len(reveal_lines) * reveal_line_height
-    _check_reveal_fits(reveal_content_height, reveal_zone_height)
+    teaser_lines, reveal_lines, text_height = _words(reveal_text, teaser, max_text_width)
+    _check_reveal_fits(2 * _MIN_PADDING + text_height, reveal_zone_height)
+    text_y = height - reveal_zone_height + (min(_PADDING, (reveal_zone_height - text_height) // 2)
+                                            if not teaser_lines else (reveal_zone_height - text_height) // 2)
 
     # THIS brand's own bold panel colour (see bold_panel_colors), not the
     # fixed `field` token — same reasoning as every other format's own
@@ -180,11 +206,18 @@ def build_document(
         "x": 0, "y": reveal_y, "width": width, "height": reveal_zone_height,
         "fill_color": panel_color,
     })
+    if teaser_lines:
+        z += 1
+        layers.append({
+            "type": "text", "z_index": z, "content": "\n".join(teaser_lines),
+            "x": _PADDING, "y": text_y, "font_size": _FONT_TEASER, "font_weight": 700, "color": panel_text,
+        })
+        text_y += len(teaser_lines) * int(_FONT_TEASER * 1.3) + _TEASER_GAP
     z += 1
     layers.append({
         "type": "text", "z_index": z, "content": "\n".join(reveal_lines),
-        "x": _PADDING, "y": reveal_y + _PADDING, "font_size": _FONT_REVEAL,
-        "font_weight": 700, "color": panel_text,
+        "x": _PADDING, "y": text_y, "font_size": _FONT_REVEAL if not teaser_lines else _FONT_REVEAL_UNDER,
+        "font_weight": 700 if not teaser_lines else 400, "color": panel_text,
     })
 
     document = {

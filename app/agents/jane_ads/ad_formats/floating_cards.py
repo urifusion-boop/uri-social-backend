@@ -45,12 +45,36 @@ def scene_prompt(person: str, device: str, setting: str) -> str:
     return (
         f"A bright, natural lifestyle photograph of {person}, relaxed and smiling, sitting "
         f"comfortably and using {device}. {REPRESENTATION_BLOCK}. Setting: {setting}, with warm "
-        "wooden shelves or a wall in soft shade across the top of the frame. Framing: square; the "
-        "person sits in the lower-middle of the frame seen from head to knees, their face at about "
-        "the middle height; the top third of the frame is calm background in shade (a headline is "
-        "placed there). Soft daylight, editorial advertising quality, real skin texture. No text, "
+        "wooden shelves or a wall in soft shade behind. Framing: a wide picture; the person sits in the "
+        "centre, seen from the head down to the knees, the face in the upper half of the frame and the "
+        "whole head in view with a small clear gap of background above the hair. Soft daylight, editorial advertising quality, real skin texture. No text, "
         "no logos, no readable screens."
     )
+
+
+_HEAD_TOP = PAD + 8
+
+
+def _headline_block(headline: str, subline: Optional[str], headline_font: str, width: int) -> tuple:
+    max_w = int(width * 0.72)
+    size, lines = fit_headline(headline, headline_font, HEAD_WEIGHT, max_w, 3, 96, 60, HEAD_TRACKING)
+    pitch = int(size * 1.0)
+    sub_lines = (wrap_words(subline, BODY_FAMILY, 34, 600, max_w) if subline else [])[:2]
+    # Placed from where the headline's ink really ends: the last line's descenders (the p and y of
+    # "surprise you.") hang well below its line pitch and used to cut into the subline.
+    sub_top = _HEAD_TOP + pitch * len(lines) + 22
+    if sub_lines:
+        head_ink_bottom = load_font(headline_font, size, HEAD_WEIGHT).getbbox(lines[-1], anchor="la")[3]
+        sub_ink_top = load_font(BODY_FAMILY, 34, 600).getbbox(sub_lines[0], anchor="la")[1]
+        sub_top = max(sub_top, _HEAD_TOP + pitch * (len(lines) - 1) + head_ink_bottom + 18 - sub_ink_top)
+    return size, lines, pitch, sub_lines, sub_top, sub_top + len(sub_lines) * 42
+
+
+def photo_size(headline: str, subline: Optional[str], headline_font: str = DEFAULT_FAMILY,
+               canvas_size: Tuple[int, int] = (1080, 1080)) -> Tuple[int, int]:
+    """The picture's own space, under the headline: the words can't land on a face that isn't there."""
+    width, height = canvas_size
+    return width, height - _headline_block(headline, subline, headline_font, width)[-1]
 
 
 def _arrow_pill(x: int, y: int, w: int, h: int, point: str, fill: str) -> Dict:
@@ -104,29 +128,15 @@ def build_document(
     tag_fill, tag_ink = vivid_block(second if second != brand else brand, CARD_INK)
     layers: List[Dict] = []
 
+    hw, tr, head_top = HEAD_WEIGHT, HEAD_TRACKING, _HEAD_TOP
+    size, lines, pitch, sub_lines, sub_top, text_bottom = _headline_block(headline, subline, headline_font, width)
     layers.append({"type": "ai_generated_background", "url": scene_url, "x": 0, "y": 0, "width": width,
-                   "height": height, "fit": "cover", "focus": (0.5, 0.55)})
-
-    hw, tr = HEAD_WEIGHT, HEAD_TRACKING
-    max_w = int(width * 0.72)
-    size, lines = fit_headline(headline, headline_font, hw, max_w, 3, 96, 60, tr)
-    pitch = int(size * 1.0)
-    head_top = PAD + 8
-    sub_lines = wrap_words(subline, BODY_FAMILY, 34, 600, max_w) if subline else []
-    sub_lines = sub_lines[:2]
-    # Placed from where the headline's ink really ends: the last line's descenders (the p and y of
-    # "surprise you.") hang well below its line pitch and used to cut into the subline.
-    sub_top = head_top + pitch * len(lines) + 22
-    if sub_lines:
-        head_ink_bottom = load_font(headline_font, size, hw).getbbox(lines[-1], anchor="la")[3]
-        sub_ink_top = load_font(BODY_FAMILY, 34, 600).getbbox(sub_lines[0], anchor="la")[1]
-        sub_top = max(sub_top, head_top + pitch * (len(lines) - 1) + head_ink_bottom + 18 - sub_ink_top)
-    text_bottom = sub_top + (len(sub_lines) * 42 if sub_lines else 0)
+                   "height": height, "fit": "stand", "stand_height": height - text_bottom})
     # A deep wash from the top through the type, then fading out — §1.6's scrim, tinted dark.
     layers.append({"type": "shape", "shape": "vgradient", "x": 0, "y": 0, "width": width,
                    "height": text_bottom + 10, "color": WASH, "from_alpha": 228, "to_alpha": 208})
     layers.append({"type": "shape", "shape": "vgradient", "x": 0, "y": text_bottom + 10, "width": width,
-                   "height": 230, "color": WASH, "from_alpha": 208, "to_alpha": 0})
+                   "height": 110, "color": WASH, "from_alpha": 208, "to_alpha": 0})
     for i, line in enumerate(lines):
         layers.append({"type": "text", "content": line, "font_family": headline_font, "font_size": size,
                        "font_weight": hw, "tracking": tr, "color": "#FFFFFF", "x": width - PAD,
@@ -166,12 +176,18 @@ def build_document(
                        "font_weight": 600, "color": web_ink, "x": wx + web_w // 2 + 14, "y": pill_y + pill_h // 2,
                        "text_align": "mm", "secondary": True})
 
-    # The two floating cards, left-middle and right-lower, like pieces of the product's screen.
+    # The two floating cards, left and right in the lower half of the picture, like pieces of the
+    # product's screen: the face is in its upper half.
+    two_left = width
+    if card_two:
+        two_left = width - PAD - max(int(text_width(card_two[0], BODY_FAMILY, 30, 600)) + 140, 360) - 30
     if card_one:
         label, value = card_one
         lw = max(text_width(label, BODY_FAMILY, 30, 500), text_width(value, BODY_FAMILY, 46, 700))
         cw, ch = int(lw) + 72, 150
-        cx, cy = PAD - 6, max(text_bottom + 90, int(height * 0.47))
+        cx, cy = PAD - 6, max(text_bottom + int((height - text_bottom) * 0.44), int(height * 0.47))
+        if cx + cw + 16 > two_left:  # side by side they'd touch: this one goes above the other
+            cy = min(cy, pill_y - 70 - 96 - 26 - 20 - ch)
         layers.append({"type": "shape", "shape": "rounded_rect", "x": cx + 4, "y": cy + 8, "width": cw, "height": ch,
                        "corner_radius": 22, "fill_color": "#00000033"})
         layers.append({"type": "shape", "shape": "rounded_rect", "x": cx, "y": cy, "width": cw, "height": ch,

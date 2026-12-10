@@ -137,6 +137,20 @@ class DocumentRendererService:
         if layer.get("fit") == "cover":
             bg_image = ImageOps.fit(bg_image, (width, height), Image.Resampling.LANCZOS,
                                     centering=tuple(layer.get("focus", (0.5, 0.5))))
+        elif layer.get("fit") == "stand":
+            # A picture drawn for the lower part of the box only (words go above it): it stands on the
+            # bottom edge at full width and its top is carried on upward, softly blurred.
+            # `stand_height` is the most it may take up: a taller picture loses its bottom, never its top.
+            most = int(layer.get("stand_height") or height)
+            tall = max(1, round(bg_image.height * width / bg_image.width))
+            if tall > most:
+                bg_image = bg_image.crop((0, 0, bg_image.width, max(1, round(bg_image.width * most / width))))
+                tall = most
+            if tall >= height:
+                bg_image = ImageOps.fit(bg_image, (width, height), Image.Resampling.LANCZOS, centering=(0.5, 1.0))
+            else:
+                front = bg_image.convert("RGB").resize((width, tall), Image.Resampling.LANCZOS)
+                bg_image = DocumentRendererService._carry_edges_on(front, width, height, place=1.0)
         else:
             bg_image = bg_image.resize((width, height), Image.Resampling.LANCZOS)
 
@@ -260,14 +274,16 @@ class DocumentRendererService:
         return DocumentRendererService._carry_edges_on(front.convert("RGB"), width, height).convert("RGBA")
 
     @staticmethod
-    def _carry_edges_on(front: Image.Image, width: int, height: int) -> Image.Image:
+    def _carry_edges_on(front: Image.Image, width: int, height: int, place: Optional[float] = None) -> Image.Image:
         """`front` centred in a width x height box it fills in one direction, with a soft reflection of its
         two open edges filling the rest, and the photo faded into it. When something in the photo runs
         off one of those edges and the other is plain, the photo sits against that side of the box
-        instead, so a strap or an arm is cut by the ad's edge, not in mid-air."""
+        instead, so a strap or an arm is cut by the ad's edge, not in mid-air. `place` fixes where it
+        sits instead (0 = left/top, 1 = right/bottom)."""
         import numpy as np
         if front.height < height:  # open above and below: the same thing turned on its side
-            turned = DocumentRendererService._carry_edges_on(front.transpose(Image.Transpose.TRANSPOSE), height, width)
+            turned = DocumentRendererService._carry_edges_on(front.transpose(Image.Transpose.TRANSPOSE), height, width,
+                                                             place)
             return turned.transpose(Image.Transpose.TRANSPOSE)
         pixels = np.asarray(front, dtype=np.int16)
         rim = max(2, front.width // 100)
@@ -278,7 +294,9 @@ class DocumentRendererService:
 
         plain_left, plain_right = plain(pixels[:, :rim]), plain(pixels[:, -rim:])
         left = (width - front.width) // 2
-        if plain_left != plain_right:
+        if place is not None:
+            left = round((width - front.width) * place)
+        elif plain_left != plain_right:
             left = 0 if plain_right else width - front.width
         right = width - front.width - left
         # A plain edge is carried on from its very rim: a wider strip would pick up the subject near it.
@@ -310,7 +328,7 @@ class DocumentRendererService:
         for size, is_plain, from_right in ((left, plain_left, False), (right, plain_right, True)):
             if size <= 0:
                 continue
-            fade = max(8, front.width // (40 if is_plain else 9))
+            fade = max(8, front.width // (40 if is_plain else 9 if place is None else 24))
             for i in range(fade):
                 t = (i + 0.5) / fade
                 mask.putpixel((front.width - 1 - i if from_right else i, 0), round(255 * t * t * (3 - 2 * t)))
