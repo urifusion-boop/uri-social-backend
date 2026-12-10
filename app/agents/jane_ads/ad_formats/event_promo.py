@@ -376,11 +376,13 @@ def _build(
             date_size -= 1
         if text_width(date_text, BODY_FAMILY, date_size, 800) > room:
             head, _, tail = date_text.rpartition(",")
-            date_lines = [head.strip(), tail.strip()] if head and tail.strip() else wrap_words(
-                date_text, BODY_FAMILY, 30, 800, room)[:2]
+            date_lines = [head.strip(), tail.strip()] if head and tail.strip() else [date_text]
             date_size = 30
             while date_size > 28 and max(text_width(l, BODY_FAMILY, date_size, 800) for l in date_lines) > room:
                 date_size -= 1
+            if max(text_width(l, BODY_FAMILY, date_size, 800) for l in date_lines) > room:
+                # The date alone is wider than the pill ("Saturday 19 December 2026"): wrapped, all of it shown.
+                date_lines = wrap_words(date_text, BODY_FAMILY, date_size, 800, room)
         line_h = int(date_size * 1.22)
         pill_h = 74 if len(date_lines) == 1 else 40 + line_h * len(date_lines)
         pill_w = min(col_w, int(max(text_width(l, BODY_FAMILY, date_size, 800) for l in date_lines)) + 96)

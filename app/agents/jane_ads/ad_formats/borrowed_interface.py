@@ -41,7 +41,8 @@ screen viewed outdoors after data-saver compression.
 """
 from typing import Dict, List, Optional, Tuple
 
-from ._text_metrics import wrap_text as _wrap_text
+from ._text_metrics import text_width, wrap_text as _wrap_text
+from .brand_tokens import bold_panel_colors
 from .tokens import AdFormatDef, PLACEHOLDER_TOKENS
 from app.agents.social_media_manager.services.document_renderer_service import DocumentRendererService
 
@@ -58,6 +59,9 @@ FORMAT = AdFormatDef(
 _FONT_BODY = 44   # >= §1.6's 42px floor, applied to every text element here,
                   # timestamps included — see module docstring
 _FONT_TITLE = 72  # §1.6's headline floor, used only for the note variant's title
+
+
+_HEADER_H = 136
 
 
 class TooManyTurns(ValueError):
@@ -95,8 +99,13 @@ def build_document(
     canvas_size: Tuple[int, int] = (1080, 1080),
     tokens: Dict[str, str] = None,
     background_url: Optional[str] = None,
+    business_name: str = "",
 ) -> Dict:
     """
+    business_name: shown at the top as the chat's contact, the way a customer's own phone shows who
+    they're talking to. The bubbles then take the customer's side of the screen: "them" (the
+    customer) on the right, "us" (the business) on the left.
+
     Chat variant. turns: [(speaker, message, timestamp), ...] where speaker
     is "them" (incoming, left-aligned, `field` bubble) or "us" (outgoing,
     right-aligned, tinted-`accent` bubble). Each message wraps to as many
@@ -162,6 +171,31 @@ def build_document(
     margin = 72
     bubble_width = int(width * 0.68)
     h_pad, v_pad = 28, 24
+    ts_size, ts_gap, turn_gap = _FONT_BODY, 8, 32
+    top = 0
+    if business_name:
+        margin, bubble_width, v_pad = 48, int(width * 0.76), 20
+        ts_size, ts_gap, turn_gap = 28, 6, 22
+        top = _HEADER_H
+        bar_fill, bar_ink = bold_panel_colors(t)
+        name = business_name.strip()
+        size = 46
+        while size > 42 and text_width(name, size, 700) > width - 250:
+            size -= 1
+        while len(name) > 4 and text_width(name, size, 700) > width - 250:
+            name = name[:-2].rstrip() + "…"
+        for layer in (
+            {"type": "shape", "shape": "rect", "x": 0, "y": 0, "width": width, "height": top, "fill_color": bar_fill},
+            {"type": "shape", "shape": "rounded_rect", "x": 48, "y": (top - 88) // 2, "width": 88, "height": 88,
+             "corner_radius": 44,
+             "fill_color": t["field"]},
+            {"type": "text", "content": name[0].upper(), "x": 92, "y": top // 2, "font_size": 46, "font_weight": 700,
+             "color": t["ink"], "text_align": "mm"},
+            {"type": "text", "content": name, "x": 164, "y": top // 2, "font_size": size, "font_weight": 700,
+             "color": bar_ink, "text_align": "lm"},
+        ):
+            z += 1
+            layers.append({"z_index": z, **layer})
     line_height = int(_FONT_BODY * 1.3)
 
     # Pre-measure every bubble so a real 3-turn exchange (§2.6's floor) can be
@@ -171,26 +205,25 @@ def build_document(
     # space bug Us vs Them and Receipt had.
     measured_turns = []
     for speaker, message, timestamp in turns:
-        is_us = speaker == "us"
         lines = _wrap_text(message, bubble_width - 2 * h_pad, _FONT_BODY)
         bubble_height = max(96, v_pad * 2 + len(lines) * line_height - (line_height - _FONT_BODY))
-        turn_height = bubble_height + 8 + _FONT_BODY + 32
+        turn_height = bubble_height + ts_gap + ts_size + turn_gap
         measured_turns.append((speaker, lines, timestamp, bubble_height, turn_height))
 
-    total_height = sum(mt[4] for mt in measured_turns) - 32  # no trailing gap after the last turn
-    available_height = height - 2 * margin
+    total_height = sum(mt[4] for mt in measured_turns) - turn_gap  # no trailing gap after the last turn
+    available_height = height - top - 2 * margin
     if total_height > available_height:
         raise ExchangeOverflowsCanvas(
             f"{len(turns)}-turn exchange needs {total_height}px, taller than the "
             f"available {available_height}px — shorten the messages"
         )
-    y = max(margin, (height - total_height) // 2)
+    y = top + max(margin, (height - top - total_height) // 2)
 
     for speaker, lines, timestamp, bubble_height, turn_height in measured_turns:
-        is_us = speaker == "us"
-        bubble_x = (width - margin - bubble_width) if is_us else margin
-        fill = us_bubble_color if is_us else t["field"]
-        border = None if is_us else t["edge"]
+        on_right = speaker == ("them" if business_name else "us")
+        bubble_x = (width - margin - bubble_width) if on_right else margin
+        fill = us_bubble_color if on_right else t["field"]
+        border = None if on_right else t["edge"]
 
         z += 1
         layers.append({
@@ -208,12 +241,12 @@ def build_document(
         })
 
         z += 1
-        ts_x = (bubble_x + bubble_width - 4) if is_us else (bubble_x + 4)
+        ts_x = (bubble_x + bubble_width - 4) if on_right else (bubble_x + 4)
         layers.append({
             "type": "text", "z_index": z, "content": timestamp,
-            "x": ts_x, "y": y + bubble_height + 8,
-            "font_size": _FONT_BODY, "color": t["ink-quiet"],
-            **({"text_align": "ra"} if is_us else {}),
+            "x": ts_x, "y": y + bubble_height + ts_gap,
+            "font_size": ts_size, "color": t["ink-quiet"],
+            **({"text_align": "ra"} if on_right else {}), **({"secondary": True} if business_name else {}),
         })
 
         y += turn_height

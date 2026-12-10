@@ -713,6 +713,24 @@ async def _build_us_vs_them(business_name: str, category: str, description: str,
 
 # ── SEED-087: Borrowed Interface ──────────────────────────────────────────
 
+async def _about_this_ad(words: str, business_name: str, description: str) -> tuple:
+    """(True, "") when a stranger reading `words` would see what THIS ad sells, else (False, why).
+    The brand profile can list other things (a property for sale on a software company's page), and a
+    made-up example can drift to any trade; either way the client would pay for an ad about something
+    else. A failed check passes: it must never be the reason an ad isn't made."""
+    d = await _call_content_model(
+        f"What the ad must sell, in the words of the business '{business_name or 'the business'}':\n{description}\n\n"
+        f"What the ad says:\n{words}\n\n"
+        "Is the ad about that same product or service, so that a stranger reading only the ad would "
+        "understand what this business offers? Answer false if it is about another product or trade, or "
+        "an everyday example that never shows what the business offers.\n"
+        "Return ONLY JSON: {\"about\": true or false, \"why\": \"one short sentence\"}"
+    )
+    if not d or d.get("about") is not False:
+        return True, ""
+    return False, str(d.get("why", "")).strip()
+
+
 async def _content_borrowed_interface(business_name: str, category: str, description: str,
                                       correction: str = "",
                                       brand_context: Optional[dict] = None) -> Optional[list]:
@@ -725,13 +743,15 @@ async def _content_borrowed_interface(business_name: str, category: str, descrip
     prompt = (
         f"For a Nigerian ad for {_business_line(business_name, category, description, brand_context)}, write a "
         "short, realistic WhatsApp-style exchange (3-4 messages total) between a customer and the "
-        "business, ending with the business's offer or answer as the final message. Plausible "
-        "casual Nigerian phrasing, no emoji spam.\n"
+        "business itself, ending with the business's offer or answer as the final message. The customer "
+        "asks this business about what it sells, as described above, and the answer says plainly how it "
+        "helps: someone who has never heard of the business must understand what it offers from the chat "
+        "alone. Never a chat about some other product. Plausible casual Nigerian phrasing, no emoji spam.\n"
         "HARD RULE (§2.6: 'must not misrepresent price, delivery or availability'): the final "
         "message must NEVER state a specific price, delivery fee, delivery area, or availability "
         "claim UNLESS that exact detail appears verbatim in the business's own text above — never "
         "invent one. If no real detail is stated, make the final message a natural next step "
-        "instead ('Sure, what do you need?', 'Let me get your details'), never a specific "
+        "instead ('Yes, we do that. Want to start today?'), never a specific "
         "commitment that isn't backed by the business's own words.\n"
         "HARD LIMIT: each message must be 45 characters or fewer, including spaces and "
         "punctuation — a real chat message, not a paragraph. Correctly-sized examples: 'Do "
@@ -774,8 +794,20 @@ async def _build_borrowed_interface(business_name: str, category: str, descripti
     # format" (brand_mark="prohibited"). render_vsg01_creative never actually
     # passes one here (gated on format_def.brand_mark), so this is belt-and-
     # suspenders, not the real enforcement point.
-    turns = await _content_borrowed_interface(business_name, category, description, brand_context=brand_context)
-    if not turns:
+    correction = ""
+    for attempt in (1, 2):
+        turns = await _content_borrowed_interface(business_name, category, description, correction=correction,
+                                                  brand_context=brand_context)
+        if not turns:
+            return None
+        about, why = await _about_this_ad(
+            "\n".join(f"{'Customer' if who == 'them' else 'Business'}: {said}" for who, said, _ in turns),
+            business_name, description)
+        if about:
+            break
+        print(f"[VSG01] Borrowed Interface chat isn't about this ad (attempt {attempt}/2): {why}", flush=True)
+        correction = f"your last chat was not about what this business sells ({why}). Make it about that."
+    else:
         return None
     background_url = await _generate_elegant_background(
         "A softly blurred, realistic phone-screen ambient background — subtle "
@@ -789,6 +821,7 @@ async def _build_borrowed_interface(business_name: str, category: str, descripti
     def _try_build(t):
         return borrowed_interface.build_document(
             t, canvas_size=_CANVAS_SIZE, tokens=tokens, background_url=background_url,
+            business_name=business_name,
         )
 
     try:
@@ -986,11 +1019,10 @@ def _ad_button(brand_context: Optional[dict]) -> dict:
 # Styles whose ad carries the button strip. Left out on purpose: those that already show a button or
 # contact of their own (Event Promo, Offer Spotlight, Portrait + Headline, Floating Cards, Enrol,
 # Billboard), those that pass for a chat, an AI answer or a news post, where a button gives the idea
-# away (Borrowed Interface, AI Answer, News Headline), and Censored Item, whose cover is placed on the
-# photo's exact position.
+# away (Borrowed Interface, AI Answer, News Headline).
 _BUTTON_FORMAT_IDS = frozenset({
     "SEED-080", "SEED-089", "SEED-075", "SEED-081", "SEED-093", "SEED-082", "SEED-074", "SEED-088",
-    "SEED-096", "SEED-097", "SEED-098", "SEED-078", "SEED-101",
+    "SEED-096", "SEED-097", "SEED-098", "SEED-078", "SEED-101", "SEED-083",
 })
 
 
@@ -1788,8 +1820,8 @@ async def _content_news_headline(business_name: str, category: str, description:
         "Below is that business's own description/context text:\n\n"
         f"{description}\n\n"
         "Does this text state a REAL, specific announcement worth leading with as news — "
-        "a new branch opening, an admissions deadline, an event date, a genuine milestone, or "
-        "anything else concrete? This format is photojournalistic 'news' style: the headline "
+        "a new branch opening, a launch, a service that is now open or now available to people, an "
+        "admissions deadline, an event date, a genuine milestone, or anything else concrete? This format is photojournalistic 'news' style: the headline "
         "must state something that actually happened or is happening, never invented sentiment "
         "or a generic promotional claim.\n"
         "If nothing concrete is stated, return headline as an empty string — do not invent one.\n"
@@ -1914,7 +1946,7 @@ async def _build_news_headline(business_name: str, category: str, description: s
         return news_headline.build_document(
             scene_url, c["headline"], secondary_line=c["secondary_line"],
             date_stamp=c["date_stamp"], canvas_size=_CANVAS_SIZE, tokens=tokens,
-            show_breaking_news_banner=True,
+            show_breaking_news_banner=True, business_name=business_name or "",
         )
 
     try:
@@ -2037,7 +2069,9 @@ async def _content_censored_item(business_name: str, category: str, description:
         "- what_is_obscured: a short, neutral description of what's hidden (e.g. 'the new "
         "lid design') — MUST NOT be a price, cost, or amount; this format never obscures a "
         "price\n"
-        "Return ONLY the JSON with exactly these 2 keys."
+        "- teaser: 2-5 words naming what is coming, from the text only (e.g. 'Our new lid design'); no "
+        "price, no date\n"
+        "Return ONLY the JSON with exactly these 3 keys."
     )
     d = await _call_content_model(prompt)
     if not d or not str(d.get("reveal_text", "")).strip():
@@ -2045,69 +2079,115 @@ async def _content_censored_item(business_name: str, category: str, description:
     what = str(d.get("what_is_obscured", "")).strip()
     if not what:
         return None
-    return {"reveal_text": str(d.get("reveal_text", "")).strip(), "what_is_obscured": what}
+    teaser = _drop_invented_figures(str(d.get("teaser", "") or "").strip(), description)[:40].strip()
+    return {"reveal_text": str(d.get("reveal_text", "")).strip(), "what_is_obscured": what,
+            "teaser": (teaser[0].upper() + teaser[1:]) if teaser else None}
 
 
-async def _locate_reveal_region(photo_url: str, zone_width: int, zone_height: int) -> Optional[tuple]:
-    """Vision-based redaction placement — same GPT-4o-mini vision-call
-    pattern as skin_tone_check.py's own verify_skin_rendering (JSON-only
-    response, temperature=0). This module has no way to locate 'the
-    interesting part' of an arbitrary photo from text alone, but a vision
-    model looking at the actual pixels can give a genuinely informed
-    answer instead of a blind guess. Returns (x, y, width, height) in real
-    pixel coordinates within the photo zone, or None on any failure/
-    implausible answer — the caller falls back to a generic centred box,
-    same fail-safe contract as every vision call in this codebase."""
-    import json as _json
+_GRID = (12, 8)  # columns, rows
+
+
+def _with_grid(photo, columns: int, rows: int):
+    """The photo with lettered, numbered squares drawn over it. Vision models place things badly when
+    asked for coordinates, and well when they only have to read off the squares something is in."""
+    from PIL import ImageDraw
+    from app.utils.fonts import load_font
+    im = photo.convert("RGB").copy()
+    draw = ImageDraw.Draw(im)
+    cw, ch = im.width / columns, im.height / rows
+    font = load_font("Inter", max(14, int(min(cw, ch) * 0.3)), 700)
+    for c in range(1, columns):
+        draw.line([(c * cw, 0), (c * cw, im.height)], fill=(255, 0, 60), width=2)
+    for r in range(1, rows):
+        draw.line([(0, r * ch), (im.width, r * ch)], fill=(255, 0, 60), width=2)
+    for c in range(columns):
+        for r in range(rows):
+            draw.text((c * cw + 5, r * ch + 3), f"{chr(65 + c)}{r + 1}", font=font, fill=(255, 0, 60),
+                      stroke_width=2, stroke_fill="white")
+    return im
+
+
+def _cells_to_box(cells: list, size: tuple, columns: int, rows: int) -> Optional[tuple]:
+    """(x, y, width, height) in pixels covering the named squares with a small margin, kept inside
+    the photo and at most 60% of either side so there is still a product to wonder about."""
+    width, height = size
+    spots = []
+    for cell in cells:
+        m = re.fullmatch(r"([A-Za-z])(\d{1,2})", str(cell).strip())
+        if m:
+            c, r = ord(m.group(1).upper()) - 65, int(m.group(2)) - 1
+            if 0 <= c < columns and 0 <= r < rows:
+                spots.append((c, r))
+    if not spots:
+        return None
+    cw, ch = width / columns, height / rows
+    x0, x1 = min(c for c, _ in spots) * cw, (max(c for c, _ in spots) + 1) * cw
+    y0, y1 = min(r for _, r in spots) * ch, (max(r for _, r in spots) + 1) * ch
+
+    def side(lo, hi, margin, limit):
+        lo, hi = lo - margin, hi + margin
+        length = min(hi - lo, limit * 0.6)
+        start = min(max((lo + hi - length) / 2, 0), limit - length)
+        return int(start), int(length)
+
+    x, w = side(x0, x1, cw * 0.12, width)
+    y, h = side(y0, y1, ch * 0.12, height)
+    return x, y, w, h
+
+
+async def _locate_reveal_region(photo, what: str) -> Optional[tuple]:
+    """Where the redaction bar goes on `photo` (a PIL image, exactly as the ad shows it): over the part
+    that gives the secret away. None on any failure; the caller then covers the middle."""
+    import base64
+    import io as _io
     from app.services.AIService import AIService
 
+    columns, rows = _GRID
     prompt = (
-        "This real product photo will be used for a 'coming soon' reveal ad. "
-        "Identify ONE rectangular region of the image worth redacting to build "
-        "anticipation — a distinguishing label, logo, or unique design detail "
-        "of the product itself. Never a region containing any price or text. "
-        "The region should sit entirely within the photo (not touching the "
-        "very edges) and cover roughly 25-45% of the image's width and "
-        "15-30% of its height.\n"
-        "Return JSON only: {\"x\": 0.0-1.0, \"y\": 0.0-1.0, \"width\": 0.0-1.0, "
-        "\"height\": 0.0-1.0} as fractions of the image's own width/height. "
-        "Return ONLY the JSON, no markdown."
+        "This product photo is for a 'coming soon' ad. A solid black box will hide the part that gives the "
+        f"new product away: {what or 'the new product'}. The photo has a grid over it; each square is "
+        "labelled at its top-left corner (A1, B1, …).\n"
+        "Choose the one main product, the most complete one if there are several, and its most telling part "
+        "(a watch's whole dial, a bottle's whole label, a garment's whole front design). List EVERY square "
+        "that part touches, including squares it only just enters, and no square it doesn't touch.\n"
+        "Return ONLY JSON: {\"part\": \"...\", \"squares\": [\"D3\", \"D4\"]}"
     )
     try:
+        buf = _io.BytesIO()
+        _with_grid(photo, columns, rows).save(buf, "JPEG", quality=88)
+        data_url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
         ai_request = AIService.build_ai_model(
-            messages=[{
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": photo_url}},
-                    {"type": "text", "text": prompt},
-                ],
-            }],
-            model=ai_models.SMALL,
-            temperature=0,
-            max_tokens=150,
+            messages=[{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": data_url}}, {"type": "text", "text": prompt}]}],
+            model=ai_models.SMALL, temperature=0, max_tokens=300,
         )
         ai_response = await AIService.chat_completion(ai_request)
         if isinstance(ai_response, dict) and "error" in ai_response:
             raise Exception(ai_response["error"])
         raw = ai_response.choices[0].message.content.strip()
-        print(f"[VSG01] Censored Item reveal-region raw response: {raw!r}", flush=True)
+        print(f"[VSG01] Censored Item cover: {raw!r}", flush=True)
         if raw.startswith("```"):
             raw = "\n".join(line for line in raw.split("\n") if not line.startswith("```"))
-        result = _json.loads(raw)
-        fx, fy, fw, fh = (float(result[k]) for k in ("x", "y", "width", "height"))
-        if not all(0.0 <= v <= 1.0 for v in (fx, fy, fw, fh)) or fx + fw > 1.0 or fy + fh > 1.0:
-            print(f"[VSG01] Censored Item reveal-region implausible fractions "
-                  f"x={fx} y={fy} w={fw} h={fh}, falling back to default", flush=True)
-            return None
-        x, y, w, h = int(fx * zone_width), int(fy * zone_height), int(fw * zone_width), int(fh * zone_height)
-        if w < 20 or h < 20:
-            print(f"[VSG01] Censored Item reveal-region too small w={w} h={h}, falling back to default", flush=True)
-            return None
-        print(f"[VSG01] Censored Item reveal-region located at x={x} y={y} w={w} h={h}", flush=True)
-        return (x, y, w, h)
+        return _cells_to_box(json.loads(raw).get("squares") or [], photo.size, columns, rows)
     except Exception as e:
-        print(f"[VSG01] Censored Item reveal-region detection failed: {e}", flush=True)
+        print(f"[VSG01] Censored Item cover placement failed: {e}", flush=True)
         return None
+
+
+async def _fitted_photo(photo_url: str, size: tuple, surface: str) -> tuple:
+    """(url, PIL image) of the photo exactly as it will sit in a box of `size`: whole, at its own
+    proportions, on `surface` if it's a cut-out."""
+    import io as _io
+    from PIL import Image
+    from app.agents.social_media_manager.services.document_renderer_service import DocumentRendererService
+    from app.utils.s3_upload import upload_bytes
+    photo = Image.open(_io.BytesIO(await _image_bytes(photo_url)))
+    whole = DocumentRendererService._whole_photo(photo, *size).convert("RGBA")
+    flat = Image.new("RGB", size, surface)
+    flat.paste(whole, mask=whole.getchannel("A"))
+    buf = _io.BytesIO()
+    flat.save(buf, "JPEG", quality=94)
+    return await upload_bytes(buf.getvalue(), folder="uri-social/jane-ads/vsg01"), flat
 
 
 async def _build_censored_item(business_name: str, category: str, description: str, tokens: dict,
@@ -2121,32 +2201,31 @@ async def _build_censored_item(business_name: str, category: str, description: s
     builder signature) but unused: same verbatim-fact contract as Receipt/
     Price-Led Offer.
 
-    obscure_box: (x, y, width, height) of the redaction bar, in real pixel
-    coordinates. Explicit callers may still pass one directly; the normal
-    path instead asks a vision model to locate a genuinely informed region
-    on the actual photo (_locate_reveal_region), falling back to a generic
-    centred box over roughly the middle third of the photo zone only if
-    that call fails — a real, pixel-aware placement rather than a blind
-    guess, but still not infallible, so the fallback stays as a safety
-    net."""
+    obscure_box: (x, y, width, height) of the redaction bar on the fitted photo. Normally left out:
+    a vision model names the squares of a grid the secret part is in (_locate_reveal_region), and the
+    middle of the photo is covered only if that fails. The photo is fitted first, so the bar is placed
+    on exactly what the ad shows."""
     if not photo_url:
         return None
     content = await _content_censored_item(business_name, category, description)
     if not content:
         return None
-    from .ad_formats import censored_item
+    from .ad_formats import censored_item, cta_footer
     width, height = _CANVAS_SIZE
-    photo_zone_height = int(height * 0.78)
-    if obscure_box is None:
-        obscure_box = await _locate_reveal_region(photo_url, width, photo_zone_height)
-    if obscure_box is None:
-        box_w, box_h = int(width * 0.4), int(photo_zone_height * 0.25)
-        obscure_box = ((width - box_w) // 2, (photo_zone_height - box_h) // 2, box_w, box_h)
+    zone = (width, censored_item.photo_zone(content["reveal_text"], content.get("teaser"),
+                                            (width, height - cta_footer.HEIGHT)))
     try:
-        document = censored_item.build_document(
-            photo_url, *obscure_box, content["reveal_text"], content["what_is_obscured"],
-            canvas_size=_CANVAS_SIZE, tokens=tokens,
-        )
+        fitted_url, fitted = await _fitted_photo(photo_url, zone, tokens.get("surface", "#FFFFFF"))
+        if obscure_box is None:
+            obscure_box = await _locate_reveal_region(fitted, content["what_is_obscured"])
+        if obscure_box is None:
+            box_w, box_h = int(zone[0] * 0.45), int(zone[1] * 0.4)
+            obscure_box = ((zone[0] - box_w) // 2, (zone[1] - box_h) // 2, box_w, box_h)
+        document = await _with_button(
+            lambda size, logo, strip: censored_item.build_document(
+                fitted_url, *obscure_box, content["reveal_text"], content["what_is_obscured"],
+                canvas_size=size, tokens=tokens, teaser=content.get("teaser"), photo_zone_height=zone[1],
+            ), business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Censored Item build failed: {e}", flush=True)
         return None
@@ -2660,9 +2739,11 @@ def _contacts_in(description: str, brand_context: Optional[dict]) -> list:
     return out
 
 
-async def _gen_person_scene(prompt: str, brand_context: Optional[dict]) -> Optional[str]:
+async def _gen_person_scene(prompt: str, brand_context: Optional[dict],
+                            size: Optional[tuple] = None) -> Optional[str]:
+    width, height = size or _CANVAS_SIZE
     try:
-        return await _gen_scene_skin_checked(prompt, f"{_CANVAS_SIZE[0]}x{_CANVAS_SIZE[1]}", brand_context)
+        return await _gen_scene_skin_checked(prompt, f"{width}x{height}", brand_context)
     except SceneGenerationFailed as e:
         print(f"[VSG01] scene generation failed: {e}", flush=True)
         return None
@@ -2791,11 +2872,16 @@ async def _build_floating_cards(business_name: str, category: str, description: 
     content = await _content_floating_cards(business_name, category, description, brand_context)
     if not content:
         return None
+    style = _poster_style(brand_context, tokens, floating_cards.DEFAULT_FAMILY)
+    try:
+        size = floating_cards.photo_size(content["headline"], content["subline"], style["headline_font"], _CANVAS_SIZE)
+    except ValueError as e:
+        print(f"[VSG01] Floating Cards copy too long: {e}", flush=True)
+        return None
     scene = await _gen_person_scene(
-        floating_cards.scene_prompt(content["person"], content["device"], content["setting"]), brand_context)
+        floating_cards.scene_prompt(content["person"], content["device"], content["setting"]), brand_context, size)
     if not scene:
         return None
-    style = _poster_style(brand_context, tokens, floating_cards.DEFAULT_FAMILY)
     main, second = brand_pair((brand_context or {}).get("brand_colors"), tokens)
     try:
         return floating_cards.build_document(
@@ -2850,11 +2936,16 @@ async def _build_enrol_signup(business_name: str, category: str, description: st
     content = await _content_enrol_signup(business_name, category, description, brand_context)
     if not content:
         return None
+    style = _poster_style(brand_context, tokens, enrol_signup.DEFAULT_FAMILY)
+    try:
+        size = enrol_signup.photo_size(content["kicker"], content["headline"], style["headline_font"], _CANVAS_SIZE)
+    except ValueError as e:
+        print(f"[VSG01] Enrol / Sign-up copy too long: {e}", flush=True)
+        return None
     scene = await _gen_person_scene(
-        enrol_signup.scene_prompt(content["person"], content["setting"], content["doing"]), brand_context)
+        enrol_signup.scene_prompt(content["person"], content["setting"], content["doing"]), brand_context, size)
     if not scene:
         return None
-    style = _poster_style(brand_context, tokens, enrol_signup.DEFAULT_FAMILY)
     try:
         return enrol_signup.build_document(
             scene, content["kicker"], content["headline"], content["side_line"], content["button"],
@@ -2951,17 +3042,20 @@ async def _build_billboard_statement(business_name: str, category: str, descript
 
 
 async def _content_ai_answer(business_name: str, category: str, description: str,
-                             brand_context: Optional[dict] = None) -> Optional[dict]:
+                             brand_context: Optional[dict] = None, correction: str = "") -> Optional[dict]:
     if not (description or "").strip() or not business_name:
         return None
     services = (brand_context or {}).get("key_products_services") or []
     if isinstance(services, str):
         services = [services]
+    if len((description or "").split()) >= 8:
+        services = []  # the ad says what it sells; the profile's list can hold unrelated things
     prompt = (
         f"For a Nigerian ad for {_business_line(business_name, category, description, brand_context)}"
         f"{(' — services: ' + '; '.join(map(str, services))) if services else ''}:\n"
         "The ad looks like a chat with an AI assistant: a customer asks a real question, and the "
-        "answer gives genuinely useful advice, then says what this business offers.\n"
+        "answer gives genuinely useful advice, then says what this business offers. The question is one "
+        "that this business's own product or service, as described above, answers.\n"
         "Return JSON with:\n"
         "- question: the customer's question as they'd type it, casual and lowercase, 8-16 words "
         "(e.g. 'i'm a nigerian student with my course picked. what do i sort out next?')\n"
@@ -2969,6 +3063,7 @@ async def _content_ai_answer(business_name: str, category: str, description: str
         "named\n"
         f"- offer: ONE plain sentence, 10-20 words, starting with '{business_name}', saying what it "
         "offers — only services named above, no praise, no 'best', no numbers\n"
+        f"{('CORRECTION: ' + correction) if correction else ''}\n"
         "Return ONLY the JSON."
     )
     d = await _call_content_model(prompt)
@@ -2989,8 +3084,18 @@ async def _build_ai_answer(business_name: str, category: str, description: str, 
                            photo_url: Optional[str] = None, brand_logo_url: Optional[str] = None,
                            brand_context: Optional[dict] = None):
     from .ad_formats import ai_answer
-    content = await _content_ai_answer(business_name, category, description, brand_context)
-    if not content:
+    correction = ""
+    for attempt in (1, 2):
+        content = await _content_ai_answer(business_name, category, description, brand_context, correction)
+        if not content:
+            return None
+        about, why = await _about_this_ad(
+            f"Question: {content['question']}\nAnswer: {content['advice']} {content['offer']}", business_name, description)
+        if about:
+            break
+        print(f"[VSG01] AI Answer isn't about this ad (attempt {attempt}/2): {why}", flush=True)
+        correction = f"your last question and answer were not about what this business sells ({why}). Make them about that."
+    else:
         return None
     try:
         return ai_answer.build_document(content["question"], content["advice"], content["offer"],
