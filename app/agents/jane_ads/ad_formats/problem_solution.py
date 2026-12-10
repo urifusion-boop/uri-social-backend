@@ -12,9 +12,14 @@ still applies: if the solution zone needs to show the actual product, that
 half is upload_as_is instead, not generated — out of scope for this
 module, which only ever generates).
 
-Each zone's own Layer 2 prompt reserves a real empty band (top 40% for the
-problem zone, bottom 40% for the solution zone, per §2.3's own
-{{top|bottom}} choice) for Layer 4 text — composited here with a solid
+Both scenes are drawn by ONE image call, stacked in one picture, then cut
+apart (split_panels). They used to be two separate calls, and each invented
+its own person: a man had the problem and a woman got the solution
+(live-reported 2026-12-10). One picture keeps the same person, clothes and
+place in both, with no extra wait.
+
+Each scene reserves a calm band (the top of the problem scene, the bottom
+of the solution scene) for Layer 4 text — composited here with a solid
 `field` scrim between the generated photo and the text (§1.6: "text over
 photography requires a solid field plate, a gradient scrim, or a hard
 outline. Never a subtle drop shadow"), never floating text on top of an
@@ -33,15 +38,16 @@ Hard checks (§2.3):
    self-checks rather than leaving it to an external caller, because §2.3
    itself singles this format out for a harder bar than the rest.
 """
+import io
 from typing import Dict, Optional, Tuple
 
 from ..visual_slots import resolve_nigerian_setting
-from ..layer2_generation import REPRESENTATION_BLOCK, generate_scene, seasonal_context_clause
+from ..layer2_generation import REPRESENTATION_BLOCK, seasonal_context_clause
+from . import cta_footer
+from ._type import balance_two, fit_headline
 from .brand_tokens import bold_panel_colors
 from .legibility import assert_legible
-from ._text_metrics import wrap_text
-from .tokens import AdFormatDef, PLACEHOLDER_TOKENS, logo_badge_layers
-from app.agents.social_media_manager.services.document_renderer_service import DocumentRendererService
+from .tokens import AdFormatDef, PLACEHOLDER_TOKENS
 
 FORMAT = AdFormatDef(
     format_id="SEED-080",
@@ -52,9 +58,17 @@ FORMAT = AdFormatDef(
     requires=[],  # `generate` needs no photo from the business at all
 )
 
+DEFAULT_FONT = "Poppins"
 _FONT_COPY = 56  # text-led format — well above the §1.6 floor, not just at it
-_ZONE_TEXT_PADDING = 56
-_LINE_HEIGHT = int(_FONT_COPY * 1.3)
+_FONT_SMALLEST = 46
+_MAX_LINES = 2
+_ZONE_TEXT_PADDING = 48
+_LINE_PITCH = 1.22
+
+
+def photo_area(canvas_size: Tuple[int, int] = (1080, 1080)) -> Tuple[int, int]:
+    """The part of the ad the two scenes fill: everything above the button strip."""
+    return canvas_size[0], canvas_size[1] - cta_footer.HEIGHT
 
 
 def _scrim_fill(hex_color: str) -> str:
@@ -75,89 +89,94 @@ def _scrim_fill(hex_color: str) -> str:
 
 
 class TextOverflowsScrim(ValueError):
-    """§2.3: 'Text-led, so §1.6 applies harder than anywhere else.'
-    wrap_text only guarantees a line fits horizontally — it says nothing
-    about whether the wrapped block's total height still fits inside the
-    zone's solid scrim band. Text that overflows the scrim lands directly
-    on the raw generated photo behind it, which legibility.py's own check
-    would not catch (it samples a text layer's origin point, not the full
-    vertical extent of a multi-line block) — caught here explicitly
-    instead, before that gap could ship."""
-    pass
+    """§2.3: 'Text-led, so §1.6 applies harder than anywhere else.' Copy that can't fit its band at a
+    readable size is refused rather than spilling onto the raw photo behind it."""
 
 
-def _check_fits_scrim(lines, zone_name: str, scrim_height: int) -> None:
-    available = scrim_height - _ZONE_TEXT_PADDING
-    needed = len(lines) * _LINE_HEIGHT
-    if needed > available:
-        raise TextOverflowsScrim(
-            f"{zone_name} text wraps to {len(lines)} line(s) ({needed}px), taller than "
-            f"its scrim band ({available}px) — shorten it (§2.3: roughly 15 words total)"
-        )
+def _fit_band_text(text: str, zone_name: str, family: str, width: int) -> Tuple[int, list]:
+    try:
+        size, lines = fit_headline(
+            text, family, 700, width - 2 * _ZONE_TEXT_PADDING, _MAX_LINES, _FONT_COPY, _FONT_SMALLEST)
+        return size, balance_two(lines, family, size, 700)
+    except ValueError as e:
+        raise TextOverflowsScrim(f"{zone_name} text: {e} (§2.3: roughly 15 words total)") from e
 
 
-# VSG-01-PROMPTS v3 §6.3 verbatim (slots filled). REPRESENTATION_BLOCK
-# (§4, imported from layer2_generation) replaces the earlier skin-tone-only
-# phrase — same §1.7 purpose, fuller v3 wording (also covers natural
-# unretouched texture and authentic Nigerian clothing/objects, not just
-# tone). §1.7 note preserved: image models are known to lighten skin under
-# bright-daylight prompts — which the solution half deliberately uses —
-# so stating this explicitly rather than leaving it to the setting to imply
-# still matters here.
-def _problem_prompt(problem_situation: str, nigerian_setting: str, seasonal_context: Optional[str] = None) -> str:
-    seasonal = seasonal_context_clause(seasonal_context)
-    # Editorial advertising photography, not amateur/unpolished documentary
-    # — same "REVISED DECISION" reasoning as News Headline: the load-bearing
-    # rule is that the situation is real and believable, not that the
-    # photography itself looks rough or accidental. The muted/desaturated
-    # colour treatment stays — that contrast against the solution zone's
-    # brighter tones is the format's actual storytelling device (§2.3), not
-    # a proxy for "unpolished".
-    return (
-        f"Create a professionally shot, real Nigerian photograph that "
-        f"communicates {problem_situation} immediately without requiring "
-        f"explanatory text. Set the scene in {resolve_nigerian_setting(nigerian_setting)}, "
-        "with specific, believable environmental detail — real worn surfaces, "
-        "textures and everyday objects that genuinely belong in this exact "
-        "setting, never a generic or empty backdrop. "
-        f"{REPRESENTATION_BLOCK}. Frame the shot with at least one face and "
-        "upper body clearly visible — never just legs or backs. Capture a "
-        "genuine, unguarded expression of frustration or difficulty. Show one "
-        "clear human situation that communicates the problem instantly, with "
-        "the relevant object or context visible in sharp, tangible detail. "
-        "Concentrate the subject and "
-        "action in the lower two-thirds of the frame, keeping the top third "
-        "visually calm and uncluttered — a headline is placed there. Use "
-        "muted, slightly desaturated natural colours with overcast or shaded "
-        "daylight and soft directional shadow, composed with the same care as a "
-        "real published advertisement. The image should feel genuine and true to "
-        "life, never staged or artificial, while still being deliberately and "
-        f"professionally composed — real, not amateur.{(' ' + seasonal) if seasonal else ''}"
-    )
+class PanelsNotFound(ValueError):
+    """The picture didn't come back as two stacked scenes with a clear line between them."""
 
 
-def _solution_prompt(
-    solution_situation: str, problem_situation: str, nigerian_setting: str, seasonal_context: Optional[str] = None,
+def panels_prompt(
+    character: str, problem_situation: str, solution_situation: str, nigerian_setting: str,
+    seasonal_context: Optional[str] = None,
 ) -> str:
+    """Both scenes in one picture. VSG-01-PROMPTS v3 §6.3's direction for each half is kept: muted and
+    overcast for the problem, brighter and warmer for the solution, real and professionally shot, with
+    REPRESENTATION_BLOCK (§1.7) stated because models lighten skin under bright daylight."""
     seasonal = seasonal_context_clause(seasonal_context)
     return (
-        "Create a professionally shot, real Nigerian photograph showing the "
-        f"positive resolution of {problem_situation}, represented by "
-        f"{solution_situation}. Set the scene in {resolve_nigerian_setting(nigerian_setting)}, "
-        "with the same specific environmental detail as the problem photo — "
-        "real textures and objects, now visibly tidier and more purposeful. "
-        f"{REPRESENTATION_BLOCK}. This must depict the SAME location and scene "
-        "as the problem photo — not a different place — now visibly more "
-        "organised and satisfying. Capture a genuine expression of relief or "
-        "quiet satisfaction. Concentrate the subject and action in the "
-        "upper two-thirds of the frame, keeping the bottom third visually "
-        "calm and uncluttered — a headline is placed there. Match the problem "
-        "photo's camera distance and framing so the two read as one "
-        "continuous story. Use brighter natural daylight and warmer but "
-        "realistic tones, gentle golden-hour quality where believable. Not exaggerated or "
-        f"impossibly perfect. The contrast should come from the situation "
-        f"itself, not colour grading.{(' ' + seasonal) if seasonal else ''}"
+        "Create ONE picture made of exactly two wide photographs stacked one above the other, like a "
+        "before-and-after. The top photograph fills exactly the top half and the bottom photograph fills "
+        "exactly the bottom half. Between them is one straight, thin, pure white horizontal line running "
+        "edge to edge exactly halfway down. No other borders, frames or gaps. "
+        f"THE SAME PERSON is in both photographs: {character}. Same face, same hairstyle, same age and "
+        "build, same clothes, in the same place, clearly recognisable as one individual a little later. "
+        "Never a different person. "
+        f"Both are professionally shot, real Nigerian photographs set in {resolve_nigerian_setting(nigerian_setting)}, "
+        "with specific, believable environmental detail, never a generic or empty backdrop. "
+        f"{REPRESENTATION_BLOCK}. "
+        f"TOP photograph, the problem: {problem_situation}. A genuine, unguarded expression of frustration "
+        "or difficulty, with the relevant object in sharp detail. Muted, slightly desaturated natural "
+        "colours, overcast or shaded daylight. The person's face and upper body are clearly visible in the "
+        "lower two-thirds of this photograph; its top third is visually calm, because a headline goes there. "
+        f"BOTTOM photograph, the same person after it is solved: {solution_situation}. The same place, now "
+        "visibly tidier, and a genuine expression of relief or quiet satisfaction. Brighter natural daylight, "
+        "warmer but realistic tones. The person's face and upper body are clearly visible in the upper "
+        "two-thirds of this photograph, with the whole head inside it; its bottom third is visually calm, "
+        "because a headline goes there. Same camera distance in both, so they read as one story. "
+        f"Real and unposed, not amateur.{(' ' + seasonal) if seasonal else ''}"
     )
+
+
+def split_panels(image_bytes: bytes, size: Tuple[int, int]) -> Tuple[bytes, bytes]:
+    """Cut the two-scene picture along its dividing line into (problem, solution) WebP images, each
+    half of `size`. The line is looked for around the middle, since the model doesn't draw it on the
+    exact pixel. Raises PanelsNotFound when there is no edge-to-edge line to cut along."""
+    import numpy as np
+    from PIL import Image, ImageOps
+
+    im = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    grey = np.asarray(im.convert("L"), dtype=float)
+    height = grey.shape[0]
+    lo, hi = int(height * 0.38), int(height * 0.62)
+    white = (grey[lo:hi] > 225).mean(axis=1) > 0.96
+    # How much of the width changes sharply from one row to the next: near 1 only at a real cut.
+    jump = (np.abs(np.diff(grey[lo - 1:hi], axis=0)) > 18).mean(axis=1)
+    if white.any():
+        rows = np.flatnonzero(white)
+        centre = height / 2 - lo
+        seed = rows[np.argmin(np.abs(rows - centre))]
+        first = last = int(seed)
+        while first > 0 and white[first - 1]:
+            first -= 1
+        while last < len(white) - 1 and white[last + 1]:
+            last += 1
+        if last - first > height * 0.04:
+            raise PanelsNotFound("a pale area, not a dividing line")
+        top_end, bottom_start = lo + first, lo + last + 1
+    elif jump.max() > 0.6:
+        top_end = bottom_start = lo + int(jump.argmax())
+    else:
+        raise PanelsNotFound("no dividing line near the middle")
+    trim = max(2, round(height * 0.004))  # the line's own soft edge
+    out = []
+    target = (size[0], size[1] // 2)
+    for box, focus in (((0, 0, im.width, top_end - trim), 0.6), ((0, bottom_start + trim, im.width, height), 0.4)):
+        buf = io.BytesIO()
+        ImageOps.fit(im.crop(box), target, Image.Resampling.LANCZOS, centering=(0.5, focus)).save(
+            buf, format="WEBP", quality=95)
+        out.append(buf.getvalue())
+    return out[0], out[1]
 
 
 def build_document(
@@ -165,121 +184,58 @@ def build_document(
     solution_image_url: str,
     problem_text: str,
     solution_text: str,
+    button: Dict[str, str],
+    business_name: str = "",
     canvas_size: Tuple[int, int] = (1080, 1080),
     tokens: Dict[str, str] = None,
     brand_logo_url: str = None,
+    headline_font: str = DEFAULT_FONT,
+    logo_position: str = "",
+    logo_size: str = "",
+    logo_is_light: bool = False,
 ) -> Dict:
     """
-    problem_image_url / solution_image_url: already-generated Layer 2
-    scenes (produced by render() below via generate_scene) — this function
-    only lays them out, matching every other format module's
-    build_document/render split.
+    problem_image_url / solution_image_url: the two halves of the one
+    generated picture (split_panels), already hosted — this function only
+    lays them out.
     problem_text / solution_text: the actual Layer 4 copy — a naira-cost
     problem, an outcome-stated solution (§2.3's caller-side guarantee, not
     enforced here — see module docstring's hard check 1).
+    button: destination.ad_button() — see cta_footer.py.
     """
     t = tokens or PLACEHOLDER_TOKENS
-    width, height = canvas_size
-    zone_height = height // 2
-    # The scrim is a caption band sized to its text (+ padding), capped at
-    # 40% of the zone — not a fixed 40% slab regardless of how short the
-    # copy is.
-    max_scrim_height = int(zone_height * 0.4)
+    width, photos_height = photo_area(canvas_size)
+    zone_height = photos_height // 2
     panel_color, panel_text = bold_panel_colors(t)
     scrim_fill = _scrim_fill(panel_color)
-
     layers = []
-    z = 0
 
-    problem_lines = wrap_text(problem_text, width - 2 * _ZONE_TEXT_PADDING, _FONT_COPY, 700)
-    _check_fits_scrim(problem_lines, "problem", max_scrim_height)
-    problem_scrim_h = min(max_scrim_height, len(problem_lines) * _LINE_HEIGHT + _ZONE_TEXT_PADDING)
+    def zone(url: str, text: str, name: str, y: int, band_at_top: bool) -> None:
+        size, lines = _fit_band_text(text, name, headline_font, width)
+        pitch = int(size * _LINE_PITCH)
+        band_h = len(lines) * pitch + _ZONE_TEXT_PADDING
+        band_y = y if band_at_top else y + zone_height - band_h
+        layers.append({"type": "ai_generated_background", "url": url,
+                       "x": 0, "y": y, "width": width, "height": zone_height})
+        layers.append({"type": "shape", "shape": "rect", "x": 0, "y": band_y, "width": width,
+                       "height": band_h, "fill_color": scrim_fill})
+        for i, line in enumerate(lines):
+            layers.append({"type": "text", "content": line, "font_family": headline_font, "font_size": size,
+                           "font_weight": 700, "color": panel_text, "x": _ZONE_TEXT_PADDING,
+                           "y": band_y + _ZONE_TEXT_PADDING // 2 + i * pitch + pitch // 2, "text_align": "lm"})
 
-    solution_lines = wrap_text(solution_text, width - 2 * _ZONE_TEXT_PADDING, _FONT_COPY, 700)
-    _check_fits_scrim(solution_lines, "solution", max_scrim_height)
-    solution_scrim_h = min(max_scrim_height, len(solution_lines) * _LINE_HEIGHT + _ZONE_TEXT_PADDING)
-
-    # Problem zone — top half, generated image, scrim + text at the TOP of
-    # this zone (matching the {{top}} 40 percent empty band its own Layer 2
-    # prompt requested).
-    z += 1
-    layers.append({
-        "type": "ai_generated_background", "z_index": z,
-        "url": problem_image_url, "x": 0, "y": 0, "width": width, "height": zone_height,
-    })
-    z += 1
-    layers.append({
-        "type": "shape", "z_index": z, "shape": "rect",
-        "x": 0, "y": 0, "width": width, "height": problem_scrim_h,
-        "fill_color": scrim_fill,
-    })
-    z += 1
-    layers.append({
-        "type": "text", "z_index": z, "content": "\n".join(problem_lines),
-        "x": _ZONE_TEXT_PADDING, "y": _ZONE_TEXT_PADDING // 2,
-        "font_size": _FONT_COPY, "font_weight": 700, "color": panel_text,
-    })
-
-    # Solution zone — bottom half, generated image, scrim + text at the
-    # BOTTOM of this zone (matching its {{bottom}} 40 percent empty band).
-    zone2_y = zone_height
-    z += 1
-    layers.append({
-        "type": "ai_generated_background", "z_index": z,
-        "url": solution_image_url, "x": 0, "y": zone2_y, "width": width, "height": zone_height,
-    })
-    scrim2_y = zone2_y + zone_height - solution_scrim_h
-    z += 1
-    layers.append({
-        "type": "shape", "z_index": z, "shape": "rect",
-        "x": 0, "y": scrim2_y, "width": width, "height": solution_scrim_h,
-        "fill_color": scrim_fill,
-    })
-    z += 1
-    layers.append({
-        "type": "text", "z_index": z, "content": "\n".join(solution_lines),
-        "x": _ZONE_TEXT_PADDING, "y": scrim2_y + _ZONE_TEXT_PADDING // 2,
-        "font_size": _FONT_COPY, "font_weight": 700, "color": panel_text,
-    })
-
-    badge_layers, z = logo_badge_layers(brand_logo_url, width, height, z)
-    layers.extend(badge_layers)
+    zone(problem_image_url, problem_text, "problem", 0, band_at_top=True)
+    zone(solution_image_url, solution_text, "solution", zone_height, band_at_top=False)
+    for z, layer in enumerate(layers, start=1):
+        layer["z_index"] = z
+    footer, _ = cta_footer.footer_layers(
+        button, business_name, brand_logo_url, canvas_size, t, len(layers),
+        logo_position=logo_position, logo_size=logo_size, logo_is_light=logo_is_light)
+    layers.extend(footer)
 
     document = {
-        "canvas": {"width": width, "height": height, "background_color": t["surface"]},
+        "canvas": {"width": canvas_size[0], "height": canvas_size[1], "background_color": t["surface"]},
         "layers": layers,
     }
     assert_legible(document, t)
     return document
-
-
-async def render(
-    problem_situation: str,
-    solution_situation: str,
-    problem_text: str,
-    solution_text: str,
-    nigerian_setting: str,
-    canvas_size: Tuple[int, int] = (1080, 1080),
-    tokens: Dict[str, str] = None,
-    seasonal_context: Optional[str] = None,
-) -> bytes:
-    """Full pipeline: two real Layer 2 generations (problem, solution),
-    then Layer 4 template-fill — the first render() in this library that
-    does real generation rather than just building + rendering an
-    already-fully-supplied document.
-
-    seasonal_context: optional §8 slot (e.g. "Detty December") — validated
-    against visual_slots.SEASONAL_CONTEXTS inside the prompt builders below;
-    omit for no seasonal framing, which is the common case."""
-    width, height = canvas_size
-    zone_size = f"{width}x{height // 2}"
-
-    problem_url = await generate_scene(
-        _problem_prompt(problem_situation, nigerian_setting, seasonal_context), size=zone_size,
-    )
-    solution_url = await generate_scene(
-        _solution_prompt(solution_situation, problem_situation, nigerian_setting, seasonal_context), size=zone_size,
-    )
-
-    document = build_document(problem_url, solution_url, problem_text, solution_text, canvas_size, tokens)
-    return await DocumentRendererService.render_to_png(document)

@@ -868,7 +868,10 @@ async def _content_problem_solution(business_name: str, category: str, descripti
                                     brand_context: Optional[dict] = None) -> Optional[dict]:
     prompt = (
         f"For a Nigerian ad for {_business_line(business_name, category, description, brand_context)}, describe "
-        "the PROBLEM this business solves and the SOLUTION it offers, for a two-zone visual ad.\n"
+        "the PROBLEM this business solves and the SOLUTION it offers, for a two-zone visual ad. "
+        "Both scenes follow ONE person, the customer, before and after.\n"
+        "- character: that one person in a few words a casting director could use — role, man or "
+        "woman, rough age, hair, and exactly what they are wearing (no name)\n"
         "- problem_situation: a short, concrete VISUAL scene of the problem (what a camera would "
         "see, no people's names, no brand names, no location names)\n"
         "- solution_situation: a short, concrete VISUAL scene of the resolved state\n"
@@ -882,7 +885,7 @@ async def _content_problem_solution(business_name: str, category: str, descripti
         "Same number rule: no invented figures.\n"
         f"- nigerian_setting: pick the single best-fitting option, copied EXACTLY, from this list: "
         f"{list(_NIGERIAN_SETTINGS)}\n"
-        "Return ONLY the JSON with exactly these 5 keys."
+        "Return ONLY the JSON with exactly these 6 keys."
     )
     d = await _call_content_model(prompt)
     if not d:
@@ -891,6 +894,7 @@ async def _content_problem_solution(business_name: str, category: str, descripti
     if setting not in _NIGERIAN_SETTINGS:
         setting = _NIGERIAN_SETTINGS[0]
     out = {
+        "character": str(d.get("character", "")).strip() or "a Nigerian business owner in their thirties",
         "problem_situation": str(d.get("problem_situation", "")).strip(),
         "solution_situation": str(d.get("solution_situation", "")).strip(),
         "problem_text": str(d.get("problem_text", "")).strip(),
@@ -920,79 +924,85 @@ async def _build_problem_solution(business_name: str, category: str, description
     content = await _content_problem_solution(business_name, category, description, brand_context)
     if not content:
         return None
-    width, height = _CANVAS_SIZE
-    zone_size = f"{width}x{height // 2}"
-    seasonal_context = _resolve_current_seasonal_context()
-    prompts = {
-        "problem": problem_solution._problem_prompt(
-            content["problem_situation"], content["nigerian_setting"], seasonal_context,
-        ),
-        "solution": problem_solution._solution_prompt(
-            content["solution_situation"], content["problem_situation"], content["nigerian_setting"],
-            seasonal_context,
-        ),
-    }
-
-    async def _gen_zone_passing_skin_check(prompt: str, zone: str) -> Optional[str]:
-        """§1.7 — generate the zone, verify skin rendering, and regenerate
-        ONCE if a person is rendered outside the deep-brown target range
-        (image models lighten skin intermittently). Live-confirmed gap in
-        the original version of this retry: it re-sent the IDENTICAL prompt
-        on attempt 2 — a pure reroll, no correction — which is why a real
-        production run saw the same "medium brown" verdict twice in a row.
-        The retry now prepends a short, specific correction naming the
-        actual wrong tone the vision check just observed. Prepended (not
-        appended) so it survives generate_scene's own length-truncation
-        guard regardless of budget pressure — that guard only ever trims
-        from the end of the string."""
-        current_prompt = prompt
+    size = problem_solution.photo_area(_CANVAS_SIZE)
+    prompt = problem_solution.panels_prompt(
+        content["character"], content["problem_situation"], content["solution_situation"],
+        content["nigerian_setting"], _resolve_current_seasonal_context(),
+    )
+    # One picture holds both scenes, so the person is the same in each (two separate calls drew two
+    # different people) and there is one wait, not two: the plan page's request is cut off at 120s.
+    # Skin rendering (§1.7) and the dividing line are both checked, with one corrected retry.
+    current, panels = prompt, None
+    try:
         for attempt in (1, 2):
-            url = await generate_scene(current_prompt, size=zone_size, brand_context=brand_context)
+            url = await generate_scene(current, size=f"{size[0]}x{size[1]}", brand_context=brand_context)
             result = await verify_skin_rendering(url)
-            if not result["contains_person"] or result["matches_target_range"]:
-                return url
-            observed = result.get("skin_tone_observed") or "too light"
-            print(f"[VSG01] Problem/Solution {zone} zone failed skin-tone check "
-                  f"(attempt {attempt}/2): {result['notes']}", flush=True)
-            current_prompt = (
-                f"CRITICAL: skin must be deep brown to dark brown, NOT {observed} "
-                f"as last time. {prompt}"
-            )
-        return None
-
-    # The two zones are fully independent generations — no reason to make a
-    # user wait for them sequentially. Live-confirmed real-world impact:
-    # a single skin-tone retry on the solution zone alone (after the
-    # problem zone had already run) pushed one real request past 165
-    # seconds end to end for this format alone, well past the ALB's 120s
-    # idle timeout — the frontend reports that as a bare "Network Error"
-    # with no indication generation was actually still succeeding server-
-    # side. Running both concurrently is a pure latency win with no
-    # behaviour change: same two prompts, same retry logic, same failure
-    # handling — just not waited on one after the other.
-    try:
+            if result["contains_person"] and not result["matches_target_range"]:
+                observed = result.get("skin_tone_observed") or "too light"
+                print(f"[VSG01] Problem/Solution failed skin-tone check "
+                      f"(attempt {attempt}/2): {result['notes']}", flush=True)
+                current = f"CRITICAL: skin must be deep brown to dark brown, NOT {observed} as last time. {prompt}"
+                continue
+            try:
+                panels = problem_solution.split_panels(await _image_bytes(url), size)
+                break
+            except problem_solution.PanelsNotFound as e:
+                print(f"[VSG01] Problem/Solution picture has no clear split (attempt {attempt}/2): {e}", flush=True)
+                current = ("CRITICAL: exactly two photographs, one above the other, with one straight pure white "
+                           f"line edge to edge exactly halfway down. {prompt}")
+        if panels is None:
+            return None
+        from app.utils.s3_upload import upload_bytes
         problem_url, solution_url = await asyncio.gather(
-            _gen_zone_passing_skin_check(prompts["problem"], "problem"),
-            _gen_zone_passing_skin_check(prompts["solution"], "solution"),
-        )
-    except SceneGenerationFailed as e:
-        print(f"[VSG01] Problem/Solution scene generation failed: {e}", flush=True)
-        return None
-    if problem_url is None or solution_url is None:
-        return None
-
-    try:
-        # build_document already calls legibility.assert_legible() itself
-        # (the one format module in the library that self-checks — see its
-        # own docstring) — no separate check_legibility call needed here.
-        document = problem_solution.build_document(
+            *(upload_bytes(p, folder="uri-social/jane-ads/vsg01") for p in panels))
+        logo_is_light = await _logo_is_light(brand_logo_url)
+        # build_document self-checks legibility (see its module docstring).
+        return problem_solution.build_document(
             problem_url, solution_url, content["problem_text"], content["solution_text"],
+            button=_ad_button(brand_context), business_name=business_name,
             canvas_size=_CANVAS_SIZE, tokens=tokens, brand_logo_url=brand_logo_url,
+            headline_font=_poster_style(brand_context, tokens, problem_solution.DEFAULT_FONT)["headline_font"],
+            logo_position=(brand_context or {}).get("logo_position") or "",
+            logo_size=(brand_context or {}).get("logo_size") or "", logo_is_light=logo_is_light,
         )
     except Exception as e:
         print(f"[VSG01] Problem/Solution build failed: {e}", flush=True)
         return None
-    return document
+
+
+def _ad_button(brand_context: Optional[dict]) -> dict:
+    """The button this ad's tap really opens (set by select_and_render_vsg01_creative)."""
+    from .destination import DEFAULT_DESTINATION, ad_button
+    return (brand_context or {}).get("_ad_button") or ad_button(DEFAULT_DESTINATION)
+
+
+async def _image_bytes(url: str) -> bytes:
+    import httpx
+    async with httpx.AsyncClient(timeout=30) as client:
+        resp = await client.get(url)
+        resp.raise_for_status()
+        return resp.content
+
+
+async def _logo_is_light(url: Optional[str]) -> bool:
+    """A white or near-white logo on a transparent background, which would vanish on a light strip."""
+    if not url:
+        return False
+    try:
+        import io as _io
+        import numpy as np
+        from PIL import Image
+        im = Image.open(_io.BytesIO(await _image_bytes(url))).convert("RGBA")
+        im.thumbnail((200, 200))
+        px = np.asarray(im, dtype=float)
+        solid = px[..., 3] > 128
+        if not solid.any() or solid.mean() > 0.95:  # an opaque logo brings its own background
+            return False
+        light = (px[..., :3][solid] @ np.array([0.299, 0.587, 0.114])) > 200
+        return bool(light.mean() > 0.6)
+    except Exception as e:
+        print(f"[VSG01] logo check failed: {e}", flush=True)
+        return False
 
 
 # ── Shared: extract a REAL quote, never compose one ───────────────────────
@@ -1834,20 +1844,25 @@ async def _content_humour_cartoon(business_name: str, category: str, description
         "ethnicity, region, or religion — no stereotypes.\n"
         "- situation: a short, concrete VISUAL gag description for a cartoon illustration — "
         "the punchline must be visible in the picture itself, not need a caption\n"
+        "- headline: the one line printed above the cartoon, <=8 words: lands the joke AND says what "
+        "this business fixes, in plain words a customer would say. GOOD: 'Your customers shouldn't need "
+        "binoculars to find you', 'Still replying to everyone by hand?'. BAD (describes the drawing, or a "
+        "slogan): 'A busy shop owner', 'Elevate your brand'. No figure that isn't in the text above\n"
         f"- nigerian_setting: pick the single best-fitting option, copied EXACTLY, from this list: "
         f"{list(_NIGERIAN_SETTINGS)}\n"
-        "Return ONLY the JSON with exactly these 2 keys."
+        "Return ONLY the JSON with exactly these 3 keys."
     )
     d = await _call_content_model(prompt)
     if not d:
         return None
     situation = str(d.get("situation", "")).strip()
-    if not situation:
+    headline = _clean(d, "headline", _brand_source(description, brand_context))
+    if not situation or not headline:
         return None
     setting = str(d.get("nigerian_setting", "")).strip()
     if setting not in _NIGERIAN_SETTINGS:
         setting = _NIGERIAN_SETTINGS[0]
-    return {"situation": situation, "nigerian_setting": setting}
+    return {"situation": situation, "headline": headline, "nigerian_setting": setting}
 
 
 async def _build_humour_cartoon(business_name: str, category: str, description: str, tokens: dict,
@@ -1868,7 +1883,7 @@ async def _build_humour_cartoon(business_name: str, category: str, description: 
     if not content:
         return None
     from .ad_formats import humour_cartoon
-    width, height = _CANVAS_SIZE
+    width, height = humour_cartoon.art_size(_CANVAS_SIZE)
     try:
         illustration_url = await generate_scene(
             humour_cartoon._illustration_prompt(content["situation"], content["nigerian_setting"]),
@@ -1879,7 +1894,9 @@ async def _build_humour_cartoon(business_name: str, category: str, description: 
         return None
     try:
         document = humour_cartoon.build_document(
-            illustration_url, human_reviewed=True, canvas_size=_CANVAS_SIZE, tokens=tokens,
+            illustration_url, content["headline"], _ad_button(brand_context), human_reviewed=True,
+            business_name=business_name, canvas_size=_CANVAS_SIZE, tokens=tokens,
+            headline_font=_poster_style(brand_context, tokens, humour_cartoon.DEFAULT_FONT)["headline_font"],
         )
     except Exception as e:
         print(f"[VSG01] Humour/Cartoon build failed: {e}", flush=True)
@@ -3053,6 +3070,7 @@ async def select_and_render_vsg01_creative(
     forced_format_id: Optional[str] = None,
     day30_photo_url: Optional[str] = None,
     exclude_format_ids: Optional[list[str]] = None,
+    destination_type: str = "", destination_cta: str = "", brand_id: Optional[str] = None,
 ) -> Optional[dict]:
     """The one call creative.py's GENERATE/UPLOAD/RECOMPOSITE paths need:
     select eligible formats from the real corpus (scoped to what this module
@@ -3083,6 +3101,9 @@ async def select_and_render_vsg01_creative(
     Brand Playbook's "Visual Styles — Ads" gallery, same idea as organic's
     `style_selections`) — using the FIRST selected format that's actually
     eligible for this request, same fail-open contract as forced_format_id.
+
+    `destination_type`/`destination_cta`/`brand_id` — where a tap on THIS ad goes and the button the
+    owner picked, for the styles that draw a button (cta_footer.py).
 
     Precedence, highest first: an explicit `forced_format_id` > a standing
     Playbook preference > `description`'s own content-fit signal (Layer 2,
@@ -3140,6 +3161,17 @@ async def select_and_render_vsg01_creative(
             except Exception as e:
                 print(f"[VSG01] WhatsApp number lookup failed: {e}", flush=True)
         brand_context = {**(brand_context or {}), **extra}
+
+    if ranked_now & {"SEED-080", "SEED-089"}:
+        from .destination import ad_button, coerce_type, get_brand_destination
+        saved = {}
+        try:
+            saved = await get_brand_destination(db, brand_id or (brand_context or {}).get("brand_id"))
+        except Exception as e:
+            print(f"[VSG01] destination lookup failed: {e}", flush=True)
+        brand_context = {**(brand_context or {}), "_ad_button": ad_button(
+            coerce_type(destination_type or saved.get("destination_type", "")),
+            destination_cta or saved.get("destination_cta", ""), saved)}
 
     business_id = str((brand_context or {}).get("brand_id") or (brand_context or {}).get("user_id") or business_name)
     for strategy in ranked:

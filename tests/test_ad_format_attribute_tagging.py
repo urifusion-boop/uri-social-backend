@@ -87,10 +87,12 @@ class TestBuildAdFormatAttributesAgainstRealDocuments:
         attrs = build_ad_format_attributes(review_card.FORMAT, doc, has_person=False, person_is_real=False)
         assert attrs["shows_price"] is False
 
-    def test_humour_cartoon_has_no_text_at_all(self):
-        doc = humour_cartoon.build_document("https://x.png", human_reviewed=True)
+    def test_humour_cartoon_carries_only_a_little_text(self):
+        doc = humour_cartoon.build_document(
+            "https://x.png", "Still replying by hand?", {"text": "Learn More", "contact": "", "icon": ""},
+            human_reviewed=True)
         attrs = build_ad_format_attributes(humour_cartoon.FORMAT, doc, has_person=True, person_is_real=False)
-        assert attrs["text_density"] == "none"
+        assert attrs["text_density"] == "minimal"
         assert attrs["layers_used"] == "L2-L4"
 
     def test_day1_day30_and_censored_item_carry_requires_isolation(self):

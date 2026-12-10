@@ -1,8 +1,7 @@
 """
 Humour / Cartoon (VSG-01 v3 §2.12) — the human-review gate this format
-has and no other format in the library does, and the by-construction
-guarantee that this format never composites caption text over the joke
-("punchline in the image rather than the caption").
+has and no other format in the library does, and the ad around the joke:
+one line above the cartoon and the ad's button below it, never over it.
 """
 import inspect
 
@@ -11,6 +10,7 @@ import pytest
 from app.agents.jane_ads.ad_formats.humour_cartoon import (
     FORMAT,
     HumanReviewRequired,
+    art_size,
     build_document,
     _illustration_prompt,
 )
@@ -19,6 +19,17 @@ from app.agents.jane_ads.ad_formats.tokens import PLACEHOLDER_TOKENS
 from app.agents.jane_ads.visual_slots import InvalidSlotValue
 
 ILLUSTRATION_URL = "https://example.com/cartoon.png"
+BUTTON = {"text": "Learn More", "contact": "urisocial.com", "icon": "arrow-right"}
+
+
+def build(**kw):
+    args = {"headline": "Still replying to everyone by hand?", "button": BUTTON, "human_reviewed": True,
+            "business_name": "Uri Social", **kw}
+    return build_document(ILLUSTRATION_URL, **args)
+
+
+def words(doc):
+    return [l["content"] for l in doc["layers"] if l["type"] == "text"]
 
 
 class TestFormatDefinition:
@@ -46,10 +57,10 @@ class TestIllustrationPrompt:
 class TestHumanReviewGuard:
     def test_false_is_rejected(self):
         with pytest.raises(HumanReviewRequired):
-            build_document(ILLUSTRATION_URL, human_reviewed=False)
+            build(human_reviewed=False)
 
     def test_true_is_accepted(self):
-        doc = build_document(ILLUSTRATION_URL, human_reviewed=True)
+        doc = build()
         assert doc is not None
 
     def test_has_no_default_value(self):
@@ -61,32 +72,32 @@ class TestHumanReviewGuard:
 
 
 class TestBuildDocument:
-    def test_illustration_fills_the_whole_canvas(self):
-        doc = build_document(ILLUSTRATION_URL, human_reviewed=True)
-        illustration = next(l for l in doc["layers"] if l["type"] == "ai_generated_background")
-        assert illustration["width"] == doc["canvas"]["width"]
-        assert illustration["height"] == doc["canvas"]["height"]
+    def test_the_ad_has_a_headline_the_button_and_the_website(self):
+        """Live-reported 2026-12-10: the cartoon came out with no words on it at all."""
+        text = words(build())
+        assert " ".join(text[:-2]) == "Still replying to everyone by hand?"
+        assert text[-2:] == ["Learn More", "urisocial.com"]
 
-    def test_no_caption_text_is_ever_composited(self):
-        """§2.12: 'punchline in the image rather than the caption.'
-        Enforced by construction — this module has no text layer type in
-        its vocabulary at all."""
-        doc = build_document(ILLUSTRATION_URL, human_reviewed=True)
-        assert not any(l["type"] == "text" for l in doc["layers"])
+    def test_the_business_is_named_when_there_is_no_website_to_show(self):
+        text = words(build(button={"text": "Message us on WhatsApp", "contact": "", "icon": "whatsapp"}))
+        assert text[-2:] == ["Message us on WhatsApp", "Uri Social"]
 
-    def test_brand_logo_is_optional(self):
-        without_logo = build_document(ILLUSTRATION_URL, human_reviewed=True)
-        with_logo = build_document(ILLUSTRATION_URL, human_reviewed=True, brand_logo_url="https://example.com/logo.png")
-        assert not any(l["type"] == "brand_asset" for l in without_logo["layers"])
-        assert any(l["type"] == "brand_asset" for l in with_logo["layers"])
+    def test_nothing_is_laid_over_the_cartoon(self):
+        doc = build()
+        art = next(l for l in doc["layers"] if l["type"] == "ai_generated_background")
+        assert (art["width"], art["height"]) == art_size()
+        for layer in doc["layers"]:
+            if layer is not art:
+                assert layer["y"] < art["y"] or layer["y"] >= art["y"] + art["height"]
 
-    def test_brand_logo_sits_in_a_corner_not_over_the_centre(self):
-        doc = build_document(ILLUSTRATION_URL, human_reviewed=True, brand_logo_url="https://example.com/logo.png")
-        logo = next(l for l in doc["layers"] if l["type"] == "brand_asset")
-        width, height = doc["canvas"]["width"], doc["canvas"]["height"]
-        assert logo["x"] > width * 0.5
-        assert logo["y"] > height * 0.5
+    def test_a_wrapped_headline_never_leaves_one_word_alone(self):
+        lines = words(build())[:-2]
+        assert len(lines) == 2 and all(len(l.split()) > 1 for l in lines)
+
+    def test_a_headline_too_long_to_read_is_refused(self):
+        with pytest.raises(ValueError):
+            build(headline="This headline goes on and on and on until nobody could possibly read it on a phone at all")
 
     def test_passes_its_own_legibility_self_check(self):
-        doc = build_document(ILLUSTRATION_URL, human_reviewed=True)
+        doc = build()
         assert check_legibility(doc, PLACEHOLDER_TOKENS) == []
