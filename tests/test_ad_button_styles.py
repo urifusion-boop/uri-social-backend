@@ -224,3 +224,34 @@ def test_a_see_through_generated_image_is_laid_on_white():
     assert min(out.getpixel((2, 2))) > 250 and out.getpixel((32, 32))[0] > 180
     solid = b64(Image.new("RGB", (8, 8), "red"))
     assert I._opaque_b64(solid) == solid
+
+
+def test_new_images_are_asked_for_solid_and_a_refusal_is_not_fatal():
+    from app.agents.social_media_manager.services.image_content_service import ImageContentService as I
+    calls = []
+
+    class Refused(Exception):
+        status_code = 400
+
+    def fn(**kw):
+        calls.append(kw)
+        if "background" in kw:
+            raise Refused("Unknown parameter: 'background'")
+        return "image"
+    assert I._gpt2_call(fn, "1024x1024", "1024x1024", prompt="p", background="opaque") == "image"
+    assert [("background" in c, c["prompt"]) for c in calls] == [(True, "p"), (False, "p")]
+
+
+def test_something_running_off_the_photo_is_cut_by_the_ads_edge_not_in_mid_air():
+    grey, strap = (220, 218, 218), (40, 40, 40)
+    photo = Image.new("RGB", (600, 600), grey)
+    photo.paste(strap, (300, 250, 600, 350))  # runs off the right
+    out = R._whole_photo(photo, 1080, 600).convert("RGB")
+    assert out.getpixel((1079, 300)) == strap
+    assert max(abs(a - b) for a, b in zip(out.getpixel((200, 300)), grey)) <= 1
+    flipped = R._whole_photo(photo.transpose(Image.Transpose.FLIP_LEFT_RIGHT), 1080, 600).convert("RGB")
+    assert flipped.getpixel((0, 300)) == strap
+    photo.paste(grey, (560, 0, 600, 600))  # nothing touches an edge: centred, with a clean surround
+    out = R._whole_photo(photo, 1080, 600).convert("RGB")
+    assert out.getpixel((600, 300)) == strap
+    assert all(abs(a - b) <= 1 for x in (100, 850, 1000) for a, b in zip(out.getpixel((x, 300)), grey))
