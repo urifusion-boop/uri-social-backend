@@ -254,8 +254,17 @@ def _job_jane_ads_billing():
 
 def _job_video_billing_reaper():
     """Give back credits for video / storyboard runs that a server restart cut short (see
-    video_generation_billing.reap_stranded). A no-op while video billing is off."""
+    video_generation_billing.reap_stranded). That part is a no-op while video billing is off.
+    Also returns the credits of failed video edits whose refund was missed."""
     async def _run():
+        from app.database import get_db
+        from app.services.VideoBillingService import refund_missed_production_failures
+        try:
+            refunded = await refund_missed_production_failures(get_db())
+            if refunded:
+                print(f"💳 Video edit refunds returned by the sweep: {refunded}")
+        except Exception as e:
+            print(f"⚠️ Video edit refund sweep failed: {type(e).__name__}: {e}")
         from app.agents.social_media_manager.services import video_generation_billing as billing
         if billing.mode() != "on":
             return

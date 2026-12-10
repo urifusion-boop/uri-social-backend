@@ -762,6 +762,25 @@ class ImageContentService:
         )
 
     @staticmethod
+    def build_logo_final_check(brand_context: Optional[Dict[str, Any]]) -> str:
+        """The logo corner named again, for the end of a long prompt: after a page of product
+        detail, headlines ran into the logo although build_logo_space_note opened the prompt.
+        The size here is the logo plus its edge margin and a gap, not the logo alone."""
+        bc = brand_context or {}
+        if not bc.get("logo_url"):
+            return ""
+        pos = str(bc.get("logo_position") or "bottom_right").replace("_", "-")
+        pct = {"small": 14, "medium": 18, "large": 22}.get(bc.get("logo_size", "small"), 14)
+        edge = "below" if pos.startswith("top") else "above"
+        return (
+            "=== FINAL LAYOUT CHECK ===\n"
+            f"The brand's logo is added to the {pos} of this image afterwards and fills about {pct}% of the "
+            f"width and {pct}% of the height there. No letter, line, frame, shape or product may enter that "
+            f"area. Set the headline {edge} it, or clearly to its side with a visible gap; make the headline "
+            f"smaller or wrap it rather than let it come close. {NO_MARK_LOGO}"
+        )
+
+    @staticmethod
     def build_bottom_margin_rule(brand_context: Optional[Dict[str, Any]], bottom_pct: int = 20) -> str:
         """The large 30% bottom reservation only earns its keep when the
         logo is actually going to be composited into THAT strip afterward —
@@ -1334,64 +1353,12 @@ Follow these rules precisely for every image. No exceptions.
                     else:
                         print("✂️  Background removal skipped (per-image toggle off)")
 
-                    from app.agents.social_media_manager.services.product_analysis_service import ProductAnalysisService
-                    from app.agents.social_media_manager.services.product_references import (
-                        enlarge_for_reading, products_for_post, to_data_url)
-
-                    # A grid upload (several products, often a phone screenshot) is split
-                    # into its products, and only the ones this post or slide names are
-                    # used, each as its own clear reference. A plain photo comes back as one.
-                    picked = await products_for_post(reference_image, content or "", seed_content or "")
-                    from_grid = bool(picked) and bool(picked[0]["name"])
-                    if picked and os.getenv("LABEL_PUTBACK", "1") != "0":
-                        from app.agents.social_media_manager.services.label_restore import label_box
-                        _loop_lb = asyncio.get_running_loop()
-                        for _p in picked:
-                            _big = enlarge_for_reading(_p["image"])
-                            label_products.append({
-                                "image": _big, "name": _p["name"],
-                                # Found while the image is being made.
-                                "box": _loop_lb.run_in_executor(None, label_box, _big),
-                            })
-
-                    if len(picked) >= 2:
-                        product_reference_images = [
-                            to_data_url(enlarge_for_reading(p["image"])) for p in picked]
-                        product_specs = await asyncio.gather(*[
-                            ProductAnalysisService.analyze_product_forensically(u)
-                            for u in product_reference_images])
-                        listing = "\n".join(f"  {i + 1}. {p['name']}" for i, p in enumerate(picked))
-                        n_products = len(picked)
-                        product_preservation_block = (
-                            "=== THE PRODUCTS IN THIS IMAGE ===\n"
-                            f"You are given {n_products} reference images, one per product, in this order:\n"
-                            f"{listing}\n"
-                            f"Show ALL {n_products} products in the scene, each EXACTLY as it looks in its own "
-                            "reference image: the same pack or bottle, label design, logo, artwork, colours and "
-                            "every line of text. Do not merge them, invent packaging, leave any out, or add "
-                            "products that are not listed.\n"
-                            "Use only the product from each reference: ignore its photo background and any "
-                            "phone-screen buttons or icons in it (a back arrow, a 'Done' button).\n"
-                            "Every label faces the camera and is fully visible and readable: not hidden behind "
-                            "another product, hands, food or text.\n\n"
-                            + "\n\n".join(
-                                ProductAnalysisService.build_preservation_block(
-                                    spec, heading=f"PRODUCT {i + 1} OF {n_products}: {p['name']} (reference image {i + 1})")
-                                for i, (spec, p) in enumerate(zip(product_specs, picked)))
-                        )
-                    else:
-                        if from_grid:
-                            # One product from a grid: its own enlarged picture, not the whole grid.
-                            cutout_url = to_data_url(enlarge_for_reading(picked[0]["image"]))
-                        # Step 2: Forensic product analysis (the key innovation)
-                        product_spec = await ProductAnalysisService.analyze_product_forensically(cutout_url)
-
-                        # Step 3: Build preservation block
-                        product_preservation_block = ProductAnalysisService.build_preservation_block(product_spec)
-                        if from_grid:
-                            product_preservation_block += (
-                                "\nUse only the product from the reference image: ignore its photo background "
-                                "and any phone-screen buttons or icons in it (a back arrow, a 'Done' button).")
+                    from app.agents.social_media_manager.services.product_label_steps import read_products
+                    _products = await read_products(reference_image, cutout_url, content or "", seed_content or "")
+                    cutout_url = _products.reference_image
+                    product_reference_images = _products.reference_images
+                    product_preservation_block = _products.preservation_block
+                    label_products = _products.label_products
 
                     print(f"✅ Product preservation block generated ({len(product_preservation_block)} chars)")
                     print(f"{'='*60}\n")

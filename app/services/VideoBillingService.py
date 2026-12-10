@@ -30,6 +30,10 @@ from app.services.TrialService import trial_service
 
 PLATFORM_SETTINGS_COLLECTION = "platform_settings"
 VIDEO_EDIT_RATE_KEY = "video_edit_credits_per_minute"
+# The sweep for missed refunds only looks at edits started after it was released. Failures from
+# before then are left as they are: refunding those is the owner's decision, not a side effect.
+# UTC, as text, because that is how these jobs store created_at.
+REFUND_SWEEP_FROM = "2026-12-10T17:00:00"
 
 
 async def get_video_edit_rate() -> int:
@@ -207,16 +211,68 @@ async def charge_for_video_job(
     )
 
 
-async def refund_video_job(user_id: str, job_id: str, billing: VideoBillingResult, reason: str) -> None:
+async def refund_video_job(user_id: str, job_id: str, billing: VideoBillingResult, reason: str) -> bool:
     """PRD Step 7 / FR-10: auto-refund when a billed job fails for a Uri system
-    reason (not a bad user upload — that's rejected before billing happens)."""
+    reason (not a bad user upload — that's rejected before billing happens).
+    Returns whether the credits went back (True when there was nothing to return)."""
     if not billing.get("success") or not billing.get("credits_charged"):
-        return
+        return True
     amount = billing["credits_charged"]
     if billing.get("is_trial"):
-        await trial_service.refund_trial_credit(user_id=user_id, campaign_id=job_id, reason=reason, amount=amount)
+        ok = await trial_service.refund_trial_credit(user_id=user_id, campaign_id=job_id, reason=reason, amount=amount)
     else:
-        await credit_service.refund_credit(user_id=user_id, campaign_id=job_id, reason=reason, amount=amount)
+        ok = await credit_service.refund_credit(user_id=user_id, campaign_id=job_id, reason=reason, amount=amount)
+    print(f"[VideoEditBilling] job={job_id} refund of {amount} credits {'done' if ok else 'FAILED'}", flush=True)
+    return bool(ok)
+
+
+async def refund_if_production_failed(db, job_id: str) -> bool:
+    """Return the credits of a /produce-video job that failed before its customer ever got a video.
+
+    The job is claimed in one write ("failed" and still "charged" -> "refunding"), so it is refunded
+    once however many callers race, and it never depends on reading back a status written a moment
+    ago: prod reads from replicas, such a read still said "processing", and the failed job kept the
+    customer's credits (prod, 10 Dec 2026). A later adjustment that fails is not refunded: the video
+    was already delivered (completed_at is set)."""
+    jobs = db["video_production_jobs"]
+    job = await jobs.find_one_and_update(
+        {"job_id": job_id, "status": "failed", "billing_status": "charged", "completed_at": None},
+        {"$set": {"billing_status": "refunding"}},
+    )
+    if not job:
+        return False
+    try:
+        ok = await refund_video_job(
+            job["user_id"], job_id,
+            VideoBillingResult(
+                success=True,
+                is_trial=bool(job.get("billing_is_trial")),
+                duration_seconds=job.get("billing_duration_seconds") or 0,
+                billable_minutes=job.get("billing_billable_minutes") or 0,
+                credits_charged=job.get("billing_credits_charged") or 0,
+                credits_remaining=None,
+                error=None,
+            ),
+            reason="refund",
+        )
+    except Exception as e:  # never lose track of money owed
+        print(f"[VideoEditBilling] job={job_id} refund FAILED: {type(e).__name__}: {e}", flush=True)
+        ok = False
+    await jobs.update_one({"job_id": job_id}, {"$set": {"billing_status": "refunded" if ok else "refund_failed"}})
+    return ok
+
+
+async def refund_missed_production_failures(db, limit: int = 100) -> int:
+    """Safety net, run by the scheduler: failed jobs still marked charged get their credits back.
+    Never reaches back past REFUND_SWEEP_FROM."""
+    owed = await db["video_production_jobs"].find(
+        {"status": "failed", "billing_status": "charged", "completed_at": None,
+         "created_at": {"$gte": REFUND_SWEEP_FROM}}, {"job_id": 1},
+    ).to_list(length=limit)
+    done = 0
+    for job in owed:
+        done += bool(await refund_if_production_failed(db, job["job_id"]))
+    return done
 
 
 async def insufficient_credits_response(billing: VideoBillingResult) -> dict:
