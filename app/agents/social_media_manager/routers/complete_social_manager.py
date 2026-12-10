@@ -4683,12 +4683,16 @@ async def get_performance(
     """
     Real-time post analytics for the active brand's published drafts, read directly from each network.
     Returns aggregated summary + per-post breakdown + per-platform summary.
+
+    `total_published` is every post published through URI in the range; the stat totals and
+    averages cover only the posts whose numbers could actually be read.
     """
     user_id = ctx["user_id"]
     brand_id = ctx["brand_id"]
     _conn_scope = _brand_scope(user_id, brand_id)
 
-    from datetime import timedelta
+    from datetime import timedelta, timezone
+    from app.services.PerformanceAnalyticsService import PerformanceAnalyticsService
     import asyncio as _asyncio
     import httpx as _httpx
 
@@ -4696,10 +4700,11 @@ async def get_performance(
         date_filter = datetime.utcnow() - timedelta(days=days)
 
         # Fetch published drafts for the ACTIVE BRAND only
-        all_published = await db["content_drafts"].find({
-            **_brand_scope(user_id, brand_id),
-            "status": "published",
-        }).sort("published_date", -1).to_list(length=200)
+        all_published = await db["content_drafts"].find(
+            {**_brand_scope(user_id, brand_id), "status": "published"},
+            {"_id": 0, "id": 1, "platform": 1, "platform_post_id": 1, "published_date": 1,
+             "content": 1, "image_url": 1, "has_image": 1, "media_type": 1, "video_url": 1},
+        ).sort("published_date", -1).to_list(length=None)
 
         def _is_recent(d):
             pd = d.get("published_date")
@@ -4736,6 +4741,17 @@ async def get_performance(
             print(f"⚠️ performance: could not read connected accounts, not filtering: {_cn_err}", flush=True)
         if connected_by_platform is not None:
             published = [d for d in published if _norm_platform(d.get("platform")) in connected_by_platform]
+
+        # Two draft records of one platform post (a retried publish) are one published post.
+        seen_posts: set = set()
+        unique = []
+        for d in published:
+            key = (_norm_platform(d.get("platform")), d.get("platform_post_id"))
+            if d.get("platform_post_id") and key in seen_posts:
+                continue
+            seen_posts.add(key)
+            unique.append(d)
+        published = unique
 
         if not published:
             return UriResponse.get_single_data_response("performance", {
@@ -4786,143 +4802,73 @@ async def get_performance(
 
         _graph_base = f"https://graph.facebook.com/{settings.FACEBOOK_API_VERSION}"
 
-        async def _fetch_instagram_by_timestamp(draft, conn):
-            """Find a published IG post by matching the draft's published_date to media timestamps.
-            Used for Outstand posts where platform_post_id is an Outstand UUID, not an IG media ID."""
-            ig_user_id = conn.get("ig_user_id")
-            token = conn.get("page_access_token")
-            pub_date = draft.get("published_date")
-            if not ig_user_id or not token or not pub_date:
-                return None
-            try:
-                from dateutil.parser import parse as _dp
-                pub_dt = _dp(str(pub_date)) if isinstance(pub_date, str) else pub_date
-                pub_dt = pub_dt.replace(tzinfo=None)
-            except Exception:
-                return None
-            try:
-                async with _httpx.AsyncClient(timeout=20) as _c:
-                    media_resp = await _c.get(
-                        f"{_graph_base}/{ig_user_id}/media",
-                        params={"fields": "id,timestamp,like_count,comments_count,media_type,media_product_type", "limit": 100, "access_token": token},
-                    )
-                    media_list = media_resp.json().get("data", [])
+        # Posts sent through Outstand (retired) carry its own ids, so they are found on the
+        # network by publish time. See match_posts_by_time.
+        from app.agents.social_media_manager.services import direct_analytics as _da
+        range_start = date_filter.replace(tzinfo=timezone.utc).timestamp()
 
-                    best_match = None
-                    best_diff = float("inf")
-                    for m in media_list:
-                        try:
-                            m_dt = _dp(m["timestamp"]).replace(tzinfo=None)
-                            diff = abs((pub_dt - m_dt).total_seconds())
-                            if diff < 3600 and diff < best_diff:  # within 1 hour
-                                best_diff = diff
-                                best_match = m
-                        except Exception:
-                            pass
+        async def _list_instagram(client, conn):
+            return await _da.graph_listing(
+                client, f"{_graph_base}/{conn.get('ig_user_id')}/media",
+                {"fields": "id,timestamp,like_count,comments_count,media_type,media_product_type",
+                 "limit": 100, "access_token": conn.get("page_access_token")},
+                "timestamp", range_start - 3600,
+            )
 
-                    if not best_match:
-                        return None
+        async def _list_facebook(client, conn):
+            return await _da.graph_listing(
+                client, f"{_graph_base}/{conn.get('page_id')}/posts",
+                {"fields": "id,created_time,reactions.summary(total_count),comments.summary(total_count),shares",
+                 "limit": 100, "access_token": conn.get("page_access_token")},
+                "created_time", range_start - 3600,
+            )
 
-                    media_id = best_match["id"]
-                    from app.agents.social_media_manager.services import direct_analytics as _da
-                    ins = await _da.instagram_media_insights(_c, _graph_base, media_id, token)
-                    views, reach, saves, shares = ins["views"], ins["reach"], ins["saves"], ins["shares"]
-                    impressions = views or reach
+        async def _instagram_from_media(client, draft, media, conn):
+            ins = await _da.instagram_media_insights(client, _graph_base, media["id"], conn.get("page_access_token"))
+            views, reach = ins["views"], ins["reach"]
+            impressions = views or reach
+            likes = media.get("like_count", 0)
+            comments = media.get("comments_count", 0)
+            effective = reach or impressions
+            return {
+                "draft_id": draft.get("id"),
+                "platform_post_id": media["id"],
+                "platform": "instagram",
+                "content_preview": (draft.get("content") or "")[:120],
+                "published_at": draft.get("published_date", ""),
+                "image_url": draft.get("image_url"),
+                "likes": likes,
+                "comments": comments,
+                "shares": ins["shares"],
+                "saves": ins["saves"],
+                "views": views,
+                "impressions": impressions,
+                "reach": reach,
+                "engagement_rate": round(((likes + comments + ins["shares"]) / effective) * 100, 2) if effective else None,
+            }
 
-                    likes = best_match.get("like_count", 0)
-                    comments = best_match.get("comments_count", 0)
-                    effective_reach = reach or impressions
-                    print(f"[IG timestamp match] draft={draft.get('id')} media_id={media_id} diff={best_diff:.0f}s views={views} reach={reach}")
-                    return {
-                        "draft_id": draft.get("id"),
-                        "platform_post_id": media_id,
-                        "platform": "instagram",
-                        "content_preview": (draft.get("content") or "")[:120],
-                        "published_at": draft.get("published_date", ""),
-                        "image_url": draft.get("image_url"),
-                        "likes": likes,
-                        "comments": comments,
-                        "shares": shares,
-                        "saves": saves,
-                        "views": views,
-                        "impressions": impressions,
-                        "reach": reach,
-                        "engagement_rate": round(((likes + comments + shares) / effective_reach) * 100, 2) if effective_reach else None,
-                    }
-            except Exception as e:
-                print(f"⚠️ Instagram timestamp lookup failed: {e}")
-                return None
-
-        async def _fetch_facebook_by_timestamp(draft, conn):
-            """Find a published Facebook post by matching the draft's published_date to page post timestamps.
-            Used for Outstand posts where platform_post_id is an Outstand UUID, not a FB post ID."""
-            page_id = conn.get("page_id")
-            token = conn.get("page_access_token")
-            pub_date = draft.get("published_date")
-            if not page_id or not token or not pub_date:
-                return None
-            try:
-                from dateutil.parser import parse as _dp
-                pub_dt = _dp(str(pub_date)) if isinstance(pub_date, str) else pub_date
-                pub_dt = pub_dt.replace(tzinfo=None)
-            except Exception:
-                return None
-            try:
-                async with _httpx.AsyncClient(timeout=20) as _c:
-                    posts_resp = await _c.get(
-                        f"{_graph_base}/{page_id}/posts",
-                        params={
-                            "fields": "id,created_time,reactions.summary(total_count),comments.summary(total_count),shares",
-                            "limit": 100,
-                            "access_token": token,
-                        },
-                    )
-                    posts_data = posts_resp.json().get("data", [])
-
-                    best_match = None
-                    best_diff = float("inf")
-                    for p in posts_data:
-                        try:
-                            p_dt = _dp(p["created_time"]).replace(tzinfo=None)
-                            diff = abs((pub_dt - p_dt).total_seconds())
-                            if diff < 3600 and diff < best_diff:
-                                best_diff = diff
-                                best_match = p
-                        except Exception:
-                            pass
-
-                    if not best_match:
-                        return None
-
-                    fb_post_id = best_match["id"]
-                    likes = (best_match.get("reactions") or {}).get("summary", {}).get("total_count", 0)
-                    comments = (best_match.get("comments") or {}).get("summary", {}).get("total_count", 0)
-                    shares = (best_match.get("shares") or {}).get("count", 0)
-
-                    from app.agents.social_media_manager.services import direct_analytics as _da
-                    fb_ins = await _da.facebook_post_insights(_c, _graph_base, fb_post_id, token)
-                    impressions, reach = fb_ins["views"], fb_ins["reach"]
-
-                    effective = reach or impressions or 1
-                    print(f"[FB timestamp match] draft={draft.get('id')} post_id={fb_post_id} diff={best_diff:.0f}s imp={impressions} reach={reach}")
-                    return {
-                        "draft_id": draft.get("id"),
-                        "platform_post_id": fb_post_id,
-                        "platform": "facebook",
-                        "content_preview": (draft.get("content") or "")[:120],
-                        "published_at": draft.get("published_date", ""),
-                        "image_url": draft.get("image_url"),
-                        "likes": likes,
-                        "comments": comments,
-                        "shares": shares,
-                        "views": impressions,
-                        "impressions": impressions,
-                        "reach": reach,
-                        "engagement_rate": round(((likes + comments + shares) / effective) * 100, 2) if effective else None,
-                    }
-            except Exception as e:
-                print(f"⚠️ Facebook timestamp lookup failed: {e}")
-                return None
+        async def _facebook_from_post(client, draft, post, conn):
+            likes = (post.get("reactions") or {}).get("summary", {}).get("total_count", 0)
+            comments = (post.get("comments") or {}).get("summary", {}).get("total_count", 0)
+            shares = (post.get("shares") or {}).get("count", 0)
+            ins = await _da.facebook_post_insights(client, _graph_base, post["id"], conn.get("page_access_token"))
+            impressions, reach = ins["views"], ins["reach"]
+            effective = reach or impressions
+            return {
+                "draft_id": draft.get("id"),
+                "platform_post_id": post["id"],
+                "platform": "facebook",
+                "content_preview": (draft.get("content") or "")[:120],
+                "published_at": draft.get("published_date", ""),
+                "image_url": draft.get("image_url"),
+                "likes": likes,
+                "comments": comments,
+                "shares": shares,
+                "views": impressions,
+                "impressions": impressions,
+                "reach": reach,
+                "engagement_rate": round(((likes + comments + shares) / effective) * 100, 2) if effective else None,
+            }
 
         async def _fetch_instagram_direct(draft, conn):
             media_id = draft.get("platform_post_id")
@@ -5009,7 +4955,6 @@ async def get_performance(
             }
 
         import re as _re
-        from app.agents.social_media_manager.services import direct_analytics as _da
         from app.agents.social_media_manager.services import tiktok_direct_service as _ttd
 
         async def _fetch_facebook_direct(draft, conn):
@@ -5085,7 +5030,7 @@ async def get_performance(
                         break
                     try:
                         tt_token = await _ttd.get_valid_tiktok_access_token(db, tt_conn)
-                        tt_videos = await _ttd.list_videos(tt_token, 100)
+                        tt_videos = await _ttd.list_videos(tt_token, since=range_start - 6 * 3600)
                     except Exception as _tt_conn_err:
                         print(f"⚠️ TikTok direct analytics failed for {tt_conn.get('id')} (non-fatal): {_tt_conn_err}", flush=True)
                         continue
@@ -5179,72 +5124,51 @@ async def get_performance(
                     except Exception as _li_err:
                         print(f"⚠️ LinkedIn direct analytics failed for {post_id}: {_li_err}", flush=True)
 
-            # Strategy 3: Instagram timestamp lookup — fills in impressions/reach that
-            # Outstand doesn't sync, by finding the actual IG media via published_date.
-            if platform == "instagram" and ig_conns:
-                needs_impressions = live_result is None or (live_result.get("impressions") or 0) == 0
-                if needs_impressions:
-                    ts_result = None
-                    for conn in ig_conns:
-                        ts_result = await _fetch_instagram_by_timestamp(draft, conn)
-                        if ts_result:
-                            ts_result.update(_acct(conn, "instagram"))
-                            break
-                    if ts_result:
-                        if live_result:
-                            # Merge: keep Outstand engagement counts, use IG for impressions/reach
-                            live_result["impressions"] = ts_result["impressions"]
-                            live_result["reach"] = ts_result.get("reach", 0)
-                            live_result["views"] = ts_result.get("views", 0)
-                            live_result["saves"] = ts_result.get("saves", 0)
-                            live_result.update({k: ts_result[k] for k in ("account_id", "account_name") if ts_result.get(k)})
-                            if not live_result.get("shares"):
-                                live_result["shares"] = ts_result.get("shares", 0)
-                            # Use IG likes/comments if Outstand had none
-                            if not live_result.get("likes"):
-                                live_result["likes"] = ts_result.get("likes", 0)
-                            if not live_result.get("comments"):
-                                live_result["comments"] = ts_result.get("comments", 0)
-                            effective = live_result["impressions"] or live_result["reach"] or 1
-                            live_result["engagement_rate"] = round(
-                                ((live_result["likes"] + live_result["comments"]) / effective) * 100, 2
-                            )
-                        else:
-                            live_result = ts_result
+            return live_result
 
-            # Strategy 3b: Facebook timestamp lookup — same pattern as Instagram above.
-            if platform == "facebook" and fb_conns:
-                needs_fb_metrics = live_result is None or (live_result.get("impressions") or 0) == 0
-                if needs_fb_metrics:
-                    ts_result = None
-                    for conn in fb_conns:
-                        ts_result = await _fetch_facebook_by_timestamp(draft, conn)
-                        if ts_result:
-                            ts_result.update(_acct(conn, "facebook"))
-                            break
-                    if ts_result:
-                        if live_result:
-                            live_result["impressions"] = ts_result["impressions"]
-                            live_result["reach"] = ts_result.get("reach", 0)
-                            live_result["views"] = ts_result.get("impressions", 0)
-                            live_result.update({k: ts_result[k] for k in ("account_id", "account_name") if ts_result.get(k)})
-                            if not live_result.get("likes"):
-                                live_result["likes"] = ts_result.get("likes", 0)
-                            if not live_result.get("comments"):
-                                live_result["comments"] = ts_result.get("comments", 0)
-                            if not live_result.get("shares"):
-                                live_result["shares"] = ts_result.get("shares", 0)
-                            effective = live_result["impressions"] or live_result["reach"] or 1
-                            live_result["engagement_rate"] = round(
-                                ((live_result["likes"] + live_result["comments"] + live_result["shares"]) / effective) * 100, 2
-                            )
-                        else:
-                            live_result = ts_result
+        # Cap how many posts are read at once: there is no longer a cap on how many there are.
+        limit = _asyncio.Semaphore(20)
 
-            # Fall back to content_analytics when live API not available
-            return live_result or await _analytics_fallback(draft)
+        async def _limited(coro):
+            async with limit:
+                return await coro
 
-        results = await _asyncio.gather(*[_fetch(d) for d in published])
+        results = list(await _asyncio.gather(*[_limited(_fetch(d)) for d in published]))
+
+        claimed = {r["platform_post_id"] for r in results if r and r.get("platform_post_id")}
+        contested: set = set()   # drafts whose only possible post is counted under another draft
+        for platform, conns, list_posts, time_key, to_record in (
+            ("instagram", ig_conns, _list_instagram, "timestamp", _instagram_from_media),
+            ("facebook", fb_conns, _list_facebook, "created_time", _facebook_from_post),
+        ):
+            pending = {i: d for i, (d, r) in enumerate(zip(published, results))
+                       if r is None and d.get("platform") == platform and d.get("id")}
+            for conn in conns:
+                if not pending:
+                    break
+                try:
+                    async with _httpx.AsyncClient(timeout=20) as _c:
+                        posts_on_account = await list_posts(_c, conn)
+                        matched, blocked = _da.match_posts_by_time(
+                            list(pending.values()), posts_on_account, time_key, taken=claimed)
+                        contested |= blocked
+                        found = [(i, d, matched[d["id"]]) for i, d in pending.items() if d["id"] in matched]
+                        records = await _asyncio.gather(
+                            *[_limited(to_record(_c, d, post, conn)) for _, d, post in found])
+                except Exception as e:
+                    print(f"⚠️ {platform} publish-time lookup failed: {e}", flush=True)
+                    continue
+                for (i, _d, post), record in zip(found, records):
+                    claimed.add(post["id"])
+                    results[i] = {**record, **_acct(conn, platform)}
+                    del pending[i]
+
+        # Fall back to content_analytics when the live API is not available
+        for i, d in enumerate(published):
+            if results[i] is None and d.get("id") not in contested:
+                results[i] = await _analytics_fallback(d)
+                if results[i] and not PerformanceAnalyticsService.has_real_stats(results[i]):
+                    results[i] = None
         posts = [r for r in results if r is not None]
 
         # Persist fetched analytics so PerformanceAnalyticsService has real data
@@ -5289,6 +5213,13 @@ async def get_performance(
                 )
             return "Analytics will appear here once your posts have been live for at least 24 hours."
         total_posts = len(posts)
+
+        def _rated(post_list):
+            return [p["engagement_rate"] for p in post_list if p.get("engagement_rate") is not None]
+
+        def _mean(values):
+            return round(sum(values) / len(values), 2) if values else 0
+
         insights_available = any(p.get("insights_available") or (p.get("impressions") or 0) > 0 for p in posts)
         summary = {
             "total_posts": total_posts,
@@ -5299,26 +5230,33 @@ async def get_performance(
             "total_shares": _sum("shares"),
             "total_views": _sum("views"),
             "total_saves": _sum("saves"),
-            "avg_engagement_rate": round(
-                sum(p.get("engagement_rate", 0) or 0 for p in posts) / total_posts, 2
-            ) if total_posts else 0,
+            "avg_engagement_rate": _mean(_rated(posts)),
+            "rated_posts": len(_rated(posts)),
             "insights_available": insights_available,
             "insights_note": None if insights_available else _build_insights_note(posts),
         }
 
         # Per-platform breakdown
         by_platform: dict = {}
+
+        def _platform_row(platform):
+            return by_platform.setdefault(platform, {
+                "published": 0, "posts": 0, "impressions": 0, "reach": 0, "views": 0, "likes": 0,
+                "comments": 0, "shares": 0, "saves": 0, "rates": [],
+            })
+
+        for d in published:
+            _platform_row(d.get("platform", "unknown"))["published"] += 1
         for p in posts:
-            pl = p["platform"]
-            if pl not in by_platform:
-                by_platform[pl] = {"posts": 0, "impressions": 0, "reach": 0, "views": 0, "likes": 0, "comments": 0, "shares": 0, "saves": 0, "engagement_rate_sum": 0}
-            by_platform[pl]["posts"] += 1
+            row = _platform_row(p["platform"])
+            row["posts"] += 1
             for k in ("impressions", "reach", "views", "likes", "comments", "shares", "saves"):
-                by_platform[pl][k] += p.get(k, 0) or 0
-            by_platform[pl]["engagement_rate_sum"] += p.get("engagement_rate", 0) or 0
-        for pl, data in by_platform.items():
-            n = data["posts"]
-            data["avg_engagement_rate"] = round(data.pop("engagement_rate_sum") / n, 2) if n else 0
+                row[k] += p.get(k, 0) or 0
+            row["rates"] += _rated([p])
+        for data in by_platform.values():
+            rates = data.pop("rates")
+            data["avg_engagement_rate"] = _mean(rates)
+            data["rated_posts"] = len(rates)
 
         # Per-account breakdown — every connected account of the brand appears, including ones with
         # no posts in the range. A post is attributed to the account its numbers were read from;
@@ -5355,7 +5293,7 @@ async def get_performance(
                 by_account[key] = {
                     "account_id": account_id, "platform": platform, "account_name": account_name,
                     "posts": 0, "impressions": 0, "reach": 0, "views": 0, "likes": 0,
-                    "comments": 0, "shares": 0, "saves": 0, "engagement_rate_sum": 0,
+                    "comments": 0, "shares": 0, "saves": 0, "rates": [],
                 }
             return by_account[key]
 
@@ -5381,17 +5319,26 @@ async def get_performance(
             b["posts"] += 1
             for k in ("impressions", "reach", "views", "likes", "comments", "shares", "saves"):
                 b[k] += p.get(k, 0) or 0
-            b["engagement_rate_sum"] += p.get("engagement_rate", 0) or 0
+            b["rates"] += _rated([p])
         by_account_list = []
         for b in by_account.values():
             n = b["posts"]
-            b["avg_engagement_rate"] = round(b.pop("engagement_rate_sum") / n, 2) if n else 0
+            rates = b.pop("rates")
+            b["avg_engagement_rate"] = _mean(rates)
+            b["rated_posts"] = len(rates)
             if n or b["account_id"]:   # an unattributed bucket with no posts is just noise
                 by_account_list.append(b)
         by_account_list.sort(key=lambda b: (b["platform"], -b["posts"]))
 
         # Top posts by impressions
         top_posts = sorted(posts, key=lambda x: x.get("impressions", 0), reverse=True)[:10]
+
+        # Formats, topics and best hour from the very posts counted above: same range, same brand.
+        insights = PerformanceAnalyticsService.summarise(
+            published,
+            {p["draft_id"]: p for p in posts},
+            await PerformanceAnalyticsService.brand_pillars(user_id, db, brand_id),
+        )
 
         return UriResponse.get_single_data_response("performance", {
             "has_data": True,
@@ -5401,6 +5348,7 @@ async def get_performance(
             "by_platform": by_platform,
             "by_account": by_account_list,
             "top_posts": top_posts,
+            "insights": insights,
             "notices": notices,
         })
 
