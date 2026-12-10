@@ -55,6 +55,7 @@ _FONT_HEADLINE = 80
 _FONT_SUBLINE = 44
 _FONT_ACTION = 56
 _PADDING = 88
+_CARD_MARGIN = 40  # the card stands clear of the canvas edges
 
 
 def build_document(
@@ -129,8 +130,8 @@ def build_document(
         z += 1
         layers.append({
             "type": "shape", "z_index": z, "shape": "rounded_rect",
-            "x": outer_margin - card_pad, "y": block_top - card_pad,
-            "width": width - 2 * (outer_margin - card_pad),
+            "x": _CARD_MARGIN, "y": block_top - card_pad,
+            "width": width - 2 * _CARD_MARGIN,
             "height": block_height + 2 * card_pad,
             "corner_radius": 24, "fill_color": t["field"],
         })
@@ -148,7 +149,7 @@ def build_document(
     layers.append({
         "type": "text", "z_index": z, "content": "\n".join(headline_lines),
         "x": width // 2, "y": y, "font_size": _FONT_HEADLINE, "font_weight": 700, "color": t["ink"],
-        "text_align": "ma",
+        "text_align": "ma", "line_align": "center",
     })
     y += len(headline_lines) * headline_line_h
 
@@ -158,7 +159,7 @@ def build_document(
         layers.append({
             "type": "text", "z_index": z, "content": "\n".join(subline_lines),
             "x": width // 2, "y": y, "font_size": _FONT_SUBLINE, "color": t["ink-quiet"],
-            "text_align": "ma",
+            "text_align": "ma", "line_align": "center",
         })
         y += len(subline_lines) * subline_line_h
 
@@ -168,7 +169,7 @@ def build_document(
         layers.append({
             "type": "text", "z_index": z, "content": "\n".join(action_lines),
             "x": width // 2, "y": y, "font_size": _FONT_ACTION, "font_weight": 700, "color": t["accent"],
-            "text_align": "ma",
+            "text_align": "ma", "line_align": "center",
         })
 
     badge_layers, z = logo_badge_layers(brand_logo_url, width, height, z)

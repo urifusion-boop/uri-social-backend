@@ -144,7 +144,7 @@ def build_document(
         out = []
         for row_label, them_value, us_value in row_list:
             them_lines = wrap_text(them_value, col_width - icon_gap, _FONT_VALUE)
-            us_lines = wrap_text(us_value, col_width - icon_gap, _FONT_VALUE)
+            us_lines = wrap_text(us_value, col_width - icon_gap, _FONT_VALUE, 700)  # drawn bold
             if max_value_lines:
                 them_lines = them_lines[:max_value_lines]
                 us_lines = us_lines[:max_value_lines]
@@ -172,7 +172,7 @@ def build_document(
         measured_rows = _measure(working, max_value_lines=cap)
 
     total_rows_height = sum(row_height for *_, row_height in measured_rows)
-    total_block_height = _FONT_HEADER + header_to_rows_gap + total_rows_height
+    total_block_height = header_to_rows_gap + total_rows_height
     header_y = max(72, (height - total_block_height) // 2)
     rows_top = header_y + header_to_rows_gap
 
@@ -269,7 +269,7 @@ def build_document(
             z += 1
             layers.append({
                 "type": "shape", "z_index": z, "shape": "line",
-                "x1": left_x, "y1": row_y - 16, "x2": left_x + col_width, "y2": row_y - 16,
+                "x1": left_x, "y1": row_y - 16, "x2": left_x + col_width - 32, "y2": row_y - 16,
                 "color": t["edge"], "stroke_width": 2,
             })
 
