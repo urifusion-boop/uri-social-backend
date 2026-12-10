@@ -13,6 +13,7 @@ its words, logo, people or artwork. Results arrive one by one; each costs one co
 the same as any ad Jane makes.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 import json
 import uuid
@@ -30,7 +31,7 @@ ADS = "competitor_ads"
 RECREATIONS = "ad_recreations"
 ANALYSIS_JOB = "competitor_ad_analysis"
 RECREATE_JOB = "ad_recreate"
-MODELS = ("gpt-5.5", "gpt-5.4", "gpt-4o")
+MODELS = ("gpt-5.5", "gpt-5.4", ai_models.WRITER)
 MAX_VARIATIONS = 3
 ANGLE_LABELS = {
     "problem": "Problem / solution",

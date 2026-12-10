@@ -21,6 +21,7 @@ undone in one step. Newer instructions replace the older ones they contradict,
 so the list stays a true picture of what the owner wants now.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import json
@@ -37,7 +38,7 @@ USAGE_COLLECTION = "playbook_instruct_usage"
 MAX_INSTRUCTIONS = 40
 MAX_TEXT = 2000
 PER_DAY = 60
-MODEL = "gpt-4.1"
+MODEL = ai_models.WRITER
 
 SCOPES = ("all", "posts", "ads", "blog", "video", "replies")
 PLATFORMS = ("instagram", "facebook", "linkedin", "twitter", "tiktok", "pinterest", "youtube")

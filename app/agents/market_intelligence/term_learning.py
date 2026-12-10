@@ -12,6 +12,7 @@ Stats live in mi_term_stats (one row per topic + term), so they accumulate
 across "keep updating" runs instead of judging a term on one small scan.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from datetime import datetime
 from typing import Any, Optional
@@ -24,7 +25,7 @@ from app.services.AIService import AIService
 from .models import EvidenceType
 from .query_planner import _clean_terms, norm, term_matches
 
-MODEL_NAME = "gpt-4o-mini"
+MODEL_NAME = ai_models.SMALL
 PROMPT_VERSION = "mi-learn-terms-v1"
 
 RETIRE_MIN_SEEN = 12          # judge a term only after it has brought in this many posts

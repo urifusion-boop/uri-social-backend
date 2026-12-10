@@ -1,3 +1,4 @@
+from app.core import ai_models
 from app.core.ai_credit import is_out_of_credit
 from openai import OpenAI
 from app.core.config import settings
@@ -88,7 +89,7 @@ class AIService:
     @staticmethod
     def build_ai_model(
         messages: List[dict],
-        model: str = "gpt-4o-mini",
+        model: str = ai_models.SMALL,
         temperature: float = 0.7,
         max_tokens: int = None,
     ):

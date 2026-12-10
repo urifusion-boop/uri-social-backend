@@ -10,6 +10,7 @@ written to resist that, and the evidence is fenced inside a clearly labelled
 block rather than concatenated into the instructions.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 import uuid
 from datetime import datetime
@@ -21,7 +22,7 @@ from app.services.AIService import AIService
 from ..models import Classification, EvidenceType, RawEvidence
 
 PROMPT_VERSION = "mi-classify-v2"  # v2: relevance gate (on_topic)
-MODEL_NAME = "gpt-4o-mini"
+MODEL_NAME = ai_models.SMALL
 
 
 class _ClassifyLLMOutput(BaseModel):

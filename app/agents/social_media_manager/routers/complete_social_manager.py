@@ -1,3 +1,4 @@
+from app.core import ai_models
 # app/agents/social_media_manager/routers/complete_social_manager.py
 
 from app.core.ai_credit import is_out_of_credit
@@ -8670,7 +8671,7 @@ async def extract_image_text(
         response = await asyncio.get_running_loop().run_in_executor(
             None,
             lambda: ai_client.chat.completions.create(
-                model="gpt-4o-mini",
+                model=ai_models.SMALL,
                 messages=[
                     {
                         "role": "user",
@@ -9215,7 +9216,7 @@ async def agent_chat_stream(
 
         try:
             stream = await async_client.chat.completions.create(
-                model="gpt-4o-mini",
+                model=ai_models.SMALL,
                 messages=messages,
                 temperature=0.4,
                 stream=True,
@@ -9334,13 +9335,13 @@ async def agent_chat(
             oai_messages = _build_oai_messages(system_prompt, request_with_prompt)
             _ac = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
             result = await _ac.chat.completions.create(
-                model="gpt-4o-mini", messages=oai_messages, temperature=0.4
+                model=ai_models.SMALL, messages=oai_messages, temperature=0.4
             )
         else:
             messages = [ChatMessage(role="system", content=system_prompt)]
             for m in request.messages:
                 messages.append(ChatMessage(role=m.role, content=m.content))
-            result = await AIService.chat_completion(ChatModel(model="gpt-4o-mini", messages=messages, temperature=0.4))
+            result = await AIService.chat_completion(ChatModel(model=ai_models.SMALL, messages=messages, temperature=0.4))
 
         if isinstance(result, dict) and "error" in result:
             return UriResponse.error_response(result["error"])
@@ -10563,7 +10564,7 @@ Rules:
     try:
         client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
         resp = await client.chat.completions.create(
-            model="gpt-4o-mini",
+            model=ai_models.SMALL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
             max_tokens=700,

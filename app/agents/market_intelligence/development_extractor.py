@@ -9,6 +9,7 @@ classification/classify.py — a failed extraction returns None, never a
 guessed date or a fabricated issuer.
 """
 from __future__ import annotations
+from app.core import ai_models
 
 from datetime import datetime
 from typing import Optional
@@ -19,7 +20,7 @@ from app.services.AIService import AIService
 from .models import RawEvidence
 
 PROMPT_VERSION = "mi-development-v1"
-MODEL_NAME = "gpt-4o-mini"
+MODEL_NAME = ai_models.SMALL
 
 
 class DevelopmentExtraction(BaseModel):

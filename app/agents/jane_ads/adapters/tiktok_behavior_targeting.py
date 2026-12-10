@@ -22,6 +22,7 @@ None of it is allowed to cost a launch. Every lookup that fails or finds nothing
 caller retries the ad group without these fields if TikTok rejects them. The RESPONSE shapes of the lookups are not in
 the SDK, so they are read loosely (any {id, name} entries, however nested).
 """
+from app.core import ai_models
 from app.core.ai_credit import is_out_of_credit
 import json
 import re
@@ -174,7 +175,7 @@ async def _choose_categories(names: list[str], scoped: list[dict], limit: int) -
         import openai
         client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
         resp = await client.chat.completions.create(
-            model="gpt-4o-mini", response_format={"type": "json_object"},
+            model=ai_models.SMALL, response_format={"type": "json_object"},
             messages=[{"role": "user", "content": prompt}], timeout=15)
         data = json.loads(resp.choices[0].message.content or "{}")
         picked = [str(i) for i in (data.get("ids") or [])]
