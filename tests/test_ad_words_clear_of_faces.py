@@ -106,7 +106,8 @@ def test_no_price_in_the_teaser():
         censored_item.build_document(PHOTO, 10, 10, 100, 100, "Friday", "the new lid", tokens=T, teaser="Our new price")
 
 
-TURNS = [("them", "Do you have the tote bag?", "9:02"), ("us", "Yes, two left", "9:03"), ("them", "Great", "9:04")]
+TURNS = [("them", "Do you have the tote bag?", "9:02"), ("us", "Yes, two left", "9:03"), ("them", "Great", "9:04"),
+         ("us", "Send your address", "9:05")]
 ANSWER = {"question": "How do I buy an estate?", "advice": "Check the title.", "offer": "We sell estates."}
 
 
@@ -128,3 +129,32 @@ def test_an_ad_about_something_else_is_redone_once_then_dropped(build, content, 
 def test_a_failed_check_never_stops_the_ad():
     with patch.object(v, "_call_content_model", new=AsyncMock(return_value=None)):
         assert asyncio.run(v._about_this_ad("x", "Uri", "d")) == (True, "")
+
+
+def test_a_chat_where_one_side_talks_twice_or_stops_mid_sentence_is_redone():
+    cut = [("them", "Hi, what do you do?", "1"), ("us", "We bring your WhatsApp, Instagram and", "2"),
+           ("us", "Facebook messages into one place", "3")]
+    assert "take turns" in v._chat_flaw(cut)
+    assert "middle of a sentence" in v._chat_flaw(cut[:2])
+    assert v._chat_flaw(TURNS) == ""
+    writer = AsyncMock(side_effect=[cut, TURNS])
+    with patch.object(v, "_content_borrowed_interface", new=writer), \
+            patch.object(v, "_about_this_ad", new=AsyncMock(return_value=(True, ""))), \
+            patch.object(v, "_generate_elegant_background", new=AsyncMock(return_value=None)):
+        doc = asyncio.run(v._build_borrowed_interface("Uri Social", "software", "d", T))
+    assert "Yes, two left" in [l["content"] for l in texts(doc)]
+
+
+def test_four_full_length_messages_fit_under_the_name():
+    long = "All your WhatsApp, Instagram and Facebook chats in one inbox"
+    assert len(long) == 60
+    turns = [(who, long, "10:41 AM") for who in ("them", "us", "them", "us")]
+    assert borrowed_interface.build_document(turns, tokens=T, business_name="Uri Social")
+
+
+def test_an_ai_answer_too_long_for_the_screen_is_asked_for_again_shorter():
+    writer = AsyncMock(side_effect=[{**ANSWER, "advice": "word " * 60}, ANSWER])
+    with patch.object(v, "_content_ai_answer", new=writer), \
+            patch.object(v, "_about_this_ad", new=AsyncMock(return_value=(True, ""))):
+        assert asyncio.run(v._build_ai_answer("Uri Social", "software", "d", T))
+    assert "too long" in str(writer.await_args_list[1])

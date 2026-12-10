@@ -742,22 +742,23 @@ async def _content_borrowed_interface(business_name: str, category: str, descrip
     read as normal phrasing, not a compression exercise."""
     prompt = (
         f"For a Nigerian ad for {_business_line(business_name, category, description, brand_context)}, write a "
-        "short, realistic WhatsApp-style exchange (3-4 messages total) between a customer and the "
+        "short, realistic WhatsApp-style exchange (4 messages total) between a customer and the "
         "business itself, ending with the business's offer or answer as the final message. The customer "
         "asks this business about what it sells, as described above, and the answer says plainly how it "
         "helps: someone who has never heard of the business must understand what it offers from the chat "
-        "alone. Never a chat about some other product. Plausible casual Nigerian phrasing, no emoji spam.\n"
+        "alone. Never a chat about some other product. The two take turns: customer, business, customer, "
+        "business. Each message is complete on its own — never one sentence carried over two messages. Plausible casual Nigerian phrasing, no emoji spam.\n"
         "HARD RULE (§2.6: 'must not misrepresent price, delivery or availability'): the final "
         "message must NEVER state a specific price, delivery fee, delivery area, or availability "
         "claim UNLESS that exact detail appears verbatim in the business's own text above — never "
         "invent one. If no real detail is stated, make the final message a natural next step "
         "instead ('Yes, we do that. Want to start today?'), never a specific "
         "commitment that isn't backed by the business's own words.\n"
-        "HARD LIMIT: each message must be 45 characters or fewer, including spaces and "
+        "HARD LIMIT: each message must be 60 characters or fewer, including spaces and "
         "punctuation — a real chat message, not a paragraph. Correctly-sized examples: 'Do "
         "you deliver to Lekki?' (22 chars), 'Sure, what do you need?' (24 chars).\n"
         "Return JSON: {\"turns\": [{\"speaker\": \"them\"|\"us\", \"message\": \"...\", "
-        "\"timestamp\": \"e.g. 10:41 AM\"}, ...]}. 3-4 turns, last turn speaker must be \"us\". "
+        "\"timestamp\": \"e.g. 10:41 AM\"}, ...]}. Exactly 4 turns: them, us, them, us. "
         f"{('CORRECTION: ' + correction) if correction else ''}\n"
         "Return ONLY the JSON."
     )
@@ -786,6 +787,17 @@ async def _content_borrowed_interface(business_name: str, category: str, descrip
     return turns
 
 
+def _chat_flaw(turns: list) -> str:
+    """Why a chat doesn't read like one (the same side talking twice, a message cut off mid-sentence), or ''."""
+    who = [t[0] for t in turns]
+    if who[0] != "them" or who[-1] != "us" or any(a == b for a, b in zip(who, who[1:])):
+        return "the customer and the business must take turns, the customer first and the business last"
+    for _, said, _ in turns:
+        if re.search(r"(,|\b(and|or|but|the|a|with|of|your))$", said.lower()) and len(said) > 12:
+            return f"a message stops in the middle of a sentence ({said!r}); each message must be complete"
+    return ""
+
+
 async def _build_borrowed_interface(business_name: str, category: str, description: str, tokens: dict,
                                     photo_url: Optional[str] = None, brand_logo_url: Optional[str] = None,
                                     brand_context: Optional[dict] = None):
@@ -800,6 +812,11 @@ async def _build_borrowed_interface(business_name: str, category: str, descripti
                                                   brand_context=brand_context)
         if not turns:
             return None
+        flaw = _chat_flaw(turns)
+        if flaw:
+            print(f"[VSG01] Borrowed Interface chat reads badly (attempt {attempt}/2): {flaw}", flush=True)
+            correction = flaw
+            continue
         about, why = await _about_this_ad(
             "\n".join(f"{'Customer' if who == 'them' else 'Business'}: {said}" for who, said, _ in turns),
             business_name, description)
@@ -835,10 +852,10 @@ async def _build_borrowed_interface(business_name: str, category: str, descripti
         retry_turns = await _content_borrowed_interface(
             business_name, category, description,
             correction=f"your last attempt overflowed the canvas ({e}). Make every message "
-                       "noticeably shorter this time — 30 characters or fewer.",
+                       "noticeably shorter this time — 40 characters or fewer.",
             brand_context=brand_context,
         )
-        if not retry_turns:
+        if not retry_turns or _chat_flaw(retry_turns):
             return None
         try:
             document = _try_build(retry_turns)
@@ -3057,11 +3074,11 @@ async def _content_ai_answer(business_name: str, category: str, description: str
         "answer gives genuinely useful advice, then says what this business offers. The question is one "
         "that this business's own product or service, as described above, answers.\n"
         "Return JSON with:\n"
-        "- question: the customer's question as they'd type it, casual and lowercase, 8-16 words "
+        "- question: the customer's question as they'd type it, casual and lowercase, 8-14 words "
         "(e.g. 'i'm a nigerian student with my course picked. what do i sort out next?')\n"
-        "- advice: ONE sentence of real, general advice that answers it, 12-22 words, no business "
+        "- advice: ONE sentence of real, general advice that answers it, 12-18 words, no business "
         "named\n"
-        f"- offer: ONE plain sentence, 10-20 words, starting with '{business_name}', saying what it "
+        f"- offer: ONE plain sentence, 10-16 words, starting with '{business_name}', saying what it "
         "offers — only services named above, no praise, no 'best', no numbers\n"
         f"{('CORRECTION: ' + correction) if correction else ''}\n"
         "Return ONLY the JSON."
@@ -3097,9 +3114,22 @@ async def _build_ai_answer(business_name: str, category: str, description: str, 
         correction = f"your last question and answer were not about what this business sells ({why}). Make them about that."
     else:
         return None
+    def _fits(c: dict) -> dict:
+        return ai_answer.build_document(c["question"], c["advice"], c["offer"], canvas_size=_CANVAS_SIZE, tokens=tokens)
+
     try:
-        return ai_answer.build_document(content["question"], content["advice"], content["offer"],
-                                        canvas_size=_CANVAS_SIZE, tokens=tokens)
+        return _fits(content)
+    except ai_answer.TooMuchCopy as e:
+        print(f"[VSG01] AI Answer overflowed, retrying shorter: {e}", flush=True)
+        shorter = await _content_ai_answer(
+            business_name, category, description, brand_context,
+            f"this was too long for the screen: {json.dumps(content, ensure_ascii=False)}. Say the same in about "
+            "two thirds of the words, every sentence complete.")
+        try:
+            return _fits(shorter) if shorter else None
+        except Exception as e2:
+            print(f"[VSG01] AI Answer still failed after retry: {e2}", flush=True)
+            return None
     except Exception as e:
         print(f"[VSG01] AI Answer build failed: {e}", flush=True)
         return None

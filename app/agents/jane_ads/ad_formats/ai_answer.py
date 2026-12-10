@@ -75,11 +75,13 @@ def build_document(
 
     size = 42
     pitch = int(size * 1.36)
-    bubble_max = int(width * 0.64)
-    q_lines = wrap_words(question, FAMILY, size, 400, bubble_max - 2 * 44)
+    for share in (0.64, 0.72, 0.80):  # a longer question widens its bubble before it takes a fourth line
+        q_lines = wrap_words(question, FAMILY, size, 400, int(width * share) - 2 * 44)
+        if len(q_lines) <= 3:
+            break
     a_lines = wrap_words(advice, FAMILY, size, 700, width - 2 * PAD)
     o_lines = wrap_words(offer, FAMILY, size, 400, width - 2 * PAD)
-    if len(q_lines) > 3 or len(a_lines) > 4 or len(o_lines) > 3:
+    if len(q_lines) > 3 or len(a_lines) > 4 or len(o_lines) > 4:
         raise TooMuchCopy("the question or answer is too long for one screen")
 
     # The question bubble, right-aligned.
