@@ -38,6 +38,9 @@ CONTENT = {
                                          "day30_label": "Day 30"}},
     "SEED-101": {"_content_problems_vs_solution": {"problems": ["Late replies", "Lost orders", "Too many apps"],
                                                    "solutions": ["One inbox", "Orders kept", "Fast replies"]}},
+    "SEED-083": {"_content_censored_item": {"reveal_text": "Friday 18 December, 6pm", "teaser": "Our new watch",
+                                            "what_is_obscured": "the new design"},
+                 "_fitted_photo": (PHOTO, Image.new("RGB", (1080, 733))), "_locate_reveal_region": (300, 200, 300, 200)},
 }
 
 
