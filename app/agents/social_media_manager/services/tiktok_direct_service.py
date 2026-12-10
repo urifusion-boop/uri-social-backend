@@ -228,9 +228,14 @@ _VIDEO_FIELDS = (
 )
 
 
-async def list_videos(access_token: str, max_videos: int = 60) -> list[dict]:
+async def list_videos(access_token: str, max_videos: int = 60, since: Optional[float] = None) -> list[dict]:
     """The account's most recent public videos, newest first, with their lifetime view / like /
-    comment / share counts. Needs the video.list scope. TikTok pages 20 at a time."""
+    comment / share counts. Needs the video.list scope. TikTok pages 20 at a time.
+
+    With `since` (epoch seconds), pages back until the videos are older than that instead of
+    stopping at `max_videos`."""
+    if since is not None:
+        max_videos = 1000  # safety bound
     videos: list[dict] = []
     cursor: Optional[int] = None
     async with httpx.AsyncClient(timeout=30) as client:
@@ -245,7 +250,10 @@ async def list_videos(access_token: str, max_videos: int = 60) -> list[dict]:
                 json=body,
             )
             inner = _checked(resp, "video list").get("data") or {}
-            videos.extend(inner.get("videos") or [])
+            page = inner.get("videos") or []
+            videos.extend(page)
+            if since is not None and page and (page[-1].get("create_time") or 0) < since:
+                break
             if not inner.get("has_more"):
                 break
             cursor = inner.get("cursor")
