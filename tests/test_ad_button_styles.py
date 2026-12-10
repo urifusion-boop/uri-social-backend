@@ -240,3 +240,18 @@ def test_new_images_are_asked_for_solid_and_a_refusal_is_not_fatal():
         return "image"
     assert I._gpt2_call(fn, "1024x1024", "1024x1024", prompt="p", background="opaque") == "image"
     assert [("background" in c, c["prompt"]) for c in calls] == [(True, "p"), (False, "p")]
+
+
+def test_something_running_off_the_photo_is_cut_by_the_ads_edge_not_in_mid_air():
+    grey, strap = (220, 218, 218), (40, 40, 40)
+    photo = Image.new("RGB", (600, 600), grey)
+    photo.paste(strap, (300, 250, 600, 350))  # runs off the right
+    out = R._whole_photo(photo, 1080, 600).convert("RGB")
+    assert out.getpixel((1079, 300)) == strap
+    assert max(abs(a - b) for a, b in zip(out.getpixel((200, 300)), grey)) <= 1
+    flipped = R._whole_photo(photo.transpose(Image.Transpose.FLIP_LEFT_RIGHT), 1080, 600).convert("RGB")
+    assert flipped.getpixel((0, 300)) == strap
+    photo.paste(grey, (560, 0, 600, 600))  # nothing touches an edge: centred, with a clean surround
+    out = R._whole_photo(photo, 1080, 600).convert("RGB")
+    assert out.getpixel((600, 300)) == strap
+    assert all(abs(a - b) <= 1 for x in (100, 850, 1000) for a, b in zip(out.getpixel((x, 300)), grey))
