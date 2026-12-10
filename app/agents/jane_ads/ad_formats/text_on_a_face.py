@@ -77,6 +77,7 @@ _FONT_STATEMENT = 48  # bold, prominent, above the §1.6 floor — checked again
                       # 1252px against a ~968px plate), so this was tuned down using
                       # real measurements rather than picked by eye a second time
 _PADDING = 56
+_PHOTO_SHOWN = 0.82  # the share of a tall photo, from the top, shown on a shorter canvas
 
 
 class PermissionNotOnFile(ValueError):
@@ -186,6 +187,12 @@ def build_document(
     plate_height = int(_FONT_STATEMENT * 1.8)
     # Below the face, not across it: a line over someone's mouth reads as a gag.
     plate_y = int(height * 0.72)
+    photo_fit = {}
+    if height < width:
+        # A shorter canvas (the button strip is under it): the photo loses what is below the band rather
+        # than shrinking, so the face stays large and the band sits where it always did, under the chin.
+        plate_y = int(height * 0.72 / _PHOTO_SHOWN)
+        photo_fit = {"fit": "whole", "keep_top": _PHOTO_SHOWN}
 
     layers = []
     z = 0
@@ -193,7 +200,7 @@ def build_document(
     z += 1
     layers.append({
         "type": "composited_product", "z_index": z,
-        "url": photo_url, "x": 0, "y": 0, "width": width, "height": height,
+        "url": photo_url, "x": 0, "y": 0, "width": width, "height": height, **photo_fit,
     })
 
     # THIS brand's own bold panel colour (see bold_panel_colors), not the

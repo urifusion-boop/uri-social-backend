@@ -689,7 +689,8 @@ async def _build_us_vs_them(business_name: str, category: str, description: str,
         return None
     background_url = await _generate_elegant_background(
         "A purely abstract, non-representational background — soft blurred "
-        "colour gradients and gentle ambient light only, premium and calm. "
+        "colour gradients and gentle ambient light only, light and airy with "
+        "no black, painted edge to edge, premium and calm. "
         "Absolutely no people, faces, hands, body parts, or any recognisable "
         "object, product, or scene of any kind — pure colour, light, and soft "
         "shape only, non-distracting, suitable for a comparison graphic to sit "
@@ -994,29 +995,18 @@ _BUTTON_FORMAT_IDS = frozenset({
 
 
 async def _with_button(build, business_name: str, tokens: dict, brand_logo_url: Optional[str],
-                       brand_context: Optional[dict], *, keeps_own_logo: bool = False,
-                       fills_canvas: bool = False) -> dict:
+                       brand_context: Optional[dict], *, keeps_own_logo: bool = False) -> dict:
     """The style drawn a little shorter with the ad's button in a strip under it (cta_footer.py), so
     the button never covers anything. build(canvas_size, logo_url, strip) returns the style's document.
     The logo moves to the strip unless the style has its own place for it (keeps_own_logo).
 
-    When the copy doesn't fit the shorter layout, or the result isn't legible, the ad is made exactly
-    as it was before buttons existed: a button is never worth losing the ad for."""
+    When the copy doesn't fit the shorter layout, or the result isn't legible, the ad is made on the
+    full canvas without one: a button is never worth losing the ad for."""
     from .ad_formats import cta_footer
     width, height = _CANVAS_SIZE
     try:
         document = build((width, height - cta_footer.HEIGHT), brand_logo_url if keeps_own_logo else None, True)
-        for layer in document["layers"]:
-            # Photos keep their own proportions in the shorter layout instead of being squashed into it:
-            # a photo beside the words is shown whole, one behind them fills the space.
-            if layer.get("fit") or layer.get("type") not in ("ai_generated_background", "composited_product"):
-                continue
-            if layer["type"] == "composited_product" and not fills_canvas and layer["width"] > width * 0.4:
-                layer["fit"] = "whole"
-            else:
-                layer["fit"] = "cover"
-                if fills_canvas:
-                    layer["focus"] = (0.5, 0.4)  # faces sit above the middle
+        _keep_photo_shapes(document)
         strip_logo = None if keeps_own_logo else brand_logo_url
         footer, _ = cta_footer.footer_layers(
             _ad_button(brand_context), business_name, strip_logo, _CANVAS_SIZE, tokens,
@@ -1032,15 +1022,53 @@ async def _with_button(build, business_name: str, tokens: dict, brand_logo_url: 
         print(f"[VSG01] no room for a button, made without one: {issues[0].issue}", flush=True)
     except Exception as e:
         print(f"[VSG01] no room for a button, made without one: {type(e).__name__}: {e}", flush=True)
-    return build(_CANVAS_SIZE, brand_logo_url, False)
+    document = build(_CANVAS_SIZE, brand_logo_url, False)
+    _keep_photo_shapes(document)
+    return document
 
 
-def _action_beside_button(action_line: Optional[str], strip: bool) -> Optional[str]:
-    """The style's own "Order now" line says the same as the button, so only one is shown. A line with
-    a phone number in it is information, not a repeat, and stays."""
-    if strip and action_line and len(re.sub(r"\D", "", action_line)) < 7:
-        return None
-    return action_line
+def _keep_photo_shapes(document: dict) -> None:
+    """Photos keep their own proportions instead of being squashed into their box: a photo beside the
+    words is shown whole, a background behind them fills the space."""
+    width = document["canvas"]["width"]
+    for layer in document["layers"]:
+        if layer.get("fit") or layer.get("type") not in ("ai_generated_background", "composited_product"):
+            continue
+        if layer["type"] == "composited_product" and layer["width"] > width * 0.4:
+            layer["fit"] = "whole"
+        else:
+            layer["fit"] = "cover"
+
+
+_ACTION_VERBS = frozenset("order shop buy book message call visit tap click learn sign join get start send dm text chat "
+                          "contact reach see try grab".split())
+_ACTION_FILLERS = frozenset("now today here us me online on in to at up the a an your yours it this our more out started "
+                            "via with whatsapp instagram facebook link bio below website page store shop directly "
+                            "message dm please and or".split())
+
+
+def _action_beside_button(action_line: Optional[str], strip: bool, *shown: Optional[str]) -> Optional[str]:
+    """The style's own "Order now" says the same as the button, so beside the button it goes. Anything
+    else in the line (a phone number, "Pay on delivery") is information and stays, unless one of the
+    ad's other lines (`shown`) already says it."""
+    if not strip or not action_line:
+        return action_line
+
+    def plain(text):
+        return re.findall(r"[\w'’₦]+", text.lower())
+
+    parts = [p for p in re.split(r"[.!?]+(?=\s|$)|[,;](?=\s)|\s[–—|•·-]\s|\n", action_line) if p and p.strip()]
+    said = [f' {" ".join(plain(s))} ' for s in shown if s]
+    kept = []
+    for part in parts:
+        words = plain(part)
+        repeats_button = _ACTION_VERBS & set(words) and set(words) <= _ACTION_VERBS | _ACTION_FILLERS
+        if words and not repeats_button and not any(f' {" ".join(words)} ' in line for line in said):
+            part = part.strip()
+            kept.append(part[0].upper() + part[1:])
+    if len(kept) == len(parts):
+        return action_line
+    return ". ".join(kept) or None
 
 
 async def _image_bytes(url: str) -> bytes:
@@ -1291,7 +1319,7 @@ async def _build_text_on_a_face(business_name: str, category: str, description: 
             lambda size, logo, strip: text_on_a_face.build_document(
                 photo_url, stmt, permission_on_file=True, canvas_size=size, tokens=tokens,
                 brand_logo_url=logo, speaker="owner",
-            ), business_name, tokens, brand_logo_url, brand_context, fills_canvas=True)
+            ), business_name, tokens, brand_logo_url, brand_context)
 
     try:
         return await _try_build(statement)
@@ -1328,7 +1356,8 @@ async def _content_offer(business_name: str, category: str, description: str,
                          brand_context: Optional[dict] = None) -> Optional[dict]:
     prompt = (
         f"For a Nigerian ad for {_business_line(business_name, category, description, brand_context)}, write a "
-        "short, concrete offer line and, only if the text above states one, real price/terms.\n"
+        "short, concrete offer line (at most 8 words) and, only if the text above states one, real "
+        "price/terms (at most 5 words, and never the offer line said again).\n"
         "Return JSON: {\"offer_text\": \"...\", \"price_or_terms\": \"...\" or \"\"}. "
         "Never invent a price — leave price_or_terms empty if none was stated. Return ONLY the JSON."
     )
@@ -1338,7 +1367,14 @@ async def _content_offer(business_name: str, category: str, description: str,
     offer_text = str(d.get("offer_text", "")).strip()
     if not offer_text:
         return None
-    return {"offer_text": offer_text, "price_or_terms": str(d.get("price_or_terms", "")).strip() or None}
+    terms = str(d.get("price_or_terms", "")).strip()
+
+    def plain(text):
+        return f' {" ".join(re.findall(r"[\w₦]+", text.lower()))} '
+
+    if plain(terms) in plain(offer_text):  # the same words twice, one under the other
+        terms = ""
+    return {"offer_text": offer_text, "price_or_terms": terms or None}
 
 
 async def _build_testimonial_offer(business_name: str, category: str, description: str, tokens: dict,
@@ -1549,7 +1585,9 @@ async def _build_price_led_offer(business_name: str, category: str, description:
             lambda size, logo, strip: price_led_offer.build_document(
                 photo_url, content["price"],
                 delivery_line=content["delivery_line"], payment_line=content["payment_line"],
-                action_line=_action_beside_button(content["action_line"], strip), was_price=content["was_price"],
+                action_line=_action_beside_button(content["action_line"], strip, content["delivery_line"],
+                                                  content["payment_line"]),
+                was_price=content["was_price"],
                 canvas_size=size, tokens=tokens, brand_logo_url=logo,
             ), business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
@@ -1596,7 +1634,8 @@ async def _build_text_only(business_name: str, category: str, description: str, 
     from .ad_formats import text_only
     background_url = await _generate_elegant_background(
         "A purely abstract, non-representational background — soft blurred "
-        "colour gradients and gentle ambient light only, premium and calm, "
+        "colour gradients and gentle ambient light only, light and airy with "
+        "no black, painted edge to edge, premium and calm, "
         "like a high-end brand's own social media backdrop. Absolutely no "
         "people, faces, hands, body parts, or any recognisable object, "
         "product, or scene of any kind — pure colour, light, and soft shape "
@@ -1607,7 +1646,8 @@ async def _build_text_only(business_name: str, category: str, description: str, 
         document = await _with_button(
             lambda size, logo, strip: text_only.build_document(
                 content["headline"], subline=content["subline"],
-                action_line=_action_beside_button(content["action_line"], strip),
+                action_line=_action_beside_button(content["action_line"], strip, content["headline"],
+                                                  content["subline"]),
                 canvas_size=size, tokens=tokens, brand_logo_url=logo, background_url=background_url,
             ), business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:

@@ -20,7 +20,7 @@ currently honoured.
 """
 from typing import Dict, List, Optional, Tuple
 
-from ._text_metrics import wrap_text
+from ._text_metrics import text_width, wrap_text
 from .tokens import AdFormatDef, PLACEHOLDER_TOKENS
 from app.agents.social_media_manager.services.document_renderer_service import DocumentRendererService
 
@@ -162,6 +162,7 @@ def build_document(
         layers.append({
             "type": "brand_asset", "z_index": z,
             "url": brand_logo_url, "x": content_left, "y": content_top, "width": 160, "height": 64,
+            "align_x": 0.0, "trim": True,
         })
     elif business_name:
         z += 1
@@ -185,16 +186,17 @@ def build_document(
         })
         # Leader + price stay pinned to the name's first line, same as a
         # real POS receipt where the price sits beside the top line of a
-        # wrapped item description. Exact leader end points are still
-        # approximate at placeholder-font-metrics precision — decorative,
-        # not load-bearing.
-        z += 1
-        layers.append({
-            "type": "shape", "z_index": z, "shape": "line",
-            "x1": content_left + 348, "y1": row_y + 26, "x2": price_column_x - 90, "y2": row_y + 26,
-            "color": t["edge"], "stroke_width": 2, "dashed": True,
-            "dash_length": 5, "gap_length": 6,
-        })
+        # wrapped item description. It stops short of the price, however long
+        # that is, so the dots never run through the figures.
+        leader_x1, leader_x2 = content_left + 348, price_column_x - text_width(price, _FONT_ITEM) - 20
+        if leader_x2 - leader_x1 >= 24:
+            z += 1
+            layers.append({
+                "type": "shape", "z_index": z, "shape": "line",
+                "x1": leader_x1, "y1": row_y + 26, "x2": leader_x2, "y2": row_y + 26,
+                "color": t["edge"], "stroke_width": 2, "dashed": True,
+                "dash_length": 5, "gap_length": 6,
+            })
         z += 1
         layers.append({
             "type": "text", "z_index": z, "content": price,

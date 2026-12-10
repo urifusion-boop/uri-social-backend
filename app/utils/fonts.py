@@ -138,6 +138,7 @@ def draw_text(
     fill=None,
     anchor: Optional[str] = None,
     tracking: float = 0.0,
+    align: str = "left",
 ) -> None:
     """ImageDraw.text with the font picked by family/weight and per-character fallback.
 
@@ -147,7 +148,7 @@ def draw_text(
     """
     runs = text_runs(text, family, weight)
     if len(runs) == 1 and not tracking:
-        draw.text(xy, text, font=_truetype(runs[0][1], int(size)), fill=fill, anchor=anchor)
+        draw.text(xy, text, font=_truetype(runs[0][1], int(size)), fill=fill, anchor=anchor, align=align)
         return
     if "\n" in text:
         # Same line pitch Pillow's own multiline_text uses (height of "A" plus 4px).
