@@ -525,6 +525,25 @@ Return only the JSON. No preamble, no explanation."""
         guide["id"] = str(guide["_id"])
         return guide
 
+    # Looks in which the product is drawn rather than shown as itself: its label's words are
+    # kept, but a photographed label laid over a drawing would stand out, so it isn't.
+    DRAWN_MEDIUMS = {"illustrated", "hand_drawn", "flat_graphic"}
+
+    @staticmethod
+    async def _read_products(upload: str, cutout: str, post_text: str, seed_content: str):
+        """The customer's labelled product(s), or None for any other picture (a person, a place,
+        an unlabelled item), which is restyled as a whole as before."""
+        from app.agents.social_media_manager.services.product_label_steps import read_products
+        try:
+            steps = await read_products(upload, cutout, post_text or seed_content, seed_content)
+        except Exception as e:
+            print(f"[V2] ⚠️ Product steps failed ({e}) - using the upload as it is")
+            return None
+        if not (steps.names or steps.has_label):
+            return None
+        print(f"[V2] Product upload: {', '.join(steps.names) or 'one product'}")
+        return steps
+
     @staticmethod
     async def generate_image_with_v2_guide(
         guide_id: str,
@@ -536,6 +555,8 @@ Return only the JSON. No preamble, no explanation."""
         platform: str,
         db: AsyncIOMotorDatabase,
         override_reference_image: Optional[str] = None,
+        product_upload: Optional[str] = None,
+        post_text: str = "",
     ) -> Dict[str, Any]:
         """
         Generate image using Custom Visual Guide V2 + meta-prompt.
@@ -563,6 +584,12 @@ Return only the JSON. No preamble, no explanation."""
                 for a guide-only generation, it's just applied to this photo
                 instead. None (default) uses the guide's own photo, unchanged
                 from before.
+            product_upload: that same photo as the customer sent it. When it
+                shows a labelled product (or a grid of products), the product
+                and label steps every other image gets run here too: only the
+                products this post names are used, their labels are read, and
+                the real label is laid back over the drawn one.
+            post_text: the post's (or slide's) text, to tell which products it names.
 
         Returns:
             {
@@ -592,8 +619,14 @@ Return only the JSON. No preamble, no explanation."""
 
             style_profile = guide.get("style_profile")
             reference_image_url = override_reference_image or guide.get("original_image_url")
+            products = None
             if override_reference_image:
                 print(f"[V2] Using caller-supplied reference image (guide's own photo not used this time)")
+                if product_upload:
+                    products = await CustomVisualGuideV2Service._read_products(
+                        product_upload, override_reference_image, post_text, seed_content)
+                    if products:
+                        reference_image_url = products.reference_image
 
             print(f"[V2] Loaded guide: {guide.get('name')}")
             print(f"[V2] Style: {style_profile.get('overall_aesthetic')}")
@@ -794,13 +827,27 @@ Return only the JSON. No preamble, no explanation."""
                     if background_treatment else ""
                 )
 
-                match_instruction = (
-                    "Apply this visual style to the uploaded image's actual subject and "
-                    "composition — keep what is being shown, restyle HOW it's rendered "
-                    f"(medium, color treatment, mood) to match the style described above."
-                    f"{background_note} "
-                    f"{medium_enforcement}"
-                )
+                product_is_drawn = medium in CustomVisualGuideV2Service.DRAWN_MEDIUMS
+                if products and not product_is_drawn:
+                    match_instruction = (
+                        "Create a new scene in this visual style around the uploaded product(s). The style "
+                        "applies to the setting, background, lighting, layout and lettering; each product "
+                        "itself stays a real, photographed object exactly as given in its specification "
+                        f"above.{background_note}"
+                    )
+                elif products:
+                    match_instruction = (
+                        "Create a new image in this visual style featuring the uploaded product(s), with what "
+                        f"is printed on them kept exactly as listed above.{background_note} {medium_enforcement}"
+                    )
+                else:
+                    match_instruction = (
+                        "Apply this visual style to the uploaded image's actual subject and "
+                        "composition — keep what is being shown, restyle HOW it's rendered "
+                        f"(medium, color treatment, mood) to match the style described above."
+                        f"{background_note} "
+                        f"{medium_enforcement}"
+                    )
             else:
                 variation_directive = random.choice(CustomVisualGuideV2Service.VARIATION_DIRECTIVES)
 
@@ -878,9 +925,15 @@ Do NOT style it as a button or banner."""
             # this path lost it in the 12 Nov merge). Placed first, highest prompt weight.
             logo_space_note = ImageContentService.build_logo_space_note(brand_context)
 
+            product_section = ""
+            if products:
+                from app.agents.social_media_manager.services.product_label_steps import drawn_label_block
+                product_section = (
+                    drawn_label_block(products) if product_is_drawn else products.preservation_block) + "\n\n"
+
             final_prompt = f"""{logo_space_note}
 
-{style_instructions}
+{product_section}{style_instructions}
 
 {content_section}
 
@@ -906,11 +959,18 @@ Do NOT style it as a button or banner."""
             # param only exists for gpt-image-1), so fidelity/variation for V2
             # guides is steered entirely through the prompt text above
             # (identity_instruction + variation_directive), not an API parameter.
+            if products and products.reference_images:
+                references = {"reference_images": products.reference_images}  # one per product
+            else:
+                references = {"reference_image": reference_image_url}  # ← ACTUAL reference image for style
             image_response = await ImageContentService._call_dalle_api(
                 prompt=final_prompt,
                 size=f"{image_width}x{image_height}",
-                reference_image=reference_image_url,  # ← ACTUAL reference image for style
+                **references,
             )
+
+            if products and products.label_products and not product_is_drawn:
+                image_response = await ImageContentService._put_back_labels(image_response, products.label_products)
 
             if not image_response.get('success'):
                 raise Exception(image_response.get('error', 'Image generation failed'))

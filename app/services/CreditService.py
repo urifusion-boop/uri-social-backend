@@ -779,7 +779,7 @@ class CreditService:
         # deduct_credit() was rewritten to avoid. A refund that throws is a customer who paid for nothing.
         updated = None
         for _attempt in range(8):
-            wallet = await self.user_credits_collection.find_one(
+            wallet = await _primary(self.user_credits_collection).find_one(
                 {"user_id": user_id},
                 {"subscription_credits": 1, "bonus_credits": 1, "credits_used": 1},
             )
