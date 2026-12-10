@@ -408,7 +408,7 @@ async def render_no_person(
     seasonal_context: Optional[str] = None,
 ) -> bytes:
     """Real Layer 2 generation for the no-people scene, then Layer 4
-    template-fill — mirrors problem_solution.render()'s pattern."""
+    template-fill — mirrors work_in_progress.render()'s pattern."""
     width, height = canvas_size
     proof_zone_height = (height * 2) // 3
     scene_url = await generate_scene(

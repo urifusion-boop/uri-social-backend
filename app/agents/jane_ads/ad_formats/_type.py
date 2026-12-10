@@ -97,6 +97,16 @@ def fit_headline(text: str, family: str, weight: int, max_width: int, max_lines:
     raise ValueError(f"headline doesn't fit {max_lines} lines at {smallest}px: {text!r}")
 
 
+def balance_two(lines: List[str], family: str, size: int, weight: int) -> List[str]:
+    """Two wrapped lines re-broken to be as even as possible, so the second is never one stray word.
+    Never wider than the first line already was. Any other number of lines is returned unchanged."""
+    if len(lines) != 2:
+        return lines
+    words = " ".join(lines).split()
+    breaks = [(" ".join(words[:i]), " ".join(words[i:])) for i in range(1, len(words))]
+    return list(min(breaks, key=lambda b: max(text_width(l, family, size, weight) for l in b)))
+
+
 def emphasis_spans(line: str, emphasis: Optional[str], base: str, accent: str,
                    highlight: bool = False) -> List[Dict]:
     """A headline line as spans, with `emphasis` (if it appears in this line, case-insensitive)
