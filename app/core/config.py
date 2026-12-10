@@ -376,6 +376,8 @@ class Settings(BaseSettings):
     # admin-panel API access, which is a different, bigger decision than
     # "should this address get notified when something breaks."
     PLATFORM_ALERT_EMAILS: str = "hello@urisocial.com,urisocialingsight@gmail.com,urifusion@gmail.com"
+    # Comma-separated emails told about every in-app bug report (bug_report_router.py). Empty = nobody.
+    BUG_REPORT_EMAILS: str = "urifusion@gmail.com"
 
     # Sentry (optional)
     SENTRY_DSN: Optional[str] = None
