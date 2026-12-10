@@ -218,7 +218,8 @@ class DocumentRendererService:
             product_image = ImageOps.fit(product_image, (width, height), Image.Resampling.LANCZOS,
                                          centering=tuple(layer.get("focus", (0.5, 0.5))))
         elif width and height and layer.get("fit") == "whole":
-            product_image = DocumentRendererService._whole_photo(product_image, width, height)
+            product_image = DocumentRendererService._whole_photo(product_image, width, height,
+                                                                  layer.get("keep_top", 1.0))
         elif width and height:
             product_image = product_image.resize((width, height), Image.Resampling.LANCZOS)
 
@@ -236,22 +237,63 @@ class DocumentRendererService:
         canvas.paste(product_image, (x, y), product_image if product_image.mode == 'RGBA' else None)
 
     @staticmethod
-    def _whole_photo(photo: Image.Image, width: int, height: int) -> Image.Image:
-        """The entire photo at its own proportions, centred in the box, over a soft blurred copy of
-        itself: a product is neither squashed nor cut. A photo already about the box's shape just
-        fills it, and a cut-out (transparent) gets no blurred copy behind it."""
+    def _whole_photo(photo: Image.Image, width: int, height: int, keep_top: float = 1.0) -> Image.Image:
+        """The entire photo at its own proportions, centred in the box, its own edges carried on to fill
+        the rest: a product is neither squashed nor cut, and no line shows where the photo ends. A photo
+        already about the box's shape just fills it, and a cut-out (transparent) gets nothing behind it.
+        keep_top: a tall photo may lose its bottom, down to this share of its height, to be shown larger."""
+        if keep_top < 1:
+            shown = max(photo.height * keep_top, min(photo.height, photo.width * height / width))
+            photo = photo.crop((0, 0, photo.width, round(shown)))
         ratio = (photo.width / photo.height) / (width / height)
         if 0.92 < ratio < 1.08:
-            return ImageOps.fit(photo, (width, height), Image.Resampling.LANCZOS)
+            return ImageOps.fit(photo, (width, height), Image.Resampling.LANCZOS,
+                                centering=(0.5, 0.5 if keep_top == 1 else 0.0))
         rgba = photo.convert("RGBA")
         k = min(width / rgba.width, height / rgba.height)
         front = rgba.resize((max(1, round(rgba.width * k)), max(1, round(rgba.height * k))), Image.Resampling.LANCZOS)
+        at = ((width - front.width) // 2, (height - front.height) // 2)
         if rgba.getchannel("A").getextrema()[0] < 250:
             box = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-        else:
-            box = ImageOps.fit(rgba, (width, height), Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(40))
-        box.alpha_composite(front, ((width - front.width) // 2, (height - front.height) // 2))
-        return box
+            box.alpha_composite(front, at)
+            return box
+        return DocumentRendererService._carry_edges_on(front.convert("RGB"), width, height).convert("RGBA")
+
+    @staticmethod
+    def _carry_edges_on(front: Image.Image, width: int, height: int) -> Image.Image:
+        """`front` centred in a width x height box it fills in one direction, with a soft reflection of its
+        two open edges filling the rest, and the photo faded into it."""
+        if front.height < height:  # open above and below: the same thing turned on its side
+            turned = DocumentRendererService._carry_edges_on(front.transpose(Image.Transpose.TRANSPOSE), height, width)
+            return turned.transpose(Image.Transpose.TRANSPOSE)
+        left = (width - front.width) // 2
+        right = width - front.width - left
+        strip = max(4, round(front.width * 0.12))
+        blur = max(12, height // 14)
+        # Only the photo's outer strip is mirrored outward, so whatever is in the middle (a face, the
+        # product) is never repeated. Built on a wider, taller sheet so the blur has real colour at the rim.
+        sheet = Image.new("RGB", (width + 2 * blur, height))
+        sheet.paste(front, (blur + left, 0))
+        for size, box, at in ((left, (0, 0, strip, height), 0),
+                              (right, (front.width - strip, 0, front.width, height), blur + left + front.width)):
+            edge = ImageOps.mirror(front.crop(box)).resize((size + blur, height), Image.Resampling.BICUBIC)
+            sheet.paste(edge, (at, 0))
+        tall = Image.new("RGB", (sheet.width, height + 4 * blur))
+        flipped = ImageOps.flip(sheet)
+        tall.paste(flipped, (0, 2 * blur - height))
+        tall.paste(flipped, (0, 2 * blur + height))
+        tall.paste(sheet, (0, 2 * blur))
+        soft = tall.filter(ImageFilter.GaussianBlur(blur)).crop((blur, 2 * blur, blur + width, 2 * blur + height))
+        # The photo fades into that at its two open sides only, so there is no seam.
+        fade = max(8, front.width // 9)
+        mask = Image.new("L", (front.width, 1), 255)
+        for i in range(fade):
+            t = (i + 0.5) / fade
+            level = round(255 * t * t * (3 - 2 * t))
+            mask.putpixel((i, 0), level)
+            mask.putpixel((front.width - 1 - i, 0), level)
+        soft.paste(front, (left, 0), mask.resize((front.width, height)))
+        return soft
 
     ICONS_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "assets", "icons"))
 
@@ -314,8 +356,9 @@ class DocumentRendererService:
             return
         # `tracking`: letter spacing as a fraction of the size (-0.03 = 3% tighter), as the
         # reference posters set their headlines; 0 draws exactly as before.
+        # `line_align`: how the lines of a wrapped text sit against each other ("center"); left as before.
         draw_text(draw, (x, y), content, font_family, font_size, font_weight, fill=rgba_color, anchor=anchor,
-                  tracking=float(layer.get("tracking", 0) or 0))
+                  tracking=float(layer.get("tracking", 0) or 0), align=layer.get("line_align", "left"))
 
     @staticmethod
     async def _render_badge(canvas: Image.Image, layer: Dict[str, Any]):

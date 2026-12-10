@@ -66,6 +66,7 @@ _FONT_ATTRIBUTION = 44
 _FONT_OFFER = 48
 _FONT_PRICE = 52
 _PADDING = 56
+_MIN_OFFER_PADDING = 36  # above and below the offer when its words need the room
 _LINE_HEIGHT = int(_FONT_QUOTE * 1.3)
 
 
@@ -154,11 +155,12 @@ def build_document(
     offer_line_height = int(_FONT_OFFER * 1.3)
     price_line_height = int(_FONT_PRICE * 1.3)
     offer_content_height = (
-        2 * _PADDING
+        2 * _MIN_OFFER_PADDING
         + len(offer_lines) * offer_line_height
         + (24 + len(price_lines) * price_line_height if price_lines else 0)
     )
     _check_offer_zone_fits(offer_content_height, offer_zone_height)
+    offer_padding = min(_PADDING, _MIN_OFFER_PADDING + (offer_zone_height - offer_content_height) // 2)
 
     layers = []
     z = 0
@@ -167,6 +169,7 @@ def build_document(
     layers.append({
         "type": "composited_product", "z_index": z,
         "url": customer_photo_url, "x": 0, "y": 0, "width": width, "height": photo_height,
+        "fit": "whole", "keep_top": 0.85,  # the person at their own proportions, never stretched to the band
     })
 
     quote_y = photo_height
@@ -212,7 +215,7 @@ def build_document(
         "x1": 0, "y1": offer_y, "x2": width, "y2": offer_y,
         "color": t["edge"], "stroke_width": 2,
     })
-    offer_content_y = offer_y + _PADDING
+    offer_content_y = offer_y + offer_padding
     z += 1
     layers.append({
         "type": "text", "z_index": z, "content": "\n".join(offer_lines),
@@ -270,11 +273,12 @@ def build_document_no_person(
     offer_line_height = int(_FONT_OFFER * 1.3)
     price_line_height = int(_FONT_PRICE * 1.3)
     offer_content_height = (
-        2 * _PADDING
+        2 * _MIN_OFFER_PADDING
         + len(offer_lines) * offer_line_height
         + (24 + len(price_lines) * price_line_height if price_lines else 0)
     )
     _check_offer_zone_fits(offer_content_height, offer_zone_height)
+    offer_padding = min(_PADDING, _MIN_OFFER_PADDING + (offer_zone_height - offer_content_height) // 2)
 
     layers = []
     z = 0
@@ -332,7 +336,7 @@ def build_document_no_person(
         "x1": 0, "y1": offer_y, "x2": width, "y2": offer_y,
         "color": t["edge"], "stroke_width": 2,
     })
-    offer_content_y = offer_y + _PADDING
+    offer_content_y = offer_y + offer_padding
     z += 1
     layers.append({
         "type": "text", "z_index": z, "content": "\n".join(offer_lines),

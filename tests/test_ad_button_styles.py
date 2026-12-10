@@ -115,3 +115,112 @@ def test_a_whole_photo_keeps_its_shape():
     cut = Image.new("RGBA", (300, 600), (0, 0, 0, 0))
     cut.paste((200, 0, 0, 255), (50, 50, 250, 550))
     assert R._whole_photo(cut, 1080, 540).getpixel((5, 5))[3] == 0
+
+
+@pytest.mark.parametrize("line,shown,expected", [
+    ("Order now. Pay on delivery", (), "Pay on delivery"),
+    ("Order now, pay on delivery.", (), "Pay on delivery"),
+    ("Order now. Pay on delivery", ("Pay on delivery",), None),
+    ("Message us on WhatsApp today!", (), None),
+    ("Start today", (), None),
+    ("Free delivery this week", (), "Free delivery this week"),
+    ("Now ₦3,500.50 each", (), "Now ₦3,500.50 each"),
+])
+def test_only_the_words_the_button_repeats_are_dropped(line, shown, expected):
+    assert v._action_beside_button(line, True, *shown) == expected
+
+
+def test_an_offer_said_twice_is_shown_once():
+    reply = {"offer_text": "White wrist watch, free delivery in Lagos!", "price_or_terms": "Free delivery in Lagos"}
+    with patch.object(v, "_call_content_model", new=AsyncMock(return_value=reply)):
+        assert asyncio.run(v._content_offer("Uri", "retail", "d"))["price_or_terms"] is None
+    reply.update(offer_text="Two for ₦15,000", price_or_terms="5,000")
+    with patch.object(v, "_call_content_model", new=AsyncMock(return_value=reply)):
+        assert asyncio.run(v._content_offer("Uri", "retail", "d"))["price_or_terms"] == "5,000"
+    reply["price_or_terms"] = "₦15,000 only"
+    with patch.object(v, "_call_content_model", new=AsyncMock(return_value=reply)):
+        assert asyncio.run(v._content_offer("Uri", "retail", "d"))["price_or_terms"] == "₦15,000 only"
+
+
+def test_a_two_line_offer_with_a_price_still_has_room_for_the_button():
+    offer = {"offer_text": "Rock a white wrist watch from Uri Social, free delivery", "price_or_terms": "₦15,000"}
+    with patch.dict(CONTENT["SEED-074"], {"_content_offer": offer}):
+        assert "Learn More" in words(make("SEED-074"))
+
+
+def test_without_a_button_photos_still_keep_their_shape():
+    def build(size, logo, strip):
+        if strip:
+            raise ValueError("too tall")
+        return price_led_offer.build_document(PHOTO, "₦15,000", canvas_size=size, tokens=T)
+    doc = asyncio.run(v._with_button(build, "Uri", T, LOGO, BC))
+    assert [l["fit"] for l in doc["layers"] if l["type"] == "composited_product"] == ["whole"]
+
+
+def test_the_top_of_a_face_photo_is_never_cut_and_the_band_stays_under_the_chin():
+    doc = make("SEED-082")
+    photo = next(l for l in doc["layers"] if l["type"] == "composited_product")
+    band = next(l for l in doc["layers"] if l["type"] == "shape" and 60 < l["height"] < 120)
+    assert band["y"] / photo["height"] * photo["keep_top"] == pytest.approx(0.72, abs=0.01)
+    assert band["y"] + band["height"] <= photo["height"]
+    tall = Image.new("RGB", (900, 1350), (90, 60, 40))
+    tall.paste((250, 250, 250), (0, 0, 900, 30))
+    out = R._whole_photo(tall, photo["width"], photo["height"], photo["keep_top"]).convert("RGB")
+    assert min(out.getpixel((540, 8))) > 230
+
+
+@pytest.mark.parametrize("size", [(1080, 500), (537, 848)])
+def test_no_line_shows_where_a_whole_photo_ends(size):
+    import numpy as np
+    photo = Image.new("RGB", (1000, 1000), (70, 90, 160))
+    photo.paste((240, 240, 240), (300, 300, 700, 700))
+    out = np.asarray(R._whole_photo(photo, *size).convert("RGB")).astype(int)
+    rim = out[10] if size[0] > size[1] else out[:, 10]
+    assert abs(np.diff(rim, axis=0)).max() <= 3
+    assert tuple(out[size[1] // 2, size[0] // 2]) == (240, 240, 240)
+
+
+def test_bold_comparison_words_stay_inside_their_card():
+    from app.agents.jane_ads.ad_formats import us_vs_them
+    from app.agents.jane_ads.ad_formats._text_metrics import text_width
+    doc = us_vs_them.build_document([("Inbox", "Checking apps one by one", "WhatsApp, Instagram, Facebook together"),
+                                     ("Replies", "Replying when you remember", "Messages ready in one place")], tokens=T)
+    card = next(l for l in doc["layers"] if l.get("corner_radius") == 20)
+    for l in doc["layers"]:
+        if l["type"] == "text" and l["x"] >= card["x"]:
+            for line in l["content"].split("\n"):
+                assert l["x"] + text_width(line, l["font_size"], l.get("font_weight", 400)) <= card["x"] + card["width"] - 8
+
+
+def test_the_receipts_dots_stop_before_the_price():
+    from app.agents.jane_ads.ad_formats import receipt
+    from app.agents.jane_ads.ad_formats._text_metrics import text_width
+    doc = receipt.build_document([("Tray", "₦1,125,000"), ("Chops", "₦500")], "Total", "₦1,125,500", tokens=T)
+    dots = [l for l in doc["layers"] if l.get("dashed")]
+    prices = [l for l in doc["layers"] if l.get("text_align") == "ra"][:2]
+    assert len(dots) == 2
+    for line, price in zip(dots, prices):
+        assert line["x2"] < price["x"] - text_width(price["content"], price["font_size"])
+
+
+def test_wrapped_centred_lines_are_each_centred():
+    from app.agents.jane_ads.ad_formats import text_only
+    doc = text_only.build_document("Every customer message in one place", "WhatsApp and more", tokens=T)
+    assert all(l["line_align"] == "center" for l in doc["layers"] if l.get("text_align") == "ma")
+
+
+def test_a_see_through_generated_image_is_laid_on_white():
+    import base64
+    import io
+    from app.agents.social_media_manager.services.image_content_service import ImageContentService as I
+
+    def b64(im):
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+        return base64.b64encode(buf.getvalue()).decode()
+    im = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    im.paste((200, 20, 120, 255), (16, 16, 48, 48))
+    out = Image.open(io.BytesIO(base64.b64decode(I._opaque_b64(b64(im))))).convert("RGB")
+    assert min(out.getpixel((2, 2))) > 250 and out.getpixel((32, 32))[0] > 180
+    solid = b64(Image.new("RGB", (8, 8), "red"))
+    assert I._opaque_b64(solid) == solid

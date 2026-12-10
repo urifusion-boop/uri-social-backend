@@ -3181,6 +3181,29 @@ Answer with exactly one word: "yes" or "no"."""
     _TOP_CROP_BIAS = 0.2
 
     @staticmethod
+    def _opaque_b64(b64: str) -> str:
+        """A model image with see-through areas, laid on white. Dropping its transparency instead (what
+        convert("RGB") does) shows the leftover colours hidden underneath: black areas and jagged blocks.
+        An image with nothing see-through comes back untouched."""
+        import base64 as _b64
+        import io
+        from PIL import Image
+
+        img = Image.open(io.BytesIO(_b64.b64decode(b64)))
+        if "A" not in img.getbands() and "transparency" not in img.info:
+            return b64
+        img = img.convert("RGBA")
+        lowest = img.getchannel("A").getextrema()[0]
+        if lowest == 255:
+            return b64
+        print(f"🧩 Generated image has see-through areas (lowest alpha {lowest}); laid on white", flush=True)
+        flat = Image.new("RGB", img.size, "white")
+        flat.paste(img, mask=img.getchannel("A"))
+        buf = io.BytesIO()
+        flat.save(buf, format="WEBP", quality=97, method=6)
+        return _b64.b64encode(buf.getvalue()).decode()
+
+    @staticmethod
     def _crop_to_ratio(b64: str, target_w: int, target_h: int) -> str:
         """
         Crop a base64-encoded WebP image to the exact target aspect ratio.
@@ -3628,7 +3651,7 @@ Answer with exactly one word: "yes" or "no"."""
                         )
                         _mode = "gpt-image-2"
 
-                    _gpt2_b64 = _gpt2_resp.data[0].b64_json
+                    _gpt2_b64 = ImageContentService._opaque_b64(_gpt2_resp.data[0].b64_json)
 
                     # GPT-Image-2 only generates 3 fixed buckets (1536x1024,
                     # 1024x1536, 1024x1024) — none of which match most
