@@ -96,6 +96,9 @@ class ContactIdentity(BaseModel):
 class Conversation(BaseModel):
     workspace_id: str
     channel_account_id: str
+    # The provider's own id for that account (a WhatsApp phone_number_id, a Page id). Unlike
+    # channel_account_id it survives a disconnect and reconnect.
+    channel_external_id: str = ""
     platform: Platform
     kind: Kind
     # A DM thread id, or the owned post/comment object for a comment thread.
