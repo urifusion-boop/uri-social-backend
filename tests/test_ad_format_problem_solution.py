@@ -16,10 +16,10 @@ from app.agents.jane_ads.ad_formats.legibility import check_legibility
 from app.agents.jane_ads.ad_formats.problem_solution import (
     FORMAT,
     PanelsNotFound,
-    TextOverflowsScrim,
+    TextOverflowsBand,
     build_document,
+    layout,
     panels_prompt,
-    photo_area,
     split_panels,
 )
 from app.agents.jane_ads.ad_formats.tokens import PLACEHOLDER_TOKENS
@@ -88,32 +88,36 @@ class TestSplitPanels:
     @pytest.mark.parametrize("kw", [{"line": 6}, {"line": 10, "cut": 455}, {"cut": 530}])
     def test_cuts_on_the_line_wherever_the_model_drew_it(self, kw):
         top, bottom = (np.asarray(Image.open(io.BytesIO(b)).convert("RGB")).astype(int)
-                       for b in split_panels(picture(**kw), photo_area()))
-        assert top.shape[:2] == bottom.shape[:2] == (472, 1080)
+                       for b in split_panels(picture(**kw), (1080, 640)))
+        assert top.shape[:2] == bottom.shape[:2] == (320, 1080)
         # No sliver of the line or of the other scene at any edge.
         assert abs(top[-1].mean() - top[0].mean()) < 6 and abs(bottom[0].mean() - bottom[-1].mean()) < 6
         assert top.mean() < 90 < bottom.mean()
 
     def test_a_single_scene_is_refused(self):
         with pytest.raises(PanelsNotFound):
-            split_panels(picture(cut=0), photo_area())
+            split_panels(picture(cut=0), (1080, 640))
 
 
 class TestBuildDocument:
-    def test_the_scenes_fill_everything_above_the_button_strip(self):
-        d = doc()
-        bgs = sorted((l for l in d["layers"] if l["type"] == "ai_generated_background"), key=lambda l: l["y"])
-        assert [b["url"] for b in bgs] == [PROBLEM_URL, SOLUTION_URL]
-        assert bgs[0]["y"] == 0 and bgs[1]["y"] == bgs[0]["height"]
-        assert bgs[1]["y"] + bgs[1]["height"] == d["canvas"]["height"] - cta_footer.HEIGHT
+    @pytest.mark.parametrize("problem", ["Messages pile up", "Late replies send your customers elsewhere"])
+    def test_nothing_ever_lies_over_the_people(self, problem):
+        """Seen on staging 2026-12-10: a two-line headline covered the woman's face."""
+        d = doc(problem_text=problem)
+        scenes = [l for l in d["layers"] if l["type"] == "ai_generated_background"]
+        assert [s["url"] for s in scenes] == [PROBLEM_URL, SOLUTION_URL]
+        assert sum(s["height"] for s in scenes) == layout(problem, "Stay online, keep every sale")["photos"][1]
+        for layer in d["layers"]:
+            if layer["type"] in ("shape", "text"):
+                y0, y1 = layer["y"], layer["y"] + layer.get("height", 0)
+                assert all(y1 <= s["y"] or y0 >= s["y"] + s["height"] for s in scenes), layer
 
-    def test_each_scene_has_a_brand_colour_band_behind_its_text(self):
-        panel_color, _ = bold_panel_colors(PLACEHOLDER_TOKENS)
-        bands = sorted((l for l in doc()["layers"] if str(l.get("fill_color", "")) == panel_color + "E6"),
-                       key=lambda l: l["y"])
-        assert len(bands) == 2
-        assert bands[0]["y"] == 0
-        assert bands[1]["y"] + bands[1]["height"] == photo_area()[1]
+    def test_bands_and_scenes_leave_no_gap(self):
+        parts = sorted((l["y"], l["height"]) for l in doc()["layers"]
+                       if l["type"] in ("shape", "ai_generated_background") and l["width"] == 1080)
+        assert parts[0][0] == 0
+        assert all(a[0] + a[1] == b[0] for a, b in zip(parts, parts[1:]))
+        assert parts[-1][0] + parts[-1][1] == 1080
 
     def test_the_button_and_website_are_on_the_ad(self):
         text = [l["content"] for l in doc()["layers"] if l["type"] == "text"]
@@ -125,11 +129,11 @@ class TestBuildDocument:
                      if l["type"] == "brand_asset")
         assert left["x"] < 540 < right["x"]
         assert right["height"] > left["height"]
-        assert left["y"] > photo_area()[1]
+        assert left["y"] > 1080 - cta_footer.HEIGHT
 
     def test_a_white_logo_gets_a_dark_strip(self):
         strip = next(l for l in doc(brand_logo_url=LOGO_URL, logo_is_light=True)["layers"]
-                     if l.get("y") == photo_area()[1] and l["type"] == "shape")
+                     if l.get("y") == 1080 - cta_footer.HEIGHT and l["type"] == "shape")
         assert strip["fill_color"] == bold_panel_colors(PLACEHOLDER_TOKENS)[0]
 
     @pytest.mark.parametrize("kw", [{}, {"brand_logo_url": LOGO_URL}, {"brand_logo_url": LOGO_URL, "logo_is_light": True},
@@ -138,5 +142,5 @@ class TestBuildDocument:
         assert check_legibility(doc(**kw), PLACEHOLDER_TOKENS) == []
 
     def test_text_too_long_for_its_band_is_refused(self):
-        with pytest.raises(TextOverflowsScrim):
+        with pytest.raises(TextOverflowsBand):
             doc(problem_text="network downtime is costing every single trader in this market real sales " * 2)

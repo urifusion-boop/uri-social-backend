@@ -18,12 +18,10 @@ its own person: a man had the problem and a woman got the solution
 (live-reported 2026-12-10). One picture keeps the same person, clothes and
 place in both, with no extra wait.
 
-Each scene reserves a calm band (the top of the problem scene, the bottom
-of the solution scene) for Layer 4 text — composited here with a solid
-`field` scrim between the generated photo and the text (§1.6: "text over
-photography requires a solid field plate, a gradient scrim, or a hard
-outline. Never a subtle drop shadow"), never floating text on top of an
-uncontrolled background.
+The text bands have their own space and the scenes are drawn to fit exactly
+what is left between them (layout). The bands used to lie over the photos,
+in an area the prompt asked to be left empty; when the model put a head
+there, a two-line headline covered the face (seen on staging, 2026-12-10).
 
 Hard checks (§2.3):
 
@@ -66,31 +64,9 @@ _ZONE_TEXT_PADDING = 48
 _LINE_PITCH = 1.22
 
 
-def photo_area(canvas_size: Tuple[int, int] = (1080, 1080)) -> Tuple[int, int]:
-    """The part of the ad the two scenes fill: everything above the button strip."""
-    return canvas_size[0], canvas_size[1] - cta_footer.HEIGHT
-
-
-def _scrim_fill(hex_color: str) -> str:
-    """A semi-transparent caption band, not an opaque block. The Layer 2
-    prompt already reserves an empty area in the photo for the text; a solid
-    fill covers exactly that reserved area with a flat slab and the result
-    reads as two photos crammed between two flat bars (confirmed live).
-    ~90% opacity keeps text at the §1.6 contrast floor while letting the
-    photo's own texture through so it reads as one composed image.
-
-    Takes THIS brand's own bold-panel colour (see bold_panel_colors), not
-    the fixed `field` token — same "always the brand's real colour, never
-    a generic neutral" decision as News Headline's banner/panel."""
-    c = (hex_color or "").strip()
-    if c.startswith("#") and len(c) == 7:
-        return c + "E6"
-    return "#FFFFFFE6"
-
-
-class TextOverflowsScrim(ValueError):
+class TextOverflowsBand(ValueError):
     """§2.3: 'Text-led, so §1.6 applies harder than anywhere else.' Copy that can't fit its band at a
-    readable size is refused rather than spilling onto the raw photo behind it."""
+    readable size is refused rather than spilling out of it."""
 
 
 def _fit_band_text(text: str, zone_name: str, family: str, width: int) -> Tuple[int, list]:
@@ -99,7 +75,24 @@ def _fit_band_text(text: str, zone_name: str, family: str, width: int) -> Tuple[
             text, family, 700, width - 2 * _ZONE_TEXT_PADDING, _MAX_LINES, _FONT_COPY, _FONT_SMALLEST)
         return size, balance_two(lines, family, size, 700)
     except ValueError as e:
-        raise TextOverflowsScrim(f"{zone_name} text: {e} (§2.3: roughly 15 words total)") from e
+        raise TextOverflowsBand(f"{zone_name} text: {e} (§2.3: roughly 15 words total)") from e
+
+
+def layout(
+    problem_text: str, solution_text: str, headline_font: str = DEFAULT_FONT,
+    canvas_size: Tuple[int, int] = (1080, 1080),
+) -> Dict:
+    """Where everything goes, worked out from the words before any picture is drawn:
+    {"problem"/"solution": (size, lines, band height), "photos": (width, height of both scenes)}."""
+    width, height = canvas_size
+    out, bands = {}, 0
+    for name, text in (("problem", problem_text), ("solution", solution_text)):
+        size, lines = _fit_band_text(text, name, headline_font, width)
+        band = len(lines) * int(size * _LINE_PITCH) + _ZONE_TEXT_PADDING
+        out[name] = (size, lines, band)
+        bands += band
+    out["photos"] = (width, (height - cta_footer.HEIGHT - bands) // 2 * 2)
+    return out
 
 
 class PanelsNotFound(ValueError):
@@ -128,12 +121,12 @@ def panels_prompt(
         f"TOP photograph, the problem: {problem_situation}. A genuine, unguarded expression of frustration "
         "or difficulty, with the relevant object in sharp detail. Muted, slightly desaturated natural "
         "colours, overcast or shaded daylight. The person's face and upper body are clearly visible in the "
-        "lower two-thirds of this photograph; its top third is visually calm, because a headline goes there. "
+        "middle of this photograph, with the whole head inside it and clear space above the hair. "
         f"BOTTOM photograph, the same person after it is solved: {solution_situation}. The same place, now "
         "visibly tidier, and a genuine expression of relief or quiet satisfaction. Brighter natural daylight, "
-        "warmer but realistic tones. The person's face and upper body are clearly visible in the upper "
-        "two-thirds of this photograph, with the whole head inside it; its bottom third is visually calm, "
-        "because a headline goes there. Same camera distance in both, so they read as one story. "
+        "warmer but realistic tones. The person's face and upper body are clearly visible in the middle "
+        "of this photograph, with the whole head inside it and clear space above the hair. Same camera "
+        "distance in both, so they read as one story. "
         f"Real and unposed, not amateur.{(' ' + seasonal) if seasonal else ''}"
     )
 
@@ -171,7 +164,7 @@ def split_panels(image_bytes: bytes, size: Tuple[int, int]) -> Tuple[bytes, byte
     trim = max(2, round(height * 0.004))  # the line's own soft edge
     out = []
     target = (size[0], size[1] // 2)
-    for box, focus in (((0, 0, im.width, top_end - trim), 0.6), ((0, bottom_start + trim, im.width, height), 0.4)):
+    for box, focus in (((0, 0, im.width, top_end - trim), 0.3), ((0, bottom_start + trim, im.width, height), 0.3)):
         buf = io.BytesIO()
         ImageOps.fit(im.crop(box), target, Image.Resampling.LANCZOS, centering=(0.5, focus)).save(
             buf, format="WEBP", quality=95)
@@ -204,28 +197,30 @@ def build_document(
     button: destination.ad_button() — see cta_footer.py.
     """
     t = tokens or PLACEHOLDER_TOKENS
-    width, photos_height = photo_area(canvas_size)
-    zone_height = photos_height // 2
+    plan = layout(problem_text, solution_text, headline_font, canvas_size)
+    width, photos_height = plan["photos"]
+    scene_h = photos_height // 2
     panel_color, panel_text = bold_panel_colors(t)
-    scrim_fill = _scrim_fill(panel_color)
     layers = []
 
-    def zone(url: str, text: str, name: str, y: int, band_at_top: bool) -> None:
-        size, lines = _fit_band_text(text, name, headline_font, width)
+    def band(name: str, y: int, height: int) -> None:
+        size, lines, _ = plan[name]
         pitch = int(size * _LINE_PITCH)
-        band_h = len(lines) * pitch + _ZONE_TEXT_PADDING
-        band_y = y if band_at_top else y + zone_height - band_h
-        layers.append({"type": "ai_generated_background", "url": url,
-                       "x": 0, "y": y, "width": width, "height": zone_height})
-        layers.append({"type": "shape", "shape": "rect", "x": 0, "y": band_y, "width": width,
-                       "height": band_h, "fill_color": scrim_fill})
+        layers.append({"type": "shape", "shape": "rect", "x": 0, "y": y, "width": width,
+                       "height": height, "fill_color": panel_color})
+        first = y + height // 2 - pitch * (len(lines) - 1) // 2
         for i, line in enumerate(lines):
             layers.append({"type": "text", "content": line, "font_family": headline_font, "font_size": size,
                            "font_weight": 700, "color": panel_text, "x": _ZONE_TEXT_PADDING,
-                           "y": band_y + _ZONE_TEXT_PADDING // 2 + i * pitch + pitch // 2, "text_align": "lm"})
+                           "y": first + i * pitch, "text_align": "lm"})
 
-    zone(problem_image_url, problem_text, "problem", 0, band_at_top=True)
-    zone(solution_image_url, solution_text, "solution", zone_height, band_at_top=False)
+    top = plan["problem"][2]
+    band("problem", 0, top)
+    for i, url in enumerate((problem_image_url, solution_image_url)):
+        layers.append({"type": "ai_generated_background", "url": url,
+                       "x": 0, "y": top + i * scene_h, "width": width, "height": scene_h})
+    below = top + photos_height
+    band("solution", below, canvas_size[1] - cta_footer.HEIGHT - below)
     for z, layer in enumerate(layers, start=1):
         layer["z_index"] = z
     footer, _ = cta_footer.footer_layers(
