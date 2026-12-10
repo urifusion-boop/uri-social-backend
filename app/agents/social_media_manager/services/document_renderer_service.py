@@ -262,22 +262,43 @@ class DocumentRendererService:
     @staticmethod
     def _carry_edges_on(front: Image.Image, width: int, height: int) -> Image.Image:
         """`front` centred in a width x height box it fills in one direction, with a soft reflection of its
-        two open edges filling the rest, and the photo faded into it."""
+        two open edges filling the rest, and the photo faded into it. When something in the photo runs
+        off one of those edges and the other is plain, the photo sits against that side of the box
+        instead, so a strap or an arm is cut by the ad's edge, not in mid-air."""
+        import numpy as np
         if front.height < height:  # open above and below: the same thing turned on its side
             turned = DocumentRendererService._carry_edges_on(front.transpose(Image.Transpose.TRANSPOSE), height, width)
             return turned.transpose(Image.Transpose.TRANSPOSE)
+        pixels = np.asarray(front, dtype=np.int16)
+        rim = max(2, front.width // 100)
+
+        def plain(edge):
+            line = edge.mean(axis=1)
+            return (np.abs(line - np.median(line, axis=0)).max(axis=1) > 12).mean() < 0.02
+
+        plain_left, plain_right = plain(pixels[:, :rim]), plain(pixels[:, -rim:])
         left = (width - front.width) // 2
+        if plain_left != plain_right:
+            left = 0 if plain_right else width - front.width
         right = width - front.width - left
-        strip = max(4, round(front.width * 0.12))
+        # A plain edge is carried on from its very rim: a wider strip would pick up the subject near it.
+        busy = max(4, round(front.width * 0.12))
+        strips = (rim if plain_left else busy, rim if plain_right else busy)
         blur = max(12, height // 14)
         # Only the photo's outer strip is mirrored outward, so whatever is in the middle (a face, the
         # product) is never repeated. Built on a wider, taller sheet so the blur has real colour at the rim.
         sheet = Image.new("RGB", (width + 2 * blur, height))
         sheet.paste(front, (blur + left, 0))
-        for size, box, at in ((left, (0, 0, strip, height), 0),
-                              (right, (front.width - strip, 0, front.width, height), blur + left + front.width)):
-            edge = ImageOps.mirror(front.crop(box)).resize((size + blur, height), Image.Resampling.BICUBIC)
-            sheet.paste(edge, (at, 0))
+        # Under a plain side the strip also runs inward, so the blur can't pick up the subject beside it.
+        inward = min(3 * blur, front.width // 2)
+        under = (inward if plain_left else 0, inward if plain_right else 0)
+        photo_right = blur + left + front.width
+        for size, box, at, more in ((left, (0, 0, strips[0], height), 0, under[0]),
+                                    (right, (front.width - strips[1], 0, front.width, height),
+                                     photo_right - under[1], under[1])):
+            if size > 0:
+                edge = ImageOps.mirror(front.crop(box))
+                sheet.paste(edge.resize((size + blur + more, height), Image.Resampling.BICUBIC), (at, 0))
         tall = Image.new("RGB", (sheet.width, height + 4 * blur))
         flipped = ImageOps.flip(sheet)
         tall.paste(flipped, (0, 2 * blur - height))
@@ -285,13 +306,14 @@ class DocumentRendererService:
         tall.paste(sheet, (0, 2 * blur))
         soft = tall.filter(ImageFilter.GaussianBlur(blur)).crop((blur, 2 * blur, blur + width, 2 * blur + height))
         # The photo fades into that at its two open sides only, so there is no seam.
-        fade = max(8, front.width // 9)
         mask = Image.new("L", (front.width, 1), 255)
-        for i in range(fade):
-            t = (i + 0.5) / fade
-            level = round(255 * t * t * (3 - 2 * t))
-            mask.putpixel((i, 0), level)
-            mask.putpixel((front.width - 1 - i, 0), level)
+        for size, is_plain, from_right in ((left, plain_left, False), (right, plain_right, True)):
+            if size <= 0:
+                continue
+            fade = max(8, front.width // (40 if is_plain else 9))
+            for i in range(fade):
+                t = (i + 0.5) / fade
+                mask.putpixel((front.width - 1 - i if from_right else i, 0), round(255 * t * t * (3 - 2 * t)))
         soft.paste(front, (left, 0), mask.resize((front.width, height)))
         return soft
 
