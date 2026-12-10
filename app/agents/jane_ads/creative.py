@@ -1118,6 +1118,7 @@ async def generate_ad_creative(
         vsg01_result = await select_and_render_vsg01_creative(
             db, business_name, category, description, brand_context,
             forced_format_id=vsg01_format_id, exclude_format_ids=exclude_format_ids,
+            destination_type=destination_type, destination_cta=destination_cta, brand_id=brand_id,
         )
         if vsg01_result is not None:
             image_url = await _upload_bytes_to_cloudinary(
@@ -1226,6 +1227,7 @@ async def creative_from_upload(
             db, business_name, category, description, brand_context,
             photo_url=image_url, photo_attestation=asset_attestation,
             forced_format_id=vsg01_format_id, day30_photo_url=day30_photo_url,
+            destination_type=destination_type, destination_cta=destination_cta, brand_id=brand_id,
         )
         if vsg01_result is not None:
             uploaded = await _upload_bytes_to_cloudinary(
@@ -1328,6 +1330,7 @@ async def creative_from_recomposite(
             db, business_name, category, description, brand_context,
             photo_url=reference_image_url, photo_attestation=asset_attestation, recomposite=True,
             forced_format_id=vsg01_format_id,
+            destination_type=destination_type, destination_cta=destination_cta, brand_id=brand_id,
         )
         if vsg01_result is not None:
             uploaded = await _upload_bytes_to_cloudinary(

@@ -328,6 +328,30 @@ def image_cta(destination_type: DestinationType) -> str:
     return _IMAGE_CTAS.get(destination_type, _IMAGE_CTAS[DEFAULT_DESTINATION])
 
 
+# A button the owner picked, said for the app it opens: "Order Now" on a WhatsApp ad is
+# "Order on WhatsApp". Anything not listed uses the plain _IMAGE_CTAS line.
+_CHAT_VERBS = {"shop_now": "Shop", "order_now": "Order", "book_now": "Book"}
+
+
+def ad_button(destination_type: DestinationType, cta_choice: str = "", saved: Optional[dict] = None) -> dict:
+    """The button drawn on the ad itself: {"text", "contact", "icon"}. The words are the owner's own
+    button choice, and `contact` is the website or @handle a tap really opens ("" when there is none
+    to show: a pasted payment or form link means nothing to a reader)."""
+    saved = saved or {}
+    if destination_type in (DestinationType.WHATSAPP, DestinationType.INSTAGRAM_DM):
+        whatsapp = destination_type == DestinationType.WHATSAPP
+        app = "WhatsApp" if whatsapp else "Instagram"
+        verb = _CHAT_VERBS.get(str(cta_choice or "").strip().lower())
+        handle = "" if whatsapp else normalize_instagram_username(saved.get("instagram_username") or "")
+        return {"text": f"{verb} on {app}" if verb else image_cta(destination_type),
+                "contact": f"@{handle}" if handle else "", "icon": app.lower()}
+    site = ""
+    if destination_type == DestinationType.WEBSITE:
+        url = normalize_website_url(saved.get("website_url") or "") or ""
+        site = re.sub(r"^www\.", "", re.split(r"[/?#]", url.partition("://")[2], maxsplit=1)[0], flags=re.I)
+    return {"text": cta_label(destination_type, cta_choice), "contact": site, "icon": "arrow-right"}
+
+
 # What the platform is told to optimise for, per destination. Every ad is a link ad, so
 # this is always link clicks — but naming the actual place is what makes the plan card
 # readable, and hard-coding WhatsApp here put "WhatsApp link clicks / most likely to
