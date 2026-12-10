@@ -31,7 +31,9 @@ def _stale_and_recent(now: datetime) -> Dict[str, Any]:
     # only compares like types, so check both forms.
     return {"$and": [
         {"$or": [{"updated_at": {"$lte": cutoff}}, {"updated_at": {"$lte": cutoff.isoformat()}}]},
-        {"$or": [{"created_at": {"$gte": oldest}}, {"created_at": {"$gte": oldest.isoformat()}}]},
+        {"$or": [{"created_at": {"$gte": oldest}}, {"created_at": {"$gte": oldest.isoformat()}},
+                 # An older draft whose image was asked for later ("Generate image").
+                 {"image_requested_at": {"$gte": oldest}}]},
     ]}
 
 

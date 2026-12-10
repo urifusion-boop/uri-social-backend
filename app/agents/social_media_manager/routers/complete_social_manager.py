@@ -3410,6 +3410,30 @@ async def approve_content(
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@router.post("/drafts/{draft_id}/generate-image")
+async def generate_first_draft_image(
+    draft_id: str,
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    ctx: dict = Depends(get_flexible_brand_context),
+):
+    """Make the image for a draft that was created without one. Free: the credit the draft
+    cost already covers one image. Changing it afterwards follows the usual edit rules."""
+    from app.agents.social_media_manager.services.draft_images import claim_first_image, generate_first_image
+    user_id, brand_id = ctx["user_id"], ctx["brand_id"]
+    scope = _brand_scope(user_id, brand_id)
+    draft = await claim_first_image(db, scope, draft_id)
+    if not draft:
+        if not await db["content_drafts"].find_one({**scope, "id": draft_id}, {"_id": 1}):
+            raise HTTPException(status_code=404, detail="Draft not found")
+        raise HTTPException(status_code=409, detail="This post already has an image, or one is being made.")
+    started = await generate_first_image(db, draft, user_id, brand_id)
+    if not started:
+        raise HTTPException(status_code=500, detail="The image couldn't be started. Please try again.")
+    print(f"[DraftImages] first image started for draft {draft_id} ({started} image(s))", flush=True)
+    from app.domain.responses.uri_response import UriResponse
+    return UriResponse.get_single_data_response("generate_image", {"draft_id": draft_id, "status": "generating"})
+
+
 @router.post("/drafts/{draft_id}/regenerate-image")
 async def regenerate_draft_image(
     draft_id: str,

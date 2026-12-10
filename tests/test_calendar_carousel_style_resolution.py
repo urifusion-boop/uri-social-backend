@@ -1,51 +1,47 @@
-"""
-create_draft_from_item_v2's image-generation branch (content_calendar_v2_
-router.py) spawns one _generate_image_bg task per carousel slide — its own
-call site, separate from the main Create-tab flow in complete_social_
-manager.py. It never called _resolve_carousel_shared_context, so every
-slide resolved its own custom-guide/library-style/CTA choice independently:
-the slide-0-writes-others-read race (unstyled slides 2+) AND the per-slide
-library-style drift (a different style per slide) that
-_resolve_carousel_shared_context was built to eliminate on the main flow
-were both still present here. Confirmed live via a client-reported 3-slide
-carousel with 3 different visual styles, created from the Content Calendar.
+"""A calendar carousel must settle its style, guide and call to action ONCE, before any slide's
+image starts, and hand every slide that result. When each slide resolved its own, a 3-slide
+carousel came back in 3 different visual styles (client-reported). Single images have nothing
+to share and use the brand's own context."""
+import asyncio
+from unittest.mock import patch
 
-These are structural/source checks rather than a full endpoint test — the
-endpoint itself is heavy to exercise directly (credits, DB, the content
-generation service), and the one thing that matters here is call order:
-_resolve_carousel_shared_context must run once per carousel draft, before
-any of that draft's per-slide _generate_image_bg tasks are created, and
-its result — not the raw brand_context — must be what every slide receives.
-"""
-import inspect
+import pytest
 
-from app.agents.content_calendar_v2.routers import content_calendar_v2_router as cal_router
+from app.agents.social_media_manager.services.draft_images import start_draft_images
+
+mongomock_motor = pytest.importorskip("mongomock_motor")
+CSM = "app.agents.social_media_manager.routers.complete_social_manager"
 
 
-def test_calendar_router_imports_the_carousel_resolver():
-    source = inspect.getsource(cal_router)
-    assert "_resolve_carousel_shared_context" in source
+def start(drafts, **kw):
+    order = []
+
+    async def resolve(**k):
+        order.append("resolve")
+        return {"shared": k["carousel_id"]}
+
+    async def image(**k):
+        order.append(k)
+
+    async def go():
+        db = mongomock_motor.AsyncMongoMockClient()["t"]
+        with patch(f"{CSM}._resolve_carousel_shared_context", resolve), patch(f"{CSM}._generate_image_bg", image):
+            n = await start_draft_images(db, drafts, "seed", {"raw": True}, **kw)
+            await asyncio.sleep(0.01)
+        return n
+    return asyncio.run(go()), order
 
 
-def test_carousel_context_resolved_once_before_the_per_slide_loop():
-    source = inspect.getsource(cal_router.create_draft_from_item_v2)
-    resolve_idx = source.index("carousel_brand_context = await _resolve_carousel_shared_context")
-    loop_idx = source.index("for slide_index, slide in enumerate(slides):")
-    task_call_idx = source.index("brand_context=carousel_brand_context")
-    assert resolve_idx < loop_idx < task_call_idx
+def test_a_carousel_is_resolved_once_and_every_slide_gets_the_result():
+    slides = [{"headline": f"H{i}", "body": "b"} for i in range(3)]
+    n, order = start([{"id": "c1", "platform": "instagram", "post_type": "carousel", "slides": slides}])
+    assert n == 3 and order[0] == "resolve" and order.count("resolve") == 1
+    assert [k["slide_index"] for k in order[1:]] == [0, 1, 2]
+    assert all(k["brand_context"] == {"shared": "c1"} and k["total_slides"] == 3 for k in order[1:])
+    assert order[2]["seed_content"] == "seed. This slide: H1 b"
 
 
-def test_non_carousel_drafts_still_use_the_raw_brand_context():
-    # The single-image branch (else: of `if item.get("format") == "carousel"`)
-    # has no shared carousel-wide state to resolve — it must keep passing the
-    # plain brand_context, not get coupled to the carousel resolver.
-    source = inspect.getsource(cal_router.create_draft_from_item_v2)
-    else_branch = source.split('if item.get("format") == "carousel":', 1)[1]
-    non_carousel_part = else_branch.split("else:", 1)[1]
-    assert "brand_context=brand_context,\n" in non_carousel_part
-
-
-if __name__ == "__main__":
-    import sys
-    import pytest
-    sys.exit(pytest.main([__file__, "-v"]))
+def test_a_single_image_uses_the_raw_brand_context_and_its_own_seed():
+    n, order = start([{"draft_id": "d1", "platform": "instagram", "content": "c"}], single_seed="seed. Headline: H")
+    assert n == 1 and order[0]["brand_context"] == {"raw": True}
+    assert order[0]["seed_content"] == "seed. Headline: H" and order[0]["post_type"] == "feed"
