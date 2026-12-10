@@ -3326,10 +3326,15 @@ Answer with exactly one word: "yes" or "no"."""
     @staticmethod
     def _gpt2_call(fn: Any, size: str, fallback_size: str, **kwargs: Any) -> Any:
         """Call an OpenAI image endpoint at `size`; if OpenAI refuses that size, once more at
-        `fallback_size`, one of the fixed buckets every gpt-image model accepts."""
+        `fallback_size`, one of the fixed buckets every gpt-image model accepts. A model that refuses
+        the `background` setting is asked again without it."""
         try:
             return fn(size=size, **kwargs)
         except Exception as err:
+            if "background" in kwargs and getattr(err, "status_code", None) == 400 and "background" in str(err).lower():
+                print(f"⚠️ image model refused background={kwargs['background']} ({err}); asking without it", flush=True)
+                rest = {k: val for k, val in kwargs.items() if k != "background"}
+                return ImageContentService._gpt2_call(fn, size, fallback_size, **rest)
             if size == fallback_size or getattr(err, "status_code", None) != 400 or "size" not in str(err).lower():
                 raise
             print(f"⚠️ GPT-Image-2 refused size {size} ({err}) — retrying at {fallback_size}")
@@ -3645,6 +3650,8 @@ Answer with exactly one word: "yes" or "no"."""
                                     n=1,
                                     quality="medium",
                                     output_format="webp",
+                                    # Left to itself the model may return see-through areas.
+                                    background="opaque",
                                 ),
                             ),
                             timeout=300,  # 5 minutes timeout for GPT-Image-2

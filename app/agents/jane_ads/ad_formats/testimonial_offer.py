@@ -160,7 +160,7 @@ def build_document(
         + (24 + len(price_lines) * price_line_height if price_lines else 0)
     )
     _check_offer_zone_fits(offer_content_height, offer_zone_height)
-    offer_padding = min(_PADDING, _MIN_OFFER_PADDING + (offer_zone_height - offer_content_height) // 2)
+    offer_padding = _MIN_OFFER_PADDING + (offer_zone_height - offer_content_height) // 2  # centred in its panel
 
     layers = []
     z = 0
@@ -278,7 +278,7 @@ def build_document_no_person(
         + (24 + len(price_lines) * price_line_height if price_lines else 0)
     )
     _check_offer_zone_fits(offer_content_height, offer_zone_height)
-    offer_padding = min(_PADDING, _MIN_OFFER_PADDING + (offer_zone_height - offer_content_height) // 2)
+    offer_padding = _MIN_OFFER_PADDING + (offer_zone_height - offer_content_height) // 2  # centred in its panel
 
     layers = []
     z = 0

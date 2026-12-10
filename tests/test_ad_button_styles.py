@@ -224,3 +224,19 @@ def test_a_see_through_generated_image_is_laid_on_white():
     assert min(out.getpixel((2, 2))) > 250 and out.getpixel((32, 32))[0] > 180
     solid = b64(Image.new("RGB", (8, 8), "red"))
     assert I._opaque_b64(solid) == solid
+
+
+def test_new_images_are_asked_for_solid_and_a_refusal_is_not_fatal():
+    from app.agents.social_media_manager.services.image_content_service import ImageContentService as I
+    calls = []
+
+    class Refused(Exception):
+        status_code = 400
+
+    def fn(**kw):
+        calls.append(kw)
+        if "background" in kw:
+            raise Refused("Unknown parameter: 'background'")
+        return "image"
+    assert I._gpt2_call(fn, "1024x1024", "1024x1024", prompt="p", background="opaque") == "image"
+    assert [("background" in c, c["prompt"]) for c in calls] == [(True, "p"), (False, "p")]
