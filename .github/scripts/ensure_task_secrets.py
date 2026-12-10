@@ -63,6 +63,9 @@ REQUIRED_ENV = {
     # Google verified URI's OAuth app for the Google Ads scope, so "Continue with Google"
     # is offered instead of leading with the Customer ID route (see config.py).
     "GOOGLE_ADS_OAUTH_VERIFIED": "true",
+    # Meta's WhatsApp Embedded Signup configuration (Onebox → Connect WhatsApp). Not a
+    # secret — the browser sends it to Facebook. Same Meta app as staging, so same value.
+    "WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID": "1798034124555927",
 }
 
 

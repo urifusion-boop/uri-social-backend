@@ -103,3 +103,18 @@ def test_no_retired_model_names_left_in_code():
                "app/agents/inbox/llm.py", "content_generation_service.py", "app/model_watch/")
     left = [line for line in out.splitlines() if not any(a in line.split(':', 1)[0] for a in allowed)]
     assert left == []
+
+
+def test_every_model_setting_used_in_code_exists():
+    """A name missing here only fails when that feature runs (product photo reading used
+    RICH_EFFORT before this file had it), so check them all up front."""
+    import pathlib
+    import re
+    import app
+    from app.core import ai_models
+
+    root = pathlib.Path(app.__file__).parent if app.__file__ else pathlib.Path(next(iter(app.__path__)))
+    used = {name for f in root.rglob("*.py")
+            for name in re.findall(r"\bai_models\.([A-Za-z_]\w*)", f.read_text(encoding="utf-8")) if name != "py"}
+    assert used, "no uses found: is the search looking in the right folder?"
+    assert sorted(n for n in used if not hasattr(ai_models, n)) == []

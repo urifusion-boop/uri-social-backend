@@ -93,12 +93,9 @@ Return JSON only (no markdown, no code blocks, just raw JSON):
     "present": true or false,
     "position": "e.g. centre front, bottom third, wraparound, top section",
     "background_colour": "e.g. black, white, cream, transparent, gold",
-    "text_lines": [
-      "exact text line 1 as seen on label",
-      "exact text line 2 if present",
-      "exact text line 3 if present"
-    ],
-    "text_colour": "e.g. gold, white, dark red, black",
+    "text_lines": ["every line of text on the product, top to bottom, exactly as printed: names, taglines, weights, phone numbers, websites, social handles, small print you can read"],
+    "text_colour": "the colour of each main text element, e.g. product name dark red, phone numbers black, website red",
+    "label_design": "the label's layout and graphics: its shape, any badge or oval or banner behind the name and its colours, illustrations or photos printed on it (e.g. fruit, nuts), icons, borders",
     "font_style": "e.g. cursive script, bold sans-serif, serif, handwritten",
     "logo_description": "e.g. diamond shape with brand name in cursive inside, circular emblem with crown icon, or null if no logo"
   },
@@ -109,7 +106,7 @@ Return JSON only (no markdown, no code blocks, just raw JSON):
 CRITICAL RULES:
 1. ONLY describe what you can actually see in the image
 2. Do NOT invent details or guess
-3. For text on labels: transcribe EXACTLY letter-for-letter, word-for-word
+3. For text on labels: transcribe EXACTLY letter-for-letter, digit-for-digit, and list EVERY line (there is no limit on lines). Phone numbers, websites and weights matter most: read each digit carefully
 4. If something is unclear or not visible, say "not visible" or "unclear"
 5. Return ONLY the JSON, no explanations, no markdown formatting"""
 
@@ -117,25 +114,12 @@ CRITICAL RULES:
             print(f"🔍 Running forensic product analysis on: {cutout_url[:80]}...")
 
             # Call GPT-4o-mini vision
-            ai_request = AIService.build_ai_model(
-                messages=[{
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url", "image_url": {"url": cutout_url}},
-                        {"type": "text", "text": forensic_prompt}
-                    ]
-                }],
-                model=ai_models.SMALL,
-                temperature=0,  # Deterministic analysis
-                max_tokens=800,
-            )
-
-            ai_response = await AIService.chat_completion(ai_request)
-
-            if isinstance(ai_response, dict) and "error" in ai_response:
-                raise Exception(ai_response["error"])
-
-            raw_content = ai_response.choices[0].message.content.strip()
+            # Labels in customer uploads are often small (a product in a phone screenshot), and
+            # a small, low-detail read got digits wrong (…5458 read as …5453, Macariusville,
+            # 7 Dec 2026). So the picture is enlarged, sent at full detail, and read by the
+            # writer model, then the text is checked against the picture a second time.
+            read_url = await ProductAnalysisService._enlarged(cutout_url)
+            raw_content = await ProductAnalysisService._ask_vision(read_url, forensic_prompt, max_output=2000)
 
             # Remove markdown code blocks if present
             if raw_content.startswith("```"):
@@ -152,7 +136,14 @@ CRITICAL RULES:
                 raw_content = "\n".join(json_lines)
 
             # Parse JSON
-            product_spec = json.loads(raw_content)
+            match = __import__("re").search(r"\{.*\}", raw_content, __import__("re").DOTALL)
+            product_spec = json.loads(match.group(0) if match else raw_content)
+            label_spec = product_spec.get("label") or {}
+            if label_spec.get("present") and label_spec.get("text_lines"):
+                checked = await ProductAnalysisService._check_label_text(read_url, label_spec["text_lines"])
+                # A check that comes back with far fewer lines lost some, rather than fixed them.
+                if checked and len(checked) >= max(1, len(label_spec["text_lines"]) // 2):
+                    label_spec["text_lines"] = checked
 
             # Log key findings
             print(f"✅ Product analysis complete:")
@@ -180,6 +171,68 @@ CRITICAL RULES:
             print(f"⚠️ Forensic analysis error: {str(e)}")
             # Return a minimal spec as fallback
             return ProductAnalysisService._get_fallback_spec(cutout_url)
+
+    @staticmethod
+    async def _enlarged(image_url: str) -> str:
+        """The picture as a data URL, enlarged so small label text is readable. The URL as
+        given when it can't be loaded."""
+        try:
+            from app.agents.social_media_manager.services.product_references import (
+                enlarge_for_reading, load_image, to_data_url)
+            img = await load_image(image_url)
+            return to_data_url(enlarge_for_reading(img)) if img is not None else image_url
+        except Exception as e:
+            print(f"⚠️ Could not enlarge the product picture ({e})")
+            return image_url
+
+    @staticmethod
+    async def _ask_vision(image_url: str, prompt: str, *, max_output: int, model: Optional[str] = None) -> str:
+        from app.agents.social_media_manager.services.product_references import vision_models
+        from app.services.AIService import client
+
+        reader, _checker, effort = vision_models()
+        loop = asyncio.get_running_loop()
+        resp = await loop.run_in_executor(None, lambda: client.chat.completions.create(
+            model=model or reader,
+            messages=[{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": image_url, "detail": "high"}},
+                {"type": "text", "text": prompt},
+            ]}],
+            reasoning_effort=effort,
+            max_completion_tokens=max_output + 1600,
+        ))
+        return (resp.choices[0].message.content or "").strip()
+
+    @staticmethod
+    async def _check_label_text(image_url: str, lines: list) -> list:
+        """The label lines after a second, careful comparison with the picture: misread
+        letters or digits corrected and missed lines added. [] when the check fails, so the
+        first reading stands."""
+        import re as _re
+
+        listed = "\n".join(f"{i + 1}. {line}" for i, line in enumerate(lines))
+        prompt = (
+            "This is a product photo. Someone transcribed the text printed on it as:\n"
+            f"{listed}\n\n"
+            "Check every line against the photo, letter by letter and digit by digit. Fix anything "
+            "misread (look hard at each digit of phone numbers and each letter of websites), and add "
+            "any line of readable text that is missing, in its place top to bottom. Do not add text "
+            "you cannot actually read.\n\n"
+            'Reply with JSON only: {"lines": ["..."], "changed": ["<what you fixed, if anything>"]}'
+        )
+        try:
+            from app.agents.social_media_manager.services.product_references import vision_models
+            raw = await ProductAnalysisService._ask_vision(
+                image_url, prompt, max_output=1200, model=vision_models()[1])
+            match = _re.search(r"\{.*\}", raw, _re.DOTALL)
+            data = json.loads(match.group(0)) if match else {}
+            checked = [str(x).strip() for x in data.get("lines") or [] if str(x).strip()]
+            if data.get("changed"):
+                print(f"   🔎 Label check fixed: {data['changed']}")
+            return checked
+        except Exception as e:
+            print(f"⚠️ Label text check failed ({e}) — keeping the first reading")
+            return []
 
     @staticmethod
     def _get_fallback_spec(cutout_url: str) -> Dict[str, Any]:
@@ -216,7 +269,7 @@ CRITICAL RULES:
         }
 
     @staticmethod
-    def build_preservation_block(product_spec: Dict[str, Any]) -> str:
+    def build_preservation_block(product_spec: Dict[str, Any], heading: str = "") -> str:
         """
         Convert forensic analysis into a preservation specification prompt.
 
@@ -270,6 +323,7 @@ CRITICAL RULES:
         label_text_colour = _clean(label.get("text_colour"), "standard")
         label_font = _clean(label.get("font_style"), "standard")
         label_logo = _clean(label.get("logo_description"), None)
+        label_design = _clean(label.get("label_design"), None)
 
         additional = _clean(product_spec.get("additional_details"), "none")
         colours_hex = [c for c in (product_spec.get("dominant_colours_hex") or []) if _clean(c, None)]
@@ -293,7 +347,7 @@ CRITICAL RULES:
             liquid_block = "Liquid is not visible from this angle."
 
         # Build the full preservation block
-        preservation = f"""=== PRODUCT REPRODUCTION SPECIFICATION ===
+        preservation = f"""=== {heading or "PRODUCT REPRODUCTION SPECIFICATION"} ===
 You MUST reproduce this product with ABSOLUTE FIDELITY.
 Every detail below is a hard requirement, not a suggestion.
 
@@ -334,6 +388,9 @@ Font style: {label_font}"""
             if label_logo:
                 preservation += f"""
 Logo: {label_logo}"""
+            if label_design:
+                preservation += f"""
+Label design: {label_design}"""
 
             preservation += f"""
 
@@ -365,8 +422,8 @@ DOMINANT COLOURS: {', '.join(colours_hex) if colours_hex else 'standard product 
 5. The body material must be visually correct with appropriate reflections and texture
 6. If liquid is visible, it must be the specified colour with realistic transparency
 7. The product must react naturally to scene lighting: reflections on glass, shadows on matte surfaces
-8. Do NOT add any text, logos, or design elements to the product that are not specified above
-9. Do NOT remove any text, logos, or design elements that ARE specified above
+8. Do NOT add anything to the product that is not on it in the reference image
+9. Do NOT remove or simplify anything that IS on it: every logo, badge, illustration and line of text in the reference image must appear, even if this description missed it
 10. When in doubt about any detail, match the reference image EXACTLY - the image is the ultimate source of truth
 
 THE PRODUCT IS THE STAR. Preserve it perfectly. Build the immersive environment AROUND it, not over it.

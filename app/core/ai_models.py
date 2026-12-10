@@ -26,6 +26,10 @@ SMALL: str = settings.AI_MODEL_SMALL
 WRITER: str = settings.AI_MODEL_WRITER
 DEEP: str = settings.AI_MODEL_DEEP
 
+# Reasoning effort where quality shows; product photos are read with it (product_references.py).
+# Same value as staging, where "medium" beat "low" in the 2026-12-05 side-by-side test.
+RICH_EFFORT: str = "medium"
+
 # Retired (or retiring) name -> the model that takes its place.
 RETIRED: dict[str, str] = {
     "gpt-4o-mini": SMALL, "gpt-4o-mini-2024-07-18": SMALL,

@@ -272,6 +272,7 @@ class TrialService:
                 balance_after=balance_after,
                 reason=reason,
                 campaign_id=campaign_id,
+                wallet="trial",
                 created_at=now,
             ).dict(exclude_none=True)
         )
@@ -287,6 +288,7 @@ class TrialService:
         campaign_id: str,
         reason: str = "refund",
         amount: int = 1,
+        notes: Optional[str] = None,
     ) -> bool:
         """
         Refund N trial credits back to the user's trial balance (for jobs that
@@ -315,6 +317,8 @@ class TrialService:
                 balance_after=balance_after,
                 reason=reason,
                 campaign_id=campaign_id,
+                notes=notes,
+                wallet="trial",
                 created_at=now,
             ).dict(exclude_none=True)
         )

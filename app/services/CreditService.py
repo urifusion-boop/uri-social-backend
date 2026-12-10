@@ -22,6 +22,19 @@ from app.domain.models.billing_models import (
 )
 
 
+def carousel_credit_cost(drafts: Optional[List[Dict]], requested_slides: int) -> int:
+    """Credits for a carousel: 1 per slide image, however many platforms it's made for.
+
+    A 3-slide carousel is 3 credits whether it's generated for 1 platform or 4 (the
+    rule the pre-generation credit check and the content calendar already use). The
+    drafts list holds one draft per platform, each with the same slides, so the count
+    comes from the slides actually generated, falling back to what was requested.
+    """
+    slide_counts = [len(d.get("slides") or []) for d in (drafts or []) if isinstance(d, dict)]
+    slides = max(slide_counts) if slide_counts else 0
+    return max(1, slides or requested_slides or 1)
+
+
 class CreditService:
     """
     Credit balance and transaction management
@@ -482,6 +495,7 @@ class CreditService:
             reason=reason,
             campaign_id=campaign_id,
             retry_count=retry_count,
+            wallet="paid",
             created_at=datetime.utcnow()
         )
 
@@ -738,6 +752,7 @@ class CreditService:
         campaign_id: str,
         reason: str = "refund",
         amount: int = 1,
+        notes: Optional[str] = None,
     ) -> bool:
         """
         Refund credits to user's wallet (for failed campaigns, etc.)
@@ -817,6 +832,8 @@ class CreditService:
             balance_after=balance_after,
             reason=reason,
             campaign_id=campaign_id,
+            notes=notes,
+            wallet="paid",
             created_at=datetime.utcnow()
         )
 

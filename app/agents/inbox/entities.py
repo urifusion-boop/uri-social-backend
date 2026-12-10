@@ -111,6 +111,7 @@ class Conversation(BaseModel):
     # Only ever set from provider metadata (PRD §8.6). Never inferred from message text.
     source_post_id: str = ""
     source_ad_id: str = ""
+    source_ad_text: str = ""              # the ad's own words from the referral, for Jane
     source_campaign_id: str = ""
     attribution_evidence: str = ""        # e.g. "referral", "comment_on_ad_object"
 

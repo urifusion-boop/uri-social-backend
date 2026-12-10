@@ -125,6 +125,25 @@ def _job_sweep_publish_jobs():
     _run_async("sweep_publish_jobs", _run)
 
 
+def _job_sweep_stuck_images():
+    """Images lost when their worker died (or the task was replaced mid-generation) are marked
+    failed, so the customer can regenerate instead of watching "Generating image..." forever."""
+    async def _run():
+        from app.database import get_db
+        from app.agents.social_media_manager.services.stuck_image_sweeper import (
+            mark_stuck_images, refund_failed_images,
+        )
+        db = get_db()
+        result = await mark_stuck_images(db)
+        if result["drafts"]:
+            print(f"🧹 sweep_stuck_images: marked {result['drafts']} draft(s) / {result['slides']} slide(s) as failed")
+        # Then give back the credits for every failed image (whatever made it fail).
+        refunds = await refund_failed_images(db)
+        if refunds["credits"]:
+            print(f"💸 sweep_stuck_images: refunded {refunds['credits']} credit(s) across {refunds['requests']} request(s) for failed images")
+    _run_async("sweep_stuck_images", _run)
+
+
 def _job_weekly_reports():
     _brand_alert_job("brand_weekly_reports", "run_weekly_reports")
 
@@ -195,6 +214,16 @@ def _job_jane_ads_token_health():
         result = await run_token_health_check(db)
         print(f"🔑 Jane Ads token health: {result}")
     _run_async("jane_ads_token_health", _run)
+
+
+def _job_whatsapp_number_health():
+    """Onebox WhatsApp numbers: daily check with Meta; the owner hears once when one stops working."""
+    async def _run():
+        from app.database import get_db
+        from app.agents.inbox.whatsapp import check_numbers
+        result = await check_numbers(get_db())
+        print(f"📱 WhatsApp number health: {result}")
+    _run_async("whatsapp_number_health", _run)
 
 
 def _job_jane_ads_growth():
@@ -542,6 +571,14 @@ def start_notification_scheduler():
         **_JOB_DEFAULTS,
     )
 
+    # Onebox WhatsApp numbers: 07:00 UTC (08:00 WAT), before the working day starts.
+    _scheduler.add_job(
+        _job_whatsapp_number_health,
+        CronTrigger(hour=7, minute=0),
+        id="whatsapp_number_health",
+        **_JOB_DEFAULTS,
+    )
+
     # Brand Playbook alerts — each only reaches brands that switched it on.
     # Weekly report: Mondays 08:00 UTC (09:00 WAT).
     _scheduler.add_job(
@@ -676,6 +713,14 @@ def start_notification_scheduler():
         _job_sweep_publish_jobs,
         CronTrigger(minute="*/10"),
         id="sweep_publish_jobs",
+        **_JOB_DEFAULTS,
+    )
+
+    # Fail image generations lost to a worker restart, so drafts don't show "Generating image..." forever.
+    _scheduler.add_job(
+        _job_sweep_stuck_images,
+        CronTrigger(minute="*/5"),
+        id="sweep_stuck_images",
         **_JOB_DEFAULTS,
     )
 

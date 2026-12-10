@@ -6,8 +6,10 @@ separating a real customer message from anything a stranger POSTs at the URL.
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+import re
 from typing import Optional
 
 from bson import ObjectId
@@ -24,7 +26,7 @@ from .channels import (
     begin_replace, finish_replace, in_sync_with_connections, link_workspace_channels,
     release_channels, subscription_issue,
 )
-from . import agent, rules
+from . import agent, instructions, rules
 from .forward import FORWARD_HEADER, claimed_by_staging, forward_delivery, forward_url, handled_remotely
 from .meta_transport import meta_transport
 from .send import SendRefused, send_reply
@@ -141,10 +143,67 @@ async def receive_meta_webhook(
             stored_msg = await db[MESSAGES].find_one(
                 {"_id": ObjectId(msg_id)}, {"conversation_id": 1})
             if stored_msg:
-                agent.schedule(agent.process_inbound(
-                    db, account["workspace_id"], stored_msg["conversation_id"], msg_id))
+                agent.schedule(_files_then_agent(db, account, stored_msg["conversation_id"], msg_id))
     print(f"[Inbox] webhook stored {stored}/{len(events)} event(s)", flush=True)
     return {"status": "ok", "events": len(events), "stored": stored, "matched": matched}
+
+
+@router.get("/media/{message_id}/{index}")
+async def inbox_media(
+    message_id: str,
+    index: int,
+    request: Request,
+    exp: int = 0,
+    sig: str = "",
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+):
+    """A customer's photo or file. An <img> or <video> can't send the login token, so the
+    link itself carries an expiring signature, issued only to people who can open the thread."""
+    from fastapi.responses import StreamingResponse
+    from . import media
+    if not (ObjectId.is_valid(message_id) and media.link_ok(message_id, index, exp, sig)):
+        raise HTTPException(status_code=404, detail="This file link has expired. Reopen the conversation.")
+    msg = await db[MESSAGES].find_one({"_id": ObjectId(message_id)}, {"attachments": 1})
+    atts = (msg or {}).get("attachments") or []
+    if not (0 <= index < len(atts)) or not (atts[index] or {}).get("key"):
+        raise HTTPException(status_code=404, detail="File not found.")
+    att = atts[index]
+    byte_range = request.headers.get("range", "")
+    if byte_range and not re.fullmatch(r"bytes=\d*-\d*", byte_range):
+        byte_range = ""
+    try:
+        obj = await asyncio.get_event_loop().run_in_executor(None, media.open_file, att, byte_range)
+    except Exception as e:
+        print(f"[InboxMedia] couldn't open {message_id}/{index}: {e}", flush=True)
+        raise HTTPException(status_code=404, detail="File not found.")
+    headers = media.serve_headers(att)
+    headers["Content-Length"] = str(obj.get("ContentLength") or 0)
+    status = 200
+    if byte_range and obj.get("ContentRange"):
+        headers["Content-Range"] = obj["ContentRange"]
+        status = 206
+    body = obj["Body"]
+    return StreamingResponse(body.iter_chunks(64 * 1024), status_code=status, headers=headers,
+                             media_type=headers["Content-Type"])
+
+
+def _is_recent(at) -> bool:
+    """Within the couple of minutes a file takes to be fetched after its message arrives."""
+    if not isinstance(at, datetime):
+        return False
+    at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - at < timedelta(minutes=3)
+
+
+async def _files_then_agent(db, account: dict, conversation_id: str, msg_id: str) -> None:
+    """Keep the customer's photos and files before Meta's links expire, and describe the
+    photos, so Jane sees them when she reads the message."""
+    from . import media
+    try:
+        await media.store_attachments(db, account, msg_id)
+    except Exception as e:  # a file problem must never cost the reply
+        print(f"[InboxMedia] attachments on {msg_id} skipped: {e}", flush=True)
+    await agent.process_inbound(db, account["workspace_id"], conversation_id, msg_id)
 
 
 @router.get("/conversations")
@@ -241,6 +300,7 @@ async def list_messages(
 ) -> dict:
     """One thread. The workspace filter is on the QUERY, not checked afterwards —
     a wrong id must return nothing rather than reveal that it exists."""
+    from . import media
     rows = await db[MESSAGES].find({
         "workspace_id": brand_ctx.get("brand_id"),
         "conversation_id": conversation_id,
@@ -249,7 +309,9 @@ async def list_messages(
         "id": str(r["_id"]),
         "direction": r.get("direction"),
         "text": r.get("text", ""),
-        "attachments": r.get("attachments", []),
+        "attachments": [media.for_display(a, recent=_is_recent(r.get("received_at")),
+                                          message_id=str(r["_id"]), index=i)
+                        for i, a in enumerate(r.get("attachments") or []) if isinstance(a, dict)],
         "delivery": r.get("delivery"),
         "by_agent": r.get("actor_id") == agent.AGENT_ACTOR,
         "grounding": r.get("grounding"),
@@ -456,6 +518,10 @@ async def list_channels(
             live = bool(await db[SOCIAL_CONNECTIONS].find_one(
                 {"connection_status": "active", "platform": {"$in": ["instagram", "facebook"]},
                  "$or": [{"ig_user_id": ext}, {"page_id": ext}]}, {"_id": 1}))
+        elif r.get("platform") == "whatsapp":
+            # The daily check (whatsapp.check_numbers) found Meta no longer lets us reach it.
+            live = (r.get("health") or {}).get("kind") != "unreachable"
+        health = r.get("health") or {}
         out.append({
             "platform": r.get("platform"),
             "name": r.get("name") or "",
@@ -467,6 +533,8 @@ async def list_channels(
             "last_event_at": (last_conv[0].get("last_activity_at") if last_conv else None),
             "needs_reconnect": not live,
             "subscription_ok": (r.get("subscription") or {}).get("ok"),
+            # A problem the daily check found, in plain words (WhatsApp numbers only).
+            "health_issue": (health.get("text") or None) if health.get("ok") is False else None,
             "subscription_issue": (subscription_issue((r.get("subscription") or {}).get("error", ""), r.get("name", ""))
                                    if (r.get("subscription") or {}).get("ok") is False else None),
         })
@@ -588,6 +656,73 @@ async def delete_automation_rule(
     brand_ctx: dict = Depends(get_active_brand_context),
 ) -> dict:
     if not await rules.delete_rule(db, brand_ctx.get("brand_id"), rule_id):
+        raise HTTPException(status_code=404, detail="No such rule.")
+    return {"deleted": True}
+
+
+# ── Conversation rules: instructions Jane follows while she writes a reply ─────
+
+@router.get("/instructions")
+async def list_conversation_rules(
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    rows = await instructions.list_instructions(db, brand_ctx.get("brand_id"))
+    return {"instructions": [instructions.public(r) for r in rows],
+            "limits": {"max": instructions.MAX_INSTRUCTIONS, "max_length": instructions.MAX_LEN}}
+
+
+@router.post("/instructions")
+async def create_conversation_rule(
+    payload: dict = Body(...),
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    try:
+        return {"instruction": await instructions.create(
+            db, brand_ctx.get("brand_id"), payload, brand_ctx.get("user_id", ""))}
+    except instructions.InstructionError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/instructions/preview")
+async def preview_conversation_rules(
+    message: str = Body(..., embed=True),
+    history: list = Body(default_factory=list, embed=True),
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """What Jane would reply to a sample message with the current rules. Nothing is sent."""
+    try:
+        return await instructions.preview(db, brand_ctx.get("brand_id"), message, history)
+    except instructions.InstructionError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.put("/instructions/{instruction_id}")
+async def update_conversation_rule(
+    instruction_id: str,
+    payload: dict = Body(...),
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    try:
+        row = await instructions.update(db, brand_ctx.get("brand_id"), instruction_id, payload,
+                                        brand_ctx.get("user_id", ""))
+    except instructions.InstructionError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not row:
+        raise HTTPException(status_code=404, detail="No such rule.")
+    return {"instruction": row}
+
+
+@router.delete("/instructions/{instruction_id}")
+async def delete_conversation_rule(
+    instruction_id: str,
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    if not await instructions.delete(db, brand_ctx.get("brand_id"), instruction_id):
         raise HTTPException(status_code=404, detail="No such rule.")
     return {"deleted": True}
 
@@ -784,7 +919,13 @@ async def whatsapp_connect(
     waba_id = str(payload.get("waba_id") or "").strip()
     phone_number_id = str(payload.get("phone_number_id") or "").strip()
     if not (waba_id.isdigit() and phone_number_id.isdigit()):
-        raise HTTPException(status_code=400, detail="waba_id and phone_number_id are required.")
+        raise HTTPException(status_code=400, detail="Meta's window closed before a number was chosen. "
+                                                    "Please click Connect WhatsApp and finish all the steps.")
+    # Without Meta's sign-in code, a number is connected with a token given here or URI's own
+    # system token. That token can reach URI's own numbers, so only platform admins may use it:
+    # otherwise any customer could attach URI's WhatsApp number to their workspace.
+    if not payload.get("code") and not await _is_platform_admin(db, brand_ctx.get("user_id", "")):
+        raise HTTPException(status_code=403, detail="Please connect WhatsApp with the Continue with Facebook button.")
     try:
         if payload.get("code"):
             token = await whatsapp.exchange_code(str(payload["code"]))
@@ -801,8 +942,32 @@ async def whatsapp_connect(
             phone_number_id=phone_number_id, coexistence=bool(payload.get("coexistence")),
             actor=brand_ctx.get("user_id", ""))
     except whatsapp.WhatsAppConnectError as e:
-        raise HTTPException(status_code=502, detail=f"WhatsApp: {e}")
+        print(f"[Inbox] WhatsApp connect failed for workspace {brand_ctx.get('brand_id')}: {e}", flush=True)
+        raise HTTPException(status_code=502, detail=whatsapp.friendly_error(str(e)))
     return {"connected": number}
+
+
+@router.get("/whatsapp/numbers")
+async def whatsapp_numbers(
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """This workspace's WhatsApp numbers: Meta's live status in plain words, and when the
+    last customer message arrived (the connect screen waits for the first one)."""
+    from . import whatsapp
+    return {"numbers": await whatsapp.number_status(db, brand_ctx.get("brand_id"))}
+
+
+async def _is_platform_admin(db, user_id: str) -> bool:
+    """A Uri Social platform admin (ADMIN_EMAILS or the users.is_admin flag)."""
+    if not user_id:
+        return False
+    from app.routers.admin_router import _is_admin_email
+    query: dict = {"$or": [{"userId": user_id}, {"user_id": user_id}]}
+    if ObjectId.is_valid(user_id):
+        query["$or"].append({"_id": ObjectId(user_id)})
+    user = await db["users"].find_one(query, {"email": 1})
+    return bool(user and user.get("email") and await _is_admin_email(user["email"], db))
 
 
 async def _whatsapp_conversation(db, workspace_id: str, conversation_id: str) -> tuple[dict, dict]:

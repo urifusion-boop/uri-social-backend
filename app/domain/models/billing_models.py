@@ -116,6 +116,7 @@ class CreditTransaction(BaseModel):
     campaign_id: Optional[str] = Field(default=None, description="Reference to content_requests if applicable")
     retry_count: Optional[int] = Field(default=0, description="Retry number if applicable")
     notes: Optional[str] = Field(default=None, description="Free-text context — e.g. an admin's stated reason for a manual credit/trial adjustment, distinct from the fixed `reason` category")
+    wallet: Optional[Literal["trial", "paid"]] = Field(default=None, description="Which balance this moved: the trial or the paid wallet. Lets a later refund go back to the wallet that was charged. Absent on records from before 7 Dec 2026.")
     created_at: datetime = Field(default_factory=datetime.utcnow)
 
     class Config:

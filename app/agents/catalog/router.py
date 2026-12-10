@@ -125,6 +125,17 @@ async def archive_item(item_id: str, permanent: bool = False, ctx: Ctx = Depends
         _fail(e)
 
 
+@router.post("/items/{item_id}/restore")
+async def restore_item(item_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
+    """Undo Archive: the item is for sale again and the assistant can offer it."""
+    _manager(ctx)
+    try:
+        await items.restore_item(db, ctx["business_id"], item_id, ctx["user_id"])
+        return await items.detail(db, ctx["business_id"], item_id, items.view_for(ctx["role"]))
+    except CatalogError as e:
+        _fail(e)
+
+
 @router.post("/items/{item_id}/variants", status_code=201)
 async def create_variant(item_id: str, body: dict = Body(...), ctx: Ctx = Depends(_ctx),
                          db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
