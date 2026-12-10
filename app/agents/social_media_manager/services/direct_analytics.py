@@ -256,6 +256,51 @@ def match_tiktok_videos(drafts: list[dict], videos: list[dict]) -> dict[str, dic
     return matched
 
 
+_TIME_MATCH_WINDOW_S = 3600
+_LISTING_MAX_PAGES = 20
+
+
+def match_posts_by_time(drafts: list[dict], posts: list[dict], time_key: str,
+                        taken: Iterable[str] = ()) -> tuple[dict[str, dict], set]:
+    """Match drafts to a network's posts by publish time, each post claimed by at most one draft.
+
+    For drafts whose stored id is not the network's own. Closest pairs are assigned first.
+    Returns ({draft_id: post}, contested) where `contested` are drafts whose only candidates
+    were already claimed: whatever post they are, it is counted under another draft."""
+    pairs = []
+    for d in drafts:
+        published = _as_epoch(d.get("published_date"))
+        if not d.get("id") or published is None:
+            continue
+        for p in posts:
+            created = _as_epoch(p.get(time_key))
+            if created is not None and abs(created - published) < _TIME_MATCH_WINDOW_S:
+                pairs.append((abs(created - published), d["id"], p))
+    pairs.sort(key=lambda x: x[0])
+    matched: dict[str, dict] = {}
+    claimed = set(taken)
+    for _, draft_id, p in pairs:
+        if draft_id in matched or p.get("id") in claimed:
+            continue
+        matched[draft_id] = p
+        claimed.add(p.get("id"))
+    return matched, {draft_id for _, draft_id, _ in pairs} - set(matched)
+
+
+async def graph_listing(client, url: str, params: dict, time_key: str, since: float) -> list[dict]:
+    """A Graph edge's posts, newest first, following pages until they are older than `since`."""
+    items: list[dict] = []
+    for _ in range(_LISTING_MAX_PAGES):
+        body = (await client.get(url, params=params)).json()
+        page = body.get("data") or []
+        items.extend(page)
+        url, params = (body.get("paging") or {}).get("next"), None
+        oldest = _as_epoch(page[-1].get(time_key)) if page else None
+        if not url or oldest is None or oldest < since:
+            break
+    return items
+
+
 def tiktok_post_metrics(video: dict) -> dict:
     """Map one TikTok video to the post-analytics shape the Performance page uses.
     TikTok reports views only, so impressions and reach are the view count."""
