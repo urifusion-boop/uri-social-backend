@@ -938,6 +938,9 @@ Do NOT style it as a button or banner."""
 {content_section}
 
 {cta_instruction}"""
+            if products:
+                final_check = ImageContentService.build_logo_final_check(brand_context)
+                final_prompt += f"\n\n{final_check}" if final_check else ""
 
             print(f"[V2] ✅ Pure style cloning prompt generated ({len(final_prompt)} chars)")
             print(f"[V2] Preview: {final_prompt[:200]}...")
