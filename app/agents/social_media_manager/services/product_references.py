@@ -34,14 +34,12 @@ MAX_PRODUCTS = 4
 
 
 def vision_models() -> tuple:
-    """(reader, checker, reasoning effort) for reading product photos: the shared model tiers
-    where this build has them (app.core.ai_models), else the richest model prod uses."""
-    try:
-        from app.core import ai_models
+    """(reader, checker, reasoning effort) for reading product photos."""
+    from app.core import ai_models
 
-        return ai_models.WRITER, ai_models.DEEP, ai_models.RICH_EFFORT
-    except ImportError:
-        return "gpt-5.5", "gpt-5.5", "medium"
+    return ai_models.WRITER, ai_models.DEEP, ai_models.RICH_EFFORT
+
+
 # Labels are read and redrawn from these pictures, so small screenshot crops are enlarged.
 READ_LONG_SIDE = 1400
 

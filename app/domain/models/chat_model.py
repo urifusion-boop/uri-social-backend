@@ -13,11 +13,11 @@ class ChatModel(BaseModel):
     messages: List[ChatMessage]
     temperature: float = 0.5
     max_tokens: Optional[int] = None
+    reasoning_effort: Optional[str] = None
 
 
 class EmbeddingModel(BaseModel):
-    model: str = "text-embedding-ada-002"
-    input: str
+    input: str  # AIService.create_embedding picks the embedding model itself
 
 
 class ImageModel(BaseModel):
