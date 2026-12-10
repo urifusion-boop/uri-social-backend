@@ -63,7 +63,7 @@ def chunk_page(title: str, url: str, text: str) -> list[dict]:
 # stale Playbook range answered instead (quality check, 2026-12-03). A price question pulls
 # passages that state prices.
 _PRICE_ASK = re.compile(r"\b(how much|cost|costs|price|prices|pricing|fee|fees|charge|charges|rate|rates|"
-                        r"cheap|cheapest|expensive|afford|budget|plan|plans|package|packages|subscription|"
+                        r"cheap|cheaper|cheapest|expensive|afford|affordable|budget|plan|plans|package|packages|subscription|"
                         r"under \d|below \d|less than|discount|naira|dollar|\d+\s?k)\b", re.I)
 PRICE_BOOST = 2.5
 

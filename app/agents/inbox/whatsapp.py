@@ -27,6 +27,7 @@ import httpx
 from app.core.config import settings
 
 from .entities import CHANNEL_ACCOUNTS, MESSAGES, OUTBOX, Platform, now
+from .ingest import ad_text
 
 TIMEOUT = httpx.Timeout(20.0)
 OBJECT = "whatsapp_business_account"
@@ -109,6 +110,8 @@ def parse(payload: dict) -> list[dict]:
                     "provider_timestamp": _ts(m.get("timestamp")),
                     # A Click-to-WhatsApp ad says which ad opened the chat.
                     "source_ad_id": str(ref.get("source_id") or "") if ref.get("source_type") == "ad" else "",
+                    "source_ad_text": ad_text(ref.get("headline"), ref.get("body"))
+                    if ref.get("source_type") == "ad" else "",
                 })
     return events
 

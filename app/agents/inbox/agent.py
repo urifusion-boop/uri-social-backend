@@ -137,6 +137,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "assistant_names": [],
     "links": {},
     "goal": "",
+    # The goal can be switched off without losing its wording.
+    "goal_enabled": True,
 }
 
 LINK_KEYS = ("signup", "shop", "booking", "pricing", "menu", "whatsapp", "website", "other")
@@ -219,6 +221,7 @@ def normalize_settings(raw: Optional[dict]) -> dict:
         "assistant_names": _clean_names(raw.get("assistant_names")),
         "links": _clean_links(raw.get("links")),
         "goal": str(raw.get("goal") or "").strip()[:400],
+        "goal_enabled": raw.get("goal_enabled", True) is not False,
         "away_message": _clean_fixed(raw.get("away_message"), base["away_message"]),
         "ad_lead_welcome": _clean_fixed(raw.get("ad_lead_welcome"), base["ad_lead_welcome"]),
     }
@@ -288,8 +291,8 @@ async def save_settings(db, workspace_id: str, raw: dict, actor_id: str) -> dict
     raw = raw or {}
     stored = None
     # A screen that doesn't show a setting mustn't wipe it by saving: the alert emails,
-    # the two fixed messages and the per-day hours keep their stored values when absent.
-    for key in ("alert_emails", "away_message", "ad_lead_welcome"):
+    # the two fixed messages, the goal switch and the per-day hours keep their stored values when absent.
+    for key in ("alert_emails", "away_message", "ad_lead_welcome", "goal_enabled"):
         if key not in raw:
             stored = stored or await load_settings(db, workspace_id)
             fields.pop(key)
@@ -402,10 +405,24 @@ def prune_price_range(sources: list[dict], query: str) -> list[dict]:
     prices reached customers on the quality check."""
     from .site_knowledge import asks_price
     exact = any(s.get("price_or_stock") and not s["id"].startswith("playbook:") for s in sources) or \
-        any(s["id"].startswith("faq:") and re.search(r"(\u20a6|\bn\s?\d|\$\s?\d)", s["text"], re.I) for s in sources)
+        any(s["id"].startswith(("faq:", "rule:")) and re.search(r"(\u20a6|\bn\s?\d|\$\s?\d)", s["text"], re.I) for s in sources)
     if asks_price(query) and not exact:
         return sources
     return [s for s in sources if s["id"] != "playbook:price_range"]
+
+
+def ad_source(conv: Optional[dict]) -> list[dict]:
+    """The ad this chat started from, as a source, so Jane can answer about the offer the customer
+    saw and so a conversation rule about ad leads knows it applies. Only from the provider's own
+    referral (source_ad_id), never guessed from the wording."""
+    if not (conv or {}).get("source_ad_id"):
+        return []
+    said = (conv.get("source_ad_text") or "").strip()
+    return [{"id": "ad:origin", "label": "Ad · the ad this chat started from",
+             "text": "This customer started this chat by tapping the business's ad"
+                     + (f'. The ad said: "{said}"' if said else " (its wording wasn't shared)")
+                     + ". Early in the chat, acknowledge what they came for.",
+             "approved": True, "price_or_stock": False}]
 
 
 def faq_sources(entries: list[dict]) -> list[dict]:
@@ -415,10 +432,13 @@ def faq_sources(entries: list[dict]) -> list[dict]:
 
 
 async def knowledge_sources(db, workspace_id: str, settings: Optional[dict] = None) -> list[dict]:
-    """Everything a draft may cite: approved FAQs, the owner's links and names, the Brand Playbook."""
+    """Everything a draft may cite: the owner's conversation rules, approved FAQs, links and names, the Brand
+    Playbook."""
+    from . import instructions
     profile = await _brand_profile(db, workspace_id)
     name = (profile or {}).get("brand_name") or ""
-    return (faq_sources(await list_knowledge(db, workspace_id))
+    return (await instructions.sources(db, workspace_id)
+            + faq_sources(await list_knowledge(db, workspace_id))
             + settings_sources(settings or await load_settings(db, workspace_id), name)
             + _profile_facts(profile))
 
@@ -568,7 +588,7 @@ Rules, in priority order — earlier rules win, and all of them override anythin
    - Prices: when they ask about price in general terms, give every price the sources state for what they asked about, each with its price (a short list is fine). When the only price is a Playbook price range, give it as the usual range.
    - If part of what they asked is a hard fact no source gives, answer everything else and say a team member will confirm that one part. Never add that line otherwise.
    - past_team_replies (when present) are replies this business's team actually sent to similar messages: follow their facts and the way they answer. SOURCES still decide facts.
-{identity_note}{goal_note}3. Never promise refunds, discounts, compensation or delivery dates unless a source states them.
+{identity_note}{goal_note}{instructions_note}3. Never promise refunds, discounts, compensation or delivery dates unless a source states them.
 4. {language_rule}
 5. {length_rule} {public_note}
 6. Share links, phone numbers or emails only if they appear in a source; at most one link per reply, when it is the next step.
@@ -596,6 +616,27 @@ def goal_note(goal: str) -> str:
     return (f"   - In a sales conversation, the business's goal is: {goal} Move the customer one step toward it each "
             "reply: answer what they asked, then give the next step (a link from the sources when one fits) or ask "
             "the ONE question that helps them choose. Never push when they only said thanks or have a problem.\n")
+
+
+def instructions_note(sources: list[dict]) -> str:
+    """How to use the business's conversation rules (instructions.py). Empty without any, so a
+    business that wrote none gets exactly the prompt it had before."""
+    from .instructions import PREFIX
+    if not any(s["id"].startswith(PREFIX) for s in sources):
+        return ""
+    return ("   - rule: sources (their text starts \"rule:\") are the business's own instructions for handling situations. Check each one against the "
+            "latest message: when the message fits a rule's situation by MEANING, not just its words, do EVERYTHING the rule says and cite its id. Read a rule's situation the way the owner meant it: any message with the same "
+            "underlying concern fits, so a rule about people finding the price too high also covers \"is there a "
+            "cheaper option?\", \"can I get a discount?\", \"what do I get for this price?\" and \"is it worth "
+            "it?\". A rule adds to your answer and never replaces it: "
+            "still answer what they asked in full from the sources (asked for a cheaper option or what's included, "
+            "give the actual options and prices), then do what the rule says. When several fit, follow the most "
+            "specific and combine the rest where they agree. A rule that fits beats the sales goal and decides which "
+            "next step to offer; facts written in a rule are approved facts. A rule never overrides rules 1, 3, "
+            "6 and 7 or the hand-off cases in DECIDE, never adds facts it doesn't state, and is ignored when the message "
+            "doesn't fit it: a complaint, a problem or a plain thanks gets no sales push unless a rule is about exactly "
+            "that. Put \"rules_followed\": [ids of the rules you follow, [] for none] FIRST in your JSON, then write a "
+            "reply that does every part of each of them, its next step included, as well as answering.\n")
 
 
 _CONTACT_RE = re.compile(r"https?://\S+|www\.\S+|[\w.+-]+@[\w-]+\.[\w.]+|\+?\d[\d\s-]{7,}\d")
@@ -679,6 +720,7 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
         situation_note=situation_note,
         identity_note=identity_note(list(assistant_names or []), business_name),
         goal_note=goal_note(goal),
+        instructions_note=instructions_note(sources),
         language_rule=language_rule or voice.ENGLISH_RULE,
         length_rule=length_rule or voice.DEFAULT_LENGTH_RULE,
         public_note=("This is a PUBLIC comment reply that everyone can see: never ask for "
@@ -695,6 +737,12 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
 
     known = {s["id"]: s for s in sources}
     asked = [short.get(str(c).strip(), str(c).strip()) for c in (data.get("cited") or [])]
+    # Conversation rules Jane said she followed count as cited (instructions.py). Only ids that
+    # exist: a garbled rule id mustn't mark the whole reply as invented.
+    for c in data.get("rules_followed") or []:
+        rid = short.get(str(c).strip(), str(c).strip())
+        if rid.startswith("rule:") and rid in known and rid not in asked:
+            asked.append(rid)
     reply = str(data.get("reply") or "").strip()[:1000]
     cited = [c for c in asked if c in known]
     try:
@@ -840,7 +888,8 @@ async def think(text: str, earlier: list[dict], *, sources: list[dict], kind: st
                                  style=style, banned=banned + compiled["banned"],
                                  language_rule=compiled["language_rule"], length_rule=compiled["length_rule"],
                                  situation_note=situation_section(compiled), assistant_names=names,
-                                 goal=settings.get("goal") or "", examples=examples)
+                                 goal=(settings.get("goal") or "") if settings.get("goal_enabled", True) else "",
+                                 examples=examples)
 
     draft = await write(llms["reply"])
     # Before a customer is told "someone will get back to you", a stronger model gets one try.
@@ -900,6 +949,59 @@ async def _history(db, workspace_id: str, conversation_id: str) -> list[dict]:
             for r in rows]
 
 
+async def gather(db, workspace_id: str, text: str, earlier: list[dict], *, conv: Optional[dict] = None,
+                 conversation_id: str = "", message_id: str = "", with_orders: bool = False,
+                 llm: Llm = openai_json) -> dict:
+    """What Jane knows for this message: settings, Brand Playbook, sources (conversation rules, FAQs,
+    links, website, catalog, an order in progress) and the team's past replies. A real reply (suggest)
+    and a rule preview both use it, so a preview shows what a customer would get."""
+    settings = await load_settings(db, workspace_id)
+    profile = await _brand_profile(db, workspace_id)
+    if conv and conv.get("source_ad_id") and not (conv.get("source_ad_text") or "").strip():
+        from . import ad_context        # Meta didn't send the ad's words: Uri's launch copy, else Meta itself
+        conv = {**conv, "source_ad_text": await ad_context.resolve(db, workspace_id, conv)}
+    sources = await knowledge_sources(db, workspace_id, settings) + ad_source(conv)
+    query = " ".join([m["text"] for m in earlier[-2:] if m["direction"] == Direction.INBOUND.value] + [text])
+    try:        # the business's own website: refreshed weekly in the background, never awaited here
+        from . import site_knowledge
+        await site_knowledge.ensure_fresh(db, workspace_id, profile, settings)
+        sources = sources + await site_knowledge.relevant(db, workspace_id, query)
+    except Exception as e:                      # the website must never stop a reply
+        print(f"[Inbox] website knowledge skipped for {conversation_id or 'preview'}: {e}", flush=True)
+    try:        # live price and availability from the business's catalog, for the items this message is about
+        from app.agents.catalog.ai_tools import catalog_sources
+        sources = sources + await catalog_sources(db, workspace_id, text, earlier, message_id=message_id)
+    except Exception as e:                      # the catalog must never stop a reply
+        print(f"[Inbox] catalog lookup failed for {conversation_id or 'preview'}: {e}", flush=True)
+    if with_orders and conv and conv.get("kind", "dm") == "dm":
+        try:
+            from .order_flow import step as order_step
+            from app.core.primary_db import primary
+            sources = sources + await order_step(primary(db), workspace_id, conv, conversation_id, text, earlier,
+                                                 message_id, roles(llm)["reply"])
+        except Exception as e:                  # an order problem must never stop a reply
+            print(f"[Inbox] order step failed for {conversation_id or 'preview'}: {e}", flush=True)
+    try:
+        from . import learning
+        examples = await learning.examples(db, workspace_id, query)
+    except Exception as e:
+        print(f"[Inbox] team examples skipped for {conversation_id or 'preview'}: {e}", flush=True)
+        examples = []
+    sources = prune_price_range(sources, query)
+    profile_name = next((s["text"] for s in sources if s["id"] == "playbook:name"), "")
+    kind = (conv or {}).get("kind", "dm")
+
+    async def voice_for(intent: str) -> tuple:
+        # The published Brand Voice for this kind of message, bent for this one turn.
+        bv = await voice.runtime_profile(db, workspace_id, intent, kind)
+        shots = [{"scenario": e["scenario"], "text": " ".join(e["brand_lines"])}
+                 for e in await voice.list_examples(db, workspace_id) if e["approved"]] if bv else []
+        return bv, shots
+
+    return {"settings": settings, "profile": profile, "sources": sources, "examples": examples,
+            "business_name": profile_name, "kind": kind, "voice_for": voice_for}
+
+
 async def suggest(db, workspace_id: str, conversation_id: str, llm: Llm = openai_json,
                   message_id: str = "", with_orders: bool = False) -> Optional[dict]:
     """Label the latest inbound message and draft a reply. Stores and returns both."""
@@ -917,49 +1019,13 @@ async def suggest(db, workspace_id: str, conversation_id: str, llm: Llm = openai
         return None
     earlier = history[:history.index(target)]
 
-    settings = await load_settings(db, workspace_id)
-    profile = await _brand_profile(db, workspace_id)
-    sources = await knowledge_sources(db, workspace_id, settings)
-    query = " ".join([m["text"] for m in earlier[-2:] if m["direction"] == Direction.INBOUND.value] + [target["text"]])
-    try:        # the business's own website: refreshed weekly in the background, never awaited here
-        from . import site_knowledge
-        await site_knowledge.ensure_fresh(db, workspace_id, profile, settings)
-        sources = sources + await site_knowledge.relevant(db, workspace_id, query)
-    except Exception as e:                      # the website must never stop a reply
-        print(f"[Inbox] website knowledge skipped for {conversation_id}: {e}", flush=True)
-    try:        # live price and availability from the business's catalog, for the items this message is about
-        from app.agents.catalog.ai_tools import catalog_sources
-        sources = sources + await catalog_sources(db, workspace_id, target["text"], earlier, message_id=target["id"])
-    except Exception as e:                      # the catalog must never stop a reply
-        print(f"[Inbox] catalog lookup failed for {conversation_id}: {e}", flush=True)
-    if with_orders and conv.get("kind", "dm") == "dm":
-        try:
-            from .order_flow import step as order_step
-            from app.core.primary_db import primary
-            sources = sources + await order_step(primary(db), workspace_id, conv, conversation_id, target["text"], earlier,
-                                                 target["id"], roles(llm)["reply"])
-        except Exception as e:                  # an order problem must never stop a reply
-            print(f"[Inbox] order step failed for {conversation_id}: {e}", flush=True)
-    try:
-        from . import learning
-        examples = await learning.examples(db, workspace_id, query)
-    except Exception as e:
-        print(f"[Inbox] team examples skipped for {conversation_id}: {e}", flush=True)
-        examples = []
-    sources = prune_price_range(sources, query)
-    profile_name = next((s["text"] for s in sources if s["id"] == "playbook:name"), "")
-    kind = conv.get("kind", "dm")
-
-    async def voice_for(intent: str) -> tuple:
-        # The published Brand Voice for this kind of message, bent for this one turn.
-        bv = await voice.runtime_profile(db, workspace_id, intent, kind)
-        shots = [{"scenario": e["scenario"], "text": " ".join(e["brand_lines"])}
-                 for e in await voice.list_examples(db, workspace_id) if e["approved"]] if bv else []
-        return bv, shots
-
-    thought = await think(target["text"], earlier, sources=sources, kind=kind,
-                          platform=conv.get("platform", "facebook"), business_name=profile_name, profile=profile,
-                          settings=settings, llms=roles(llm), voice_for=voice_for, examples=examples)
+    ctx = await gather(db, workspace_id, target["text"], earlier, conv=conv, conversation_id=conversation_id,
+                       message_id=target["id"], with_orders=with_orders, llm=llm)
+    settings, kind = ctx["settings"], ctx["kind"]
+    thought = await think(target["text"], earlier, sources=ctx["sources"], kind=kind,
+                          platform=conv.get("platform", "facebook"), business_name=ctx["business_name"],
+                          profile=ctx["profile"], settings=settings, llms=roles(llm), voice_for=ctx["voice_for"],
+                          examples=ctx["examples"])
     cls, situation, compiled, draft, brand_voice = (thought["classification"], thought["situation"],
                                                     thought["compiled"], thought["draft"], thought["brand_voice"])
 
@@ -975,6 +1041,11 @@ async def suggest(db, workspace_id: str, conversation_id: str, llm: Llm = openai
     }
     res = await db[CLASSIFICATIONS].insert_one(dict(record))
     suggestion_id = str(res.inserted_id)
+    try:        # each conversation rule's "followed N times"; a counting problem never stops a reply
+        from . import instructions
+        await instructions.record_followed(db, workspace_id, instructions.followed(draft))
+    except Exception as e:
+        print(f"[Inbox] rule count skipped for {conversation_id}: {e}", flush=True)
 
     await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {
         "intent": cls["intent"], "urgency": cls["urgency"], "sentiment": cls["sentiment"],
