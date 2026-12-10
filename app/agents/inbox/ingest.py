@@ -239,8 +239,7 @@ async def _upsert_conversation(db, workspace_id: str, channel_account_id: str,
     key = {"workspace_id": workspace_id, "platform": platform, "kind": kind,
            "external_thread_id": ev.get("external_thread_id") or ""}
     on_insert = {
-        **key, "channel_account_id": channel_account_id,
-        "contact_identity_id": identity_id, "status": "open",
+        **key, "contact_identity_id": identity_id, "status": "open",
         "assignee_id": "", "tags": [],
     }
     # Attribution is written ONCE, on insert, and only from what the provider sent.
@@ -254,7 +253,13 @@ async def _upsert_conversation(db, workspace_id: str, channel_account_id: str,
 
     set_fields: dict[str, Any] = {
         "last_activity_at": ev.get("provider_timestamp") or now(),
+        # Every message moves the thread to the account that received it. Disconnecting deletes
+        # the account's record and reconnecting makes a new one, so a thread left on the record
+        # it began with could receive messages but not be answered.
+        "channel_account_id": channel_account_id,
     }
+    if ev.get("external_account_id"):
+        set_fields["channel_external_id"] = str(ev["external_account_id"])
     # An inbound DM reopens the provider's 24-hour free-form reply window. Recorded
     # from the message's OWN timestamp, not arrival: a webhook retried an hour late
     # would otherwise buy an hour of window that does not exist.
