@@ -213,6 +213,12 @@ class DocumentRendererService:
                 product_image.thumbnail((width, height), Image.Resampling.LANCZOS)
             x += int((width - product_image.width) * layer.get("align_x", 0.5))
             y += int((height - product_image.height) * layer.get("align_y", 1.0))
+        elif width and height and layer.get("fit") == "cover":
+            # Fills the box at the photo's own proportions, cutting the overhang (a person's photo).
+            product_image = ImageOps.fit(product_image, (width, height), Image.Resampling.LANCZOS,
+                                         centering=tuple(layer.get("focus", (0.5, 0.5))))
+        elif width and height and layer.get("fit") == "whole":
+            product_image = DocumentRendererService._whole_photo(product_image, width, height)
         elif width and height:
             product_image = product_image.resize((width, height), Image.Resampling.LANCZOS)
 
@@ -228,6 +234,24 @@ class DocumentRendererService:
 
         # Paste onto canvas
         canvas.paste(product_image, (x, y), product_image if product_image.mode == 'RGBA' else None)
+
+    @staticmethod
+    def _whole_photo(photo: Image.Image, width: int, height: int) -> Image.Image:
+        """The entire photo at its own proportions, centred in the box, over a soft blurred copy of
+        itself: a product is neither squashed nor cut. A photo already about the box's shape just
+        fills it, and a cut-out (transparent) gets no blurred copy behind it."""
+        ratio = (photo.width / photo.height) / (width / height)
+        if 0.92 < ratio < 1.08:
+            return ImageOps.fit(photo, (width, height), Image.Resampling.LANCZOS)
+        rgba = photo.convert("RGBA")
+        k = min(width / rgba.width, height / rgba.height)
+        front = rgba.resize((max(1, round(rgba.width * k)), max(1, round(rgba.height * k))), Image.Resampling.LANCZOS)
+        if rgba.getchannel("A").getextrema()[0] < 250:
+            box = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        else:
+            box = ImageOps.fit(rgba, (width, height), Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(40))
+        box.alpha_composite(front, ((width - front.width) // 2, (height - front.height) // 2))
+        return box
 
     ICONS_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "assets", "icons"))
 

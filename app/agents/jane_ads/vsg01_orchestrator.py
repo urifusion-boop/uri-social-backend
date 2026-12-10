@@ -697,10 +697,10 @@ async def _build_us_vs_them(business_name: str, category: str, description: str,
         brand_context,
     )
     try:
-        document = us_vs_them.build_document(
-            rows, canvas_size=_CANVAS_SIZE, tokens=tokens, brand_logo_url=brand_logo_url,
-            background_url=background_url,
-        )
+        document = await _with_button(
+            lambda size, logo, strip: us_vs_them.build_document(
+                rows, canvas_size=size, tokens=tokens, brand_logo_url=logo, background_url=background_url,
+            ), business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Us vs Them build failed: {e}", flush=True)
         return None
@@ -875,10 +875,10 @@ async def _content_problem_solution(business_name: str, category: str, descripti
         "- problem_situation: a short, concrete VISUAL scene of the problem (what a camera would "
         "see, no people's names, no brand names, no location names)\n"
         "- solution_situation: a short, concrete VISUAL scene of the resolved state\n"
-        "- problem_text: the problem stated as a felt pain or consequence, <=8 words. Do NOT "
+        "- problem_text: the problem stated as a felt pain or consequence, <=6 words. Do NOT "
         "state a naira figure, percentage, or any number UNLESS that exact figure appears "
         "verbatim in the business's own text above — never estimate or invent one.\n"
-        "- solution_text: the concrete RESULT the customer gets, <=8 words — a specific "
+        "- solution_text: the concrete RESULT the customer gets, <=6 words — a specific "
         "changed situation, not a slogan. GOOD: 'Your posts ready a week ahead', 'Customers "
         "message you first'. BAD (vague sentiment, reject these): 'Elevate your brand', "
         "'Compelling storytelling', 'Unlock your potential', 'Take it to the next level'. "
@@ -924,7 +924,13 @@ async def _build_problem_solution(business_name: str, category: str, description
     content = await _content_problem_solution(business_name, category, description, brand_context)
     if not content:
         return None
-    size = problem_solution.photo_area(_CANVAS_SIZE)
+    headline_font = _poster_style(brand_context, tokens, problem_solution.DEFAULT_FONT)["headline_font"]
+    try:
+        size = problem_solution.layout(content["problem_text"], content["solution_text"], headline_font,
+                                       _CANVAS_SIZE)["photos"]
+    except problem_solution.TextOverflowsBand as e:
+        print(f"[VSG01] Problem/Solution copy too long: {e}", flush=True)
+        return None
     prompt = problem_solution.panels_prompt(
         content["character"], content["problem_situation"], content["solution_situation"],
         content["nigerian_setting"], _resolve_current_seasonal_context(),
@@ -961,7 +967,7 @@ async def _build_problem_solution(business_name: str, category: str, description
             problem_url, solution_url, content["problem_text"], content["solution_text"],
             button=_ad_button(brand_context), business_name=business_name,
             canvas_size=_CANVAS_SIZE, tokens=tokens, brand_logo_url=brand_logo_url,
-            headline_font=_poster_style(brand_context, tokens, problem_solution.DEFAULT_FONT)["headline_font"],
+            headline_font=headline_font,
             logo_position=(brand_context or {}).get("logo_position") or "",
             logo_size=(brand_context or {}).get("logo_size") or "", logo_is_light=logo_is_light,
         )
@@ -974,6 +980,67 @@ def _ad_button(brand_context: Optional[dict]) -> dict:
     """The button this ad's tap really opens (set by select_and_render_vsg01_creative)."""
     from .destination import DEFAULT_DESTINATION, ad_button
     return (brand_context or {}).get("_ad_button") or ad_button(DEFAULT_DESTINATION)
+
+
+# Styles whose ad carries the button strip. Left out on purpose: those that already show a button or
+# contact of their own (Event Promo, Offer Spotlight, Portrait + Headline, Floating Cards, Enrol,
+# Billboard), those that pass for a chat, an AI answer or a news post, where a button gives the idea
+# away (Borrowed Interface, AI Answer, News Headline), and Censored Item, whose cover is placed on the
+# photo's exact position.
+_BUTTON_FORMAT_IDS = frozenset({
+    "SEED-080", "SEED-089", "SEED-075", "SEED-081", "SEED-093", "SEED-082", "SEED-074", "SEED-088",
+    "SEED-096", "SEED-097", "SEED-098", "SEED-078", "SEED-101",
+})
+
+
+async def _with_button(build, business_name: str, tokens: dict, brand_logo_url: Optional[str],
+                       brand_context: Optional[dict], *, keeps_own_logo: bool = False,
+                       fills_canvas: bool = False) -> dict:
+    """The style drawn a little shorter with the ad's button in a strip under it (cta_footer.py), so
+    the button never covers anything. build(canvas_size, logo_url, strip) returns the style's document.
+    The logo moves to the strip unless the style has its own place for it (keeps_own_logo).
+
+    When the copy doesn't fit the shorter layout, or the result isn't legible, the ad is made exactly
+    as it was before buttons existed: a button is never worth losing the ad for."""
+    from .ad_formats import cta_footer
+    width, height = _CANVAS_SIZE
+    try:
+        document = build((width, height - cta_footer.HEIGHT), brand_logo_url if keeps_own_logo else None, True)
+        for layer in document["layers"]:
+            # Photos keep their own proportions in the shorter layout instead of being squashed into it:
+            # a photo beside the words is shown whole, one behind them fills the space.
+            if layer.get("fit") or layer.get("type") not in ("ai_generated_background", "composited_product"):
+                continue
+            if layer["type"] == "composited_product" and not fills_canvas and layer["width"] > width * 0.4:
+                layer["fit"] = "whole"
+            else:
+                layer["fit"] = "cover"
+                if fills_canvas:
+                    layer["focus"] = (0.5, 0.4)  # faces sit above the middle
+        strip_logo = None if keeps_own_logo else brand_logo_url
+        footer, _ = cta_footer.footer_layers(
+            _ad_button(brand_context), business_name, strip_logo, _CANVAS_SIZE, tokens,
+            max(layer.get("z_index", 0) for layer in document["layers"]),
+            logo_position=(brand_context or {}).get("logo_position") or "",
+            logo_size=(brand_context or {}).get("logo_size") or "",
+            logo_is_light=await _logo_is_light(strip_logo))
+        document["layers"].extend(footer)
+        document["canvas"]["height"] = height
+        issues = check_legibility(document, tokens)
+        if not issues:
+            return document
+        print(f"[VSG01] no room for a button, made without one: {issues[0].issue}", flush=True)
+    except Exception as e:
+        print(f"[VSG01] no room for a button, made without one: {type(e).__name__}: {e}", flush=True)
+    return build(_CANVAS_SIZE, brand_logo_url, False)
+
+
+def _action_beside_button(action_line: Optional[str], strip: bool) -> Optional[str]:
+    """The style's own "Order now" line says the same as the button, so only one is shown. A line with
+    a phone number in it is information, not a repeat, and stays."""
+    if strip and action_line and len(re.sub(r"\D", "", action_line)) < 7:
+        return None
+    return action_line
 
 
 async def _image_bytes(url: str) -> bytes:
@@ -1127,11 +1194,12 @@ async def _build_receipt(business_name: str, category: str, description: str, to
         brand_context,
     )
     try:
-        document = receipt.build_document(
-            content["items"], content["total_label"], content["total_amount"],
-            business_name=business_name, canvas_size=_CANVAS_SIZE, tokens=tokens,
-            brand_logo_url=brand_logo_url, background_url=background_url,
-        )
+        document = await _with_button(
+            lambda size, logo, strip: receipt.build_document(
+                content["items"], content["total_label"], content["total_amount"],
+                business_name=business_name, canvas_size=size, tokens=tokens,
+                brand_logo_url=logo, background_url=background_url,
+            ), business_name, tokens, brand_logo_url, brand_context, keeps_own_logo=True)
     except Exception as e:
         print(f"[VSG01] Receipt build failed: {e}", flush=True)
         return None
@@ -1156,11 +1224,11 @@ async def _build_review_card(business_name: str, category: str, description: str
     if not real:
         return None
     try:
-        document = review_card.build_document(
-            photo_url, real["quote"], real["attribution"],
-            star_rating=real["star_rating"], canvas_size=_CANVAS_SIZE, tokens=tokens,
-            brand_logo_url=brand_logo_url,
-        )
+        document = await _with_button(
+            lambda size, logo, strip: review_card.build_document(
+                photo_url, real["quote"], real["attribution"],
+                star_rating=real["star_rating"], canvas_size=size, tokens=tokens, brand_logo_url=logo,
+            ), business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Review Card build failed: {e}", flush=True)
         return None
@@ -1215,17 +1283,18 @@ async def _build_text_on_a_face(business_name: str, category: str, description: 
     if not statement:
         return None
 
-    def _try_build(stmt: str):
+    async def _try_build(stmt: str):
         # permission_on_file=True: the attestation step upstream (the user
         # confirming this is a real customer's photo before this call ever
         # happens) IS the permission confirmation this format requires.
-        return text_on_a_face.build_document(
-            photo_url, stmt, permission_on_file=True, canvas_size=_CANVAS_SIZE, tokens=tokens,
-            brand_logo_url=brand_logo_url, speaker="owner",
-        )
+        return await _with_button(
+            lambda size, logo, strip: text_on_a_face.build_document(
+                photo_url, stmt, permission_on_file=True, canvas_size=size, tokens=tokens,
+                brand_logo_url=logo, speaker="owner",
+            ), business_name, tokens, brand_logo_url, brand_context, fills_canvas=True)
 
     try:
-        return _try_build(statement)
+        return await _try_build(statement)
     except text_on_a_face.TextNotOneLine as e:
         # The one correctable failure here — same "regenerate once with the
         # exact correction, then accept whatever comes back" pattern as
@@ -1241,7 +1310,7 @@ async def _build_text_on_a_face(business_name: str, category: str, description: 
         if not retry_statement:
             return None
         try:
-            return _try_build(retry_statement)
+            return await _try_build(retry_statement)
         except Exception as e2:
             print(f"[VSG01] Text on a Face still failed after retry: {e2}", flush=True)
             return None
@@ -1282,12 +1351,12 @@ async def _build_testimonial_offer(business_name: str, category: str, descriptio
     if not real or not offer:
         return None
     try:
-        document = testimonial_offer.build_document(
-            photo_url, real["quote"], real["attribution"],
-            offer["offer_text"], permission_on_file=True,
-            price_or_terms=offer["price_or_terms"], canvas_size=_CANVAS_SIZE, tokens=tokens,
-            brand_logo_url=brand_logo_url,
-        )
+        document = await _with_button(
+            lambda size, logo, strip: testimonial_offer.build_document(
+                photo_url, real["quote"], real["attribution"],
+                offer["offer_text"], permission_on_file=True,
+                price_or_terms=offer["price_or_terms"], canvas_size=size, tokens=tokens, brand_logo_url=logo,
+            ), business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Testimonial + Offer build failed: {e}", flush=True)
         return None
@@ -1418,11 +1487,12 @@ async def _build_starter_pack(business_name: str, category: str, description: st
     product_url = await _cutout(photo_url) or photo_url
     font = _brand_font(brand_context)
     try:
-        document = starter_pack.build_document(
-            item_urls, item_labels, product_url, content["product_label"],
-            canvas_size=_CANVAS_SIZE, tokens=tokens, brand_logo_url=brand_logo_url,
-            title=content.get("title"), font_family=font,
-        )
+        document = await _with_button(
+            lambda size, logo, strip: starter_pack.build_document(
+                item_urls, item_labels, product_url, content["product_label"],
+                canvas_size=size, tokens=tokens, brand_logo_url=logo,
+                title=content.get("title"), font_family=font,
+            ), business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Starter Pack build failed: {e}", flush=True)
         return None
@@ -1475,12 +1545,13 @@ async def _build_price_led_offer(business_name: str, category: str, description:
         return None
     from .ad_formats import price_led_offer
     try:
-        document = price_led_offer.build_document(
-            photo_url, content["price"],
-            delivery_line=content["delivery_line"], payment_line=content["payment_line"],
-            action_line=content["action_line"], was_price=content["was_price"],
-            canvas_size=_CANVAS_SIZE, tokens=tokens, brand_logo_url=brand_logo_url,
-        )
+        document = await _with_button(
+            lambda size, logo, strip: price_led_offer.build_document(
+                photo_url, content["price"],
+                delivery_line=content["delivery_line"], payment_line=content["payment_line"],
+                action_line=_action_beside_button(content["action_line"], strip), was_price=content["was_price"],
+                canvas_size=size, tokens=tokens, brand_logo_url=logo,
+            ), business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Price-Led Offer build failed: {e}", flush=True)
         return None
@@ -1533,11 +1604,12 @@ async def _build_text_only(business_name: str, category: str, description: str, 
         brand_context,
     )
     try:
-        document = text_only.build_document(
-            content["headline"], subline=content["subline"], action_line=content["action_line"],
-            canvas_size=_CANVAS_SIZE, tokens=tokens, brand_logo_url=brand_logo_url,
-            background_url=background_url,
-        )
+        document = await _with_button(
+            lambda size, logo, strip: text_only.build_document(
+                content["headline"], subline=content["subline"],
+                action_line=_action_beside_button(content["action_line"], strip),
+                canvas_size=size, tokens=tokens, brand_logo_url=logo, background_url=background_url,
+            ), business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Text-Only build failed: {e}", flush=True)
         return None
@@ -1617,10 +1689,10 @@ async def _build_work_in_progress(business_name: str, category: str, description
         return None
 
     try:
-        document = work_in_progress.build_document(
-            scene_url, content["statement"], canvas_size=_CANVAS_SIZE, tokens=tokens,
-            brand_logo_url=brand_logo_url,
-        )
+        document = await _with_button(
+            lambda size, logo, strip: work_in_progress.build_document(
+                scene_url, content["statement"], canvas_size=size, tokens=tokens, brand_logo_url=logo,
+            ), business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Work In Progress build failed: {e}", flush=True)
         return None
@@ -2100,11 +2172,12 @@ async def _build_day1_day30(business_name: str, category: str, description: str,
         return None
     from .ad_formats import day1_day30
     try:
-        document = day1_day30.build_document(
-            photo_url, day30_photo_url, content["category"],
-            day1_label=content["day1_label"], day30_label=content["day30_label"],
-            canvas_size=_CANVAS_SIZE, tokens=tokens,
-        )
+        document = await _with_button(
+            lambda size, logo, strip: day1_day30.build_document(
+                photo_url, day30_photo_url, content["category"],
+                day1_label=content["day1_label"], day30_label=content["day30_label"],
+                canvas_size=size, tokens=tokens,
+            ), business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Day 1 -> Day 30 build failed: {e}", flush=True)
         return None
@@ -2459,11 +2532,12 @@ async def _build_problems_vs_solution(business_name: str, category: str, descrip
     if photo_url and not cutout:
         return None
     try:
-        return problems_vs_solution.build_document(
-            content["problems"], solutions=content["solutions"], product_cutout_url=cutout,
-            canvas_size=_CANVAS_SIZE, tokens=tokens, brand_logo_url=brand_logo_url,
-            **_poster_style(brand_context, tokens, problems_vs_solution.DEFAULT_FAMILY),
-        )
+        return await _with_button(
+            lambda size, logo, strip: problems_vs_solution.build_document(
+                content["problems"], solutions=content["solutions"], product_cutout_url=cutout,
+                canvas_size=size, tokens=tokens, brand_logo_url=logo,
+                **_poster_style(brand_context, tokens, problems_vs_solution.DEFAULT_FAMILY),
+            ), business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Problems vs Solution build failed: {e}", flush=True)
         return None
@@ -3162,7 +3236,7 @@ async def select_and_render_vsg01_creative(
                 print(f"[VSG01] WhatsApp number lookup failed: {e}", flush=True)
         brand_context = {**(brand_context or {}), **extra}
 
-    if ranked_now & {"SEED-080", "SEED-089"}:
+    if ranked_now & _BUTTON_FORMAT_IDS:
         from .destination import ad_button, coerce_type, get_brand_destination
         saved = {}
         try:
