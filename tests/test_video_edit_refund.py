@@ -19,7 +19,9 @@ class LaggingJobs:
         self.replica = [dict(d, status="processing") for d in docs]
 
     def _find(self, docs, flt):
-        return [d for d in docs if all(d.get(k) == v for k, v in flt.items())]
+        return [d for d in docs if all(
+            d.get(k) is not None and d[k] >= v["$gte"] if isinstance(v, dict) else d.get(k) == v
+            for k, v in flt.items())]
 
     async def find_one(self, flt, *a):
         return next((dict(d) for d in self._find(self.replica, flt)), None)
@@ -48,7 +50,8 @@ class LaggingJobs:
 def job(**over):
     return {"job_id": "j1", "user_id": "u1", "status": "failed", "billing_status": "charged", "completed_at": None,
             "billing_credits_charged": 4, "billing_is_trial": False, "billing_duration_seconds": 9.0,
-            "billing_billable_minutes": 1, **over}
+            "billing_billable_minutes": 1,
+            "created_at": "2026-12-11T09:30:00.123456", **over}
 
 
 @pytest.fixture
@@ -107,6 +110,15 @@ def test_the_sweep_returns_what_was_missed_and_only_that(wallets):
     assert sorted(c.kwargs["campaign_id"] for c in wallets[0].await_args_list) == ["j1", "j2"]
 
 
+def test_the_sweep_never_refunds_edits_from_before_it_was_released(wallets):
+    before = "2026-12-10T10:02:17.482913"      # stored as datetime.utcnow().isoformat()
+    jobs = LaggingJobs(job(created_at=before), job(job_id="j2", created_at=None))
+    assert asyncio.run(V.refund_missed_production_failures({"video_production_jobs": jobs})) == 0
+    wallets[0].assert_not_awaited()
+    wallets[1].assert_not_awaited()
+    assert [d["billing_status"] for d in jobs.docs] == ["charged", "charged"]
+
+
 def test_a_failed_render_after_review_is_refunded(wallets):
     from fastapi import BackgroundTasks
     from app.agents.social_media_manager.routers import complete_social_manager as R
@@ -128,3 +140,15 @@ def test_a_failed_render_after_review_is_refunded(wallets):
     asyncio.run(run())
     wallets[0].assert_awaited_once()
     assert jobs.docs[0]["billing_status"] == "refunded"
+
+
+def test_the_sweep_matches_jobs_as_they_are_really_stored(wallets):
+    """Mongo only compares like with like: a date limit would never match these text dates."""
+    mongomock_motor = pytest.importorskip("mongomock_motor")
+
+    async def run():
+        db = mongomock_motor.AsyncMongoMockClient()["t"]
+        await db["video_production_jobs"].insert_many([job(), job(job_id="old", created_at="2026-12-10T10:02:17.482913")])
+        done = await V.refund_missed_production_failures(db)
+        return done, {d["job_id"]: d["billing_status"] async for d in db["video_production_jobs"].find({})}
+    assert asyncio.run(run()) == (1, {"j1": "refunded", "old": "charged"})
