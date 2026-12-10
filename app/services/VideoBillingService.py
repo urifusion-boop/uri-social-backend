@@ -30,6 +30,10 @@ from app.services.TrialService import trial_service
 
 PLATFORM_SETTINGS_COLLECTION = "platform_settings"
 VIDEO_EDIT_RATE_KEY = "video_edit_credits_per_minute"
+# The sweep for missed refunds only looks at edits started after it was released. Failures from
+# before then are left as they are: refunding those is the owner's decision, not a side effect.
+# UTC, as text, because that is how these jobs store created_at.
+REFUND_SWEEP_FROM = "2026-12-10T17:00:00"
 
 
 async def get_video_edit_rate() -> int:
@@ -259,9 +263,11 @@ async def refund_if_production_failed(db, job_id: str) -> bool:
 
 
 async def refund_missed_production_failures(db, limit: int = 100) -> int:
-    """Safety net, run by the scheduler: failed jobs still marked charged get their credits back."""
+    """Safety net, run by the scheduler: failed jobs still marked charged get their credits back.
+    Never reaches back past REFUND_SWEEP_FROM."""
     owed = await db["video_production_jobs"].find(
-        {"status": "failed", "billing_status": "charged", "completed_at": None}, {"job_id": 1},
+        {"status": "failed", "billing_status": "charged", "completed_at": None,
+         "created_at": {"$gte": REFUND_SWEEP_FROM}}, {"job_id": 1},
     ).to_list(length=limit)
     done = 0
     for job in owed:
