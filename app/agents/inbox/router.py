@@ -976,8 +976,8 @@ async def _whatsapp_conversation(db, workspace_id: str, conversation_id: str) ->
     conv = await db[CONVERSATIONS].find_one({"_id": ObjectId(conversation_id), "workspace_id": workspace_id})
     if not conv or conv.get("platform") != "whatsapp":
         raise HTTPException(status_code=404, detail="Not a WhatsApp conversation.")
-    account = await db[CHANNEL_ACCOUNTS].find_one(
-        {"_id": ObjectId(conv["channel_account_id"])}) if ObjectId.is_valid(conv.get("channel_account_id", "")) else None
+    from .accounts import account_for
+    account = await account_for(db, conv)
     if not account:
         raise HTTPException(status_code=409, detail="This WhatsApp number is no longer connected.")
     return conv, account
