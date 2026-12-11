@@ -381,7 +381,7 @@ def test_a_team_reply_blocks_auto_replies_for_a_day_not_forever():
     assert agent.verdict(s, _conv(), old, _cls(), _draft(), OPEN_HOURS) == (True, "")
 
 
-def test_a_held_message_gets_one_holding_line_until_a_person_replies():
+def test_a_customer_writing_again_while_they_wait_is_never_met_with_silence():
     db = Db()
     conv_id, msg_id = _seed(db, faq=False)
     llm = fake_llm(CLS_FAQ, {"reply": "We open at 7.", "cited": [], "confidence": 90,
@@ -396,18 +396,18 @@ def test_a_held_message_gets_one_holding_line_until_a_person_replies():
                               "direction": "inbound", "text": "any update on this?", "provider_message_id": "mid_in_2",
                               "received_at": now()})
     out = _run(agent.process_inbound(db, WS, conv_id, str(again), llm, _sent_transport(sent)))
-    assert out["status"] == "drafted" and len(sent) == 1
+    assert out["status"] == "held" and len(sent) == 2 and sent[1] != sent[0]  # a fresh line, not the same one
 
 
-def test_a_new_wait_days_later_gets_its_own_holding_line():
-    line = agent.HOLDING_REPLIES["question"]
+def test_holding_lines_stop_only_when_they_loop():
     s, conv = _settings(), _conv()
-    recent = _history(("outbound", agent.AGENT_ACTOR, OPEN_HOURS - timedelta(hours=1)), ("inbound", "", OPEN_HOURS))
-    stale = _history(("outbound", agent.AGENT_ACTOR, OPEN_HOURS - timedelta(days=2)), ("inbound", "", OPEN_HOURS))
-    for h in (recent, stale):
-        [m for m in h if m["direction"] == "outbound"][0]["text"] = line
-    assert agent.should_hold(s, conv, recent, OPEN_HOURS) is False
-    assert agent.should_hold(s, conv, stale, OPEN_HOURS) is True
+    rows = _history(*[("outbound", agent.AGENT_ACTOR, OPEN_HOURS - timedelta(minutes=5 * i)) for i in range(1, 7)],
+                    ("inbound", "", OPEN_HOURS))
+    assert agent.should_hold(s, conv, rows, OPEN_HOURS) is True          # real answers, not holding lines
+    for m in rows[:-1]:
+        m["holding"] = True
+    assert agent.should_hold(s, conv, rows, OPEN_HOURS) is False
+    assert agent.should_hold(s, conv, rows[3:], OPEN_HOURS) is True
 
 
 def test_holding_lines_fit_the_situation():
@@ -486,7 +486,7 @@ def test_sending_the_draft_unchanged_doesnt_hand_the_chat_to_a_person():
     assert agent.verdict(s, _conv(), approved, _cls(), _draft(), OPEN_HOURS)[0] is False
 
 
-def test_replies_are_always_english_even_to_pidgin():
+def test_a_draft_with_no_language_rule_is_in_english():
     seen = {}
 
     async def llm(system, user):

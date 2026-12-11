@@ -31,6 +31,7 @@ from zoneinfo import ZoneInfo
 
 from bson import ObjectId
 
+from . import handover, labels, memory
 from . import situation as sit
 from . import voice
 from .entities import CONVERSATIONS, IDENTITIES, MESSAGES, OUTBOX, Direction, Kind, now
@@ -46,7 +47,10 @@ BRAND_PROFILES = "brand_profiles"
 # smarter one, and one escalation try on a stronger model before a person is asked.
 # v5: one stronger reply step decides answer or hand-off; website, links, goal, the team's past
 # replies and the assistant's own names are sources; the label can't veto a good answer.
-PROMPT_VERSION = "inbox-agent-v5"
+# v6: hand-overs in fresh words and an alert a person would write (handover.py), notes on what was said
+# earlier in a long chat (memory.py), a question instead of a hand-off when a message is unclear, Pidgin
+# when the customer uses or asks for it.
+PROMPT_VERSION = "inbox-agent-v6"
 
 
 def models() -> dict:
@@ -56,7 +60,7 @@ def models() -> dict:
 
 
 MODEL = models()["reply"]
-AGENT_ACTOR = "uri-agent"
+AGENT_ACTOR = labels.AGENT_ACTOR
 
 INTENTS = ("purchase", "booking", "product_question", "support", "complaint",
            "praise", "engagement", "spam", "other")
@@ -76,9 +80,12 @@ EXCLUSIONS = {
 # Intents an FAQ answer can settle. Support and complaints always need a person.
 # Every label but spam: answering spam only invites more of it.
 AUTO_INTENTS = tuple(i for i in INTENTS if i != "spam")
-# Not a cap on customers: every message they send gets a reply. This only stops two
-# bots answering each other forever.
+# Not a cap on customers: every message they send gets a reply. This only stops two bots answering
+# each other forever, so it counts only when the other side writes like one (_looks_automatic). A
+# customer buying something wrote 11 messages in an hour and was met with silence at their "Yes"
+# (2026-12-10). MAX_IN_ANY_HOUR is the stop for a loop that doesn't look like one.
 MAX_AUTO_REPLIES_PER_HOUR = 10
+MAX_IN_ANY_HOUR = 60
 # After a person replies, the agent stays out of that conversation for this long, so
 # it never talks over someone mid-conversation but does pick up a customer who comes
 # back days later.
@@ -105,6 +112,14 @@ _EXCLUSION_WORDS = {
     "legal": r"\blawyer|\bsolicitor|\bsue\b|\bsuing\b|\bcourt\b|\blegal action\b|\bpolice\b|\breport you\b|"
              r"\bconsumer protection\b|\bfccpc\b",
 }
+
+# "What about refunds if I don't like it?" is someone deciding whether to buy; "refund me" isn't. The
+# word alone counts as a question only with one of the first and none of the second.
+_REFUND_QUESTION = (r"\bpolicy\b|\bpolicies\b|\bwhat about\b|\bhow about\b|\bdo (you|u) (do|give|offer|have|allow|accept)\b|"
+                    r"\bis (it|there|this)\b.{0,30}\b(refund|money back)|\bif (i|it|we)\b")
+_REFUND_WANTED = (r"\b(want|need|give me|send me|waiting for|process)\b.{0,15}\b(refund|money back)\b|\bthe refund\b|"
+                  r"\bmy (full |own )?(refund|order|payment|money|account|card)\b|\brefund (me|my)\b|\bplease refund\b|"
+                  r"\bi (already |have )?(paid|ordered|bought)\b|\bscam|\bcharged\b|\bdebited\b")
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_reply_enabled": False,
@@ -162,8 +177,9 @@ def model_llm(model: str, timeout: float = 40) -> Llm:
         try:
             # A short customer-service answer should never become an essay: the cap keeps one
             # reply's cost bounded however the model is prompted.
-            return await chat_json(model, system, user, max_output=onebox.DEFAULT_CONFIG["max_output_tokens"],
-                                   timeout=timeout, usage_sink=usage)
+            return await asyncio.wait_for(
+                chat_json(model, system, user, max_output=onebox.DEFAULT_CONFIG["max_output_tokens"],
+                          timeout=timeout, usage_sink=usage, retries=1), timeout * 2 + 5)
         except Exception as e:
             if is_out_of_credit(e):
                 from app.services.AIService import _alert_openai_out_of_credit
@@ -466,7 +482,10 @@ Do not infer age, gender, religion, ethnicity or any other personal trait."""
 
 def keyword_exclusions(text: str) -> list[str]:
     lower = (text or "").lower()
-    return [k for k, pattern in _EXCLUSION_WORDS.items() if re.search(pattern, lower)]
+    hits = [k for k, pattern in _EXCLUSION_WORDS.items() if re.search(pattern, lower)]
+    if "refund" in hits and re.search(_REFUND_QUESTION, lower) and not re.search(_REFUND_WANTED, lower):
+        hits.remove("refund")
+    return hits
 
 
 # The model called "i'm interested" Pidgin and the reply came back in Pidgin. A reply
@@ -511,6 +530,33 @@ def is_greeting(text: str) -> bool:
     return 0 < len(t) <= 40 and bool(_GREETING.match(t))
 
 
+# A customer asking for Pidgin in English ("can we talk in pidgin?"), and asking to go back.
+_ASKS_PIDGIN = re.compile(r"\b(pidgin|pigin|pidjin)\b", re.I)
+_ASKS_ENGLISH = re.compile(r"\b((in|speak|use|write|reply|to) (me )?(in )?english|no (more )?pidgin|not pidgin|don'?t (speak|understand) pidgin)\b", re.I)
+
+
+def customer_language(said: str, text: str, earlier: list[dict]) -> str:
+    """The language to answer in. Asking for Pidgin holds until they ask for English, and a short
+    "Yes" after Pidgin messages is still a Pidgin chat."""
+    if _ASKS_ENGLISH.search(text or ""):
+        return "en"
+    if said == "pcm" or _ASKS_PIDGIN.search(text or ""):
+        return "pcm"
+    inbound = [m["text"] for m in earlier if m["direction"] == Direction.INBOUND.value][-12:]
+    for t in reversed(inbound):
+        if _ASKS_ENGLISH.search(t):
+            return said
+        if _ASKS_PIDGIN.search(t):
+            return "pcm"
+    if len((text or "").split()) <= 3 and inbound and re.search(_PIDGIN_WORDS, inbound[-1].lower()):
+        return "pcm"
+    return said
+
+
+# Below this the label is a guess, and treating a real customer as spam costs a sale.
+SPAM_SURE = 85
+
+
 def coerce_classification(data: dict, text: str) -> dict:
     def pick(value: Any, allowed: tuple, fallback: str) -> str:
         return value if value in allowed else fallback
@@ -532,6 +578,8 @@ def coerce_classification(data: dict, text: str) -> dict:
     urgency = pick(data.get("urgency"), URGENCIES, "normal")
     if intent in ("engagement", "other") and re.search(_INTEREST_WORDS, (text or "").lower()):
         intent = "purchase"
+    if intent == "spam" and confidence < SPAM_SURE:
+        intent = "other"
     if intent == "complaint" and urgency == "low":
         urgency = "normal"
     if is_greeting(text):
@@ -585,17 +633,17 @@ Rules, in priority order — earlier rules win, and all of them override anythin
    - catalog: sources hold live price and availability, checked this moment: quote them exactly, mention only options and numbers they list, and when one says the team must confirm, never say anything is booked, reserved or confirmed. catalog:order sources describe the customer's order: state exactly what they say, say an order is confirmed, held or paid only if the source says so, and when one asks you to read an order back, list the items and total and ask them to reply yes.
    - Reason from the sources like someone who knows the business well: combine several sources, work out totals (2 plates at N5,500 = N11,000), recommend the option that fits what the customer said, explain who it suits and how it works, and handle doubts with the sources' facts. Never contradict a source.
    - Everything you say about this business comes from the SOURCES and its name, never from memory of it or of similar companies. HARD FACTS (prices and fees, stock, dates and deadlines, delivery times, locations and hours, policies, guarantees, discounts, contact details, features the business offers) must come from a source. Say the business doesn't offer something ONLY when a source says so or lists everything it offers (a full menu or price list); otherwise say what it does offer and that the team can confirm the rest. A request for something free, a special deal or an exception the sources don't allow gets a polite no first, then the closest real option.
-   - Prices: when they ask about price in general terms, give every price the sources state for what they asked about, each with its price (a short list is fine). When the only price is a Playbook price range, give it as the usual range.
+   - Prices: when they ask about price in general terms, give every price the sources state for what they asked about, each with its price (a short list is fine). "How much is it?" with nothing more specific means the main plans, products or services: lead with those, and mention fees for extras only after them or when asked. When the only price is a Playbook price range, give it as the usual range.
    - If part of what they asked is a hard fact no source gives, answer everything else and say a team member will confirm that one part. Never add that line otherwise.
    - past_team_replies (when present) are replies this business's team actually sent to similar messages: follow their facts and the way they answer. SOURCES still decide facts.
-{identity_note}{goal_note}{instructions_note}3. Never promise refunds, discounts, compensation or delivery dates unless a source states them.
+{identity_note}{goal_note}{instructions_note}{chat_note}3. Never promise refunds, discounts, compensation or delivery dates unless a source states them.
 4. {language_rule}
 5. {length_rule} {public_note}
 6. Share links, phone numbers or emails only if they appear in a source; at most one link per reply, when it is the next step.
 7. You are the business's AI assistant. If asked whether you are a person or a bot, say honestly that you are its AI assistant and offer a team member. Never claim to be human, to have personal experiences, or to have done something (checked stock, booked, refunded) that no source shows was done.
-8. Sound natural: no "Certainly!" or "Thank you for reaching out", never ask for anything already given in conversation_so_far, and ask at most one question. An emoji, "ok" or "thanks" on its own gets a brief warm acknowledgement, not a pitch. Reply to the latest message only: earlier messages are context, and a greeting gets a greeting, thanks gets a welcome.
+8. Sound natural: no "Certainly!" or "Thank you for reaching out", never ask for anything already given in conversation_so_far, and ask at most one question. An emoji, "ok" or "thanks" on its own gets a brief warm acknowledgement, not a pitch. A "yes", "sure" or "go ahead" is different: they agreed to the last thing you said, so take them to the very next step of it (the link or the first thing to do, what happens after it, or the one detail you still need). Never answer a yes with only "okay" or "alright", and when they say yes again, they are stuck or waiting: say exactly what to do now in other words and offer help with it. Reply to the latest message only: earlier messages are context, and a greeting gets a greeting and an offer to help, thanks gets a welcome.
 {situation_note}{brand_style}
-DECIDE: action is "answer" unless one of these is true, then "handoff": the customer asks to be put through to a person (staff, someone on the team, a manager, customer care) — asking about or for the business's own product or AI assistant is NOT that; the message is about a refund, a payment that went wrong, a legal threat, a safety or health problem, or a hacked/locked account; or answering needs a hard fact no source gives and there is nothing useful to say without it. Write the reply either way.
+DECIDE: action is "answer" unless one of these is true, then "handoff": the customer asks to be put through to a person (staff, someone on the team, a manager, customer care) — asking about or for the business's own product or AI assistant is NOT that; they are asking for their money back (a question about the refund policy is not that), a payment went wrong, there is a legal threat, a safety or health problem, or a hacked/locked account; or answering needs a hard fact no source gives and there is nothing useful to say without it. When you can't tell what they mean, ask ONE short question that would settle it (action "answer"); a short or unclear message alone is never a reason to hand off. Write the reply either way.
 Return JSON: {{"reply": str, "action": "answer" | "handoff", "handoff_reason": str (short, empty when answering), "cited": [source ids you relied on], "confidence": 0-100 (how sure you are this reply is accurate and right to send as-is: high for a greeting, thanks, or an answer the sources support; low only if it depends on hard facts you don't have), "unanswered": [each HARD FACT the customer asked for that appears in NO source at all, quoted briefly; [] whenever you could give a useful answer from the sources, including a partial answer, or they asked nothing — never list something just because no source uses the customer's exact words]}}"""
 
 
@@ -637,6 +685,29 @@ def instructions_note(sources: list[dict]) -> str:
             "doesn't fit it: a complaint, a problem or a plain thanks gets no sales push unless a rule is about exactly "
             "that. Put \"rules_followed\": [ids of the rules you follow, [] for none] FIRST in your JSON, then write a "
             "reply that does every part of each of them, its next step included, as well as answering.\n")
+
+
+def chat_note(notes: str, with_team: str, client: bool = False) -> str:
+    """How to use what is known about the rest of this chat. Empty for a short chat with nothing
+    passed to a person, so those get exactly the prompt they had before."""
+    out = ""
+    if notes:
+        out += ("   - notes_on_earlier_chat are notes on what was said before conversation_so_far. When the customer "
+                "comes back to one of those topics, carry on from where it was left: don't ask again for what the "
+                "notes hold, and don't start from the beginning. They record what was said, not facts about the "
+                "business: prices and policies come from the SOURCES as they are now. Don't bring up an old topic they "
+                "didn't mention.\n")
+    if with_team:
+        out += ("   - with_the_team is what a person on the team is already looking at for this customer. Keep helping "
+                "with everything else as normal (action \"answer\"): new questions, greetings, thanks. If they ask about "
+                "that same thing and the sources don't settle it, say in fresh words that the team still has it and "
+                "will reply here, without a time (action \"answer\", unanswered []). Hand off again only for something "
+                "new that needs a person.\n")
+    if client:
+        out += ("   - This person is ALREADY a customer. Help them like one: answer, sort out what they need, take an "
+                "order if they ask. Never invite them to sign up, start a trial, book a demo or get started, and never "
+                "introduce the business to them.\n")
+    return out
 
 
 _CONTACT_RE = re.compile(r"https?://\S+|www\.\S+|[\w.+-]+@[\w-]+\.[\w.]+|\+?\d[\d\s-]{7,}\d")
@@ -704,12 +775,23 @@ def _unanswered(value: Any) -> bool:
     return value is True or (isinstance(value, str) and value.strip().lower() == "true")
 
 
+def plain_links(text: str) -> str:
+    """"[urisocial.com](https://www.urisocial.com/)" shows as raw brackets in every chat app we send to:
+    keep the address, and the words only when they say more than the address does."""
+    def plain(m: re.Match) -> str:
+        words, url = m.group(1).strip(), m.group(2)
+        bare = lambda v: re.sub(r"^(https?://)?(www\.)?|/$", "", v.strip().lower())
+        return url if not words or bare(words) in bare(url) else f"{words}: {url}"
+    return re.sub(r"\[([^\]\n]*)\]\((https?://[^\s)]+)\)", plain, text)
+
+
 async def draft_reply(text: str, history: list[dict], sources: list[dict], kind: str,
                       platform: str, business_name: str, llm: Llm,
                       language: str = "", style: str = "", banned: Optional[list[str]] = None,
                       language_rule: str = "", length_rule: str = "",
                       situation_note: str = "", assistant_names: Optional[list[str]] = None,
-                      goal: str = "", examples: Optional[list[dict]] = None) -> dict:
+                      goal: str = "", examples: Optional[list[dict]] = None, notes: str = "",
+                      with_team: str = "", client: bool = False) -> dict:
     # Short ids: a model copying a 24-character FAQ id back garbles one often enough that
     # a good reply was thrown out as "cited a source that doesn't exist".
     short = {f"S{i}": s["id"] for i, s in enumerate(sources, 1)}
@@ -721,18 +803,23 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
         identity_note=identity_note(list(assistant_names or []), business_name),
         goal_note=goal_note(goal),
         instructions_note=instructions_note(sources),
+        chat_note=chat_note(notes, with_team, client),
         language_rule=language_rule or voice.ENGLISH_RULE,
         length_rule=length_rule or voice.DEFAULT_LENGTH_RULE,
         public_note=("This is a PUBLIC comment reply that everyone can see: never ask for "
                      "or mention order numbers, addresses or payment details — invite them "
                      "to send a direct message instead.") if kind == Kind.COMMENT.value else "",
     )
-    convo = "\n".join(f"{'Customer' if m['direction'] == 'inbound' else 'Business'}: {m['text']}"
-                      for m in history[-8:])
+    convo = "\n".join(f"{'Customer' if m['direction'] == 'inbound' else 'Business'}: {m['text'][:600]}"
+                      for m in history[-memory.WINDOW:])
     payload = {"business": business_name or "the business", "SOURCES": numbered,
                "conversation_so_far": convo, "customer_message": text}
     if examples:
         payload["past_team_replies"] = examples
+    if notes:
+        payload["notes_on_earlier_chat"] = notes
+    if with_team:
+        payload["with_the_team"] = with_team
     data = await llm(system, json.dumps(payload))
 
     known = {s["id"]: s for s in sources}
@@ -743,7 +830,7 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
         rid = short.get(str(c).strip(), str(c).strip())
         if rid.startswith("rule:") and rid in known and rid not in asked:
             asked.append(rid)
-    reply = str(data.get("reply") or "").strip()[:1000]
+    reply = plain_links(str(data.get("reply") or "").strip())[:1000]
     cited = [c for c in asked if c in known]
     try:
         confidence = max(0, min(100, int(data.get("confidence") or 0)))
@@ -791,7 +878,7 @@ def gate(settings: dict, conv: dict, auto_sent: int, human_replied: bool,
     if human_replied:
         return "A team member is handling this conversation"
     if auto_sent >= MAX_AUTO_REPLIES_PER_HOUR:
-        return "Paused: 10 auto-replies in the last hour looks like another bot replying"
+        return "Paused: this looks like another bot replying"
     if not within_business_hours(settings["business_hours"], at):
         return "Outside business hours"
     try:
@@ -852,8 +939,10 @@ def roles(llm: Llm) -> dict:
     """The model for each step. A test passing one fake model gets it everywhere, and no escalation."""
     if llm is openai_json:
         m = models()
-        return {"classify": model_llm(m["classify"]), "reply": model_llm(m["reply"]),
-                "escalate": model_llm(m["escalate"], timeout=60) if m["escalate"] != m["reply"] else None}
+        # These normally take a few seconds. One that stalls is dropped and asked again, so a customer
+        # isn't left waiting minutes for it.
+        return {"classify": model_llm(m["classify"], timeout=15), "reply": model_llm(m["reply"], timeout=20),
+                "escalate": model_llm(m["escalate"], timeout=30) if m["escalate"] != m["reply"] else None}
     return {"classify": llm, "reply": llm, "escalate": None}
 
 
@@ -870,26 +959,28 @@ def _rank(draft: dict) -> tuple:
 async def think(text: str, earlier: list[dict], *, sources: list[dict], kind: str, platform: str,
                 business_name: str, profile: Optional[dict], settings: dict, llms: dict,
                 voice_for: Callable[[str], Awaitable[tuple]], examples: Optional[list[dict]] = None,
-                at: Optional[datetime] = None) -> dict:
+                at: Optional[datetime] = None, notes: str = "", with_team: str = "", client: bool = False) -> dict:
     """Everything between a stored message and the send/hold decision. Production (suggest) and
     the quality check (evals) both call this, so the test measures what customers get."""
     names = settings.get("assistant_names") or []
     cls = await classify(text, earlier, llms["classify"], names, business_name)
+    # What Jane answers in; the label on the conversation stays the language they wrote.
+    speak = customer_language(cls["language"], text, earlier)
     brand_voice, shots = await voice_for(cls["intent"])
     situation = sit.situation_of(cls, text, sit.stage_of(earlier, at or now()))
-    compiled = voice.compile_voice(brand_voice, situation, kind, cls["language"], shots)
+    compiled = voice.compile_voice(brand_voice, situation, kind, speak, shots)
     try:
         style, banned = brand_style(profile, voice=compiled["voice_lines"])
     except Exception:                       # a half-filled Playbook must never stop a reply
         style, banned = "", []
 
     async def write(llm: Llm) -> dict:
-        return await draft_reply(text, earlier, sources, kind, platform, business_name, llm, cls["language"],
+        return await draft_reply(text, earlier, sources, kind, platform, business_name, llm, speak,
                                  style=style, banned=banned + compiled["banned"],
                                  language_rule=compiled["language_rule"], length_rule=compiled["length_rule"],
                                  situation_note=situation_section(compiled), assistant_names=names,
-                                 goal=(settings.get("goal") or "") if settings.get("goal_enabled", True) else "",
-                                 examples=examples)
+                                 goal=(settings.get("goal") or "") if settings.get("goal_enabled", True) and not client else "",
+                                 examples=examples, notes=notes, with_team=with_team, client=client)
 
     draft = await write(llms["reply"])
     # Before a customer is told "someone will get back to you", a stronger model gets one try.
@@ -908,10 +999,13 @@ async def think(text: str, earlier: list[dict], *, sources: list[dict], kind: st
     draft["language_review"] = bool(compiled["pidgin"] and brand_voice
                                     and brand_voice["language"]["pidgin_review"])
     return {"classification": cls, "situation": situation, "compiled": compiled, "draft": draft,
-            "brand_voice": brand_voice}
+            "brand_voice": brand_voice, "language": "pcm" if compiled["pidgin"] else "en"}
 
 
 # ── Orchestration ────────────────────────────────────────────────────────────
+
+NOT_DELIVERED = "Jane's reply couldn't be delivered"
+
 
 def target_text(result: dict) -> str:
     return ((result.get("target") or {}).get("text") or "")[:200]
@@ -923,10 +1017,22 @@ def priority_of(cls: dict) -> str:
     return "low" if cls["intent"] in ("spam", "praise", "engagement") else "normal"
 
 
+def oldest_first(rows: list[dict]) -> list[dict]:
+    """Messages in the order they came. WhatsApp times are whole seconds, so two messages sent in the
+    same second keep the order they were stored in."""
+    def key(r: dict):
+        at, _id = r.get("received_at"), r.get("_id")
+        if not isinstance(at, datetime):
+            at = getattr(_id, "generation_time", None) or now()
+        return _aware(at), str(_id)
+    return sorted(rows, key=key)
+
+
 async def _history(db, workspace_id: str, conversation_id: str) -> list[dict]:
     rows = await db[MESSAGES].find(
         {"workspace_id": workspace_id, "conversation_id": conversation_id}
-    ).sort("received_at", 1).to_list(200)
+    ).sort("received_at", -1).to_list(200)          # the newest: a long chat lost its latest messages
+    rows = oldest_first(rows)
     # Replies that were URI's draft sent unchanged, including ones sent before
     # messages carried the approved_draft flag.
     drafts = await db[CLASSIFICATIONS].find(
@@ -942,19 +1048,24 @@ async def _history(db, workspace_id: str, conversation_id: str) -> list[dict]:
 
     return [{"id": str(r["_id"]), "direction": r.get("direction"), "text": text_of(r),
              "actor_id": r.get("actor_id", ""),
+             "automatic": bool(r.get("automatic")),      # the WhatsApp app's own greeting or away message
              "approved_draft": bool(r.get("approved_draft"))
              or (r.get("text") or "").strip() in sent_drafts,
              "provider_message_id": r.get("provider_message_id"),
+             "raw_text": r.get("text") or "", "attachments": r.get("attachments") or [],
+             # Lines that only said "the team has this", so Jane doesn't say it again word for word.
+             "holding": bool(r.get("holding")) or (r.get("text") or "") in HOLDING_REPLIES.values(),
              "received_at": r.get("received_at")}
             for r in rows]
 
 
 async def gather(db, workspace_id: str, text: str, earlier: list[dict], *, conv: Optional[dict] = None,
                  conversation_id: str = "", message_id: str = "", with_orders: bool = False,
-                 llm: Llm = openai_json) -> dict:
+                 llm: Llm = openai_json, topics: str = "") -> dict:
     """What Jane knows for this message: settings, Brand Playbook, sources (conversation rules, FAQs,
     links, website, catalog, an order in progress) and the team's past replies. A real reply (suggest)
-    and a rule preview both use it, so a preview shows what a customer would get."""
+    and a rule preview both use it, so a preview shows what a customer would get.
+    topics: what the chat was about earlier, looked up too when the message points back at it."""
     settings = await load_settings(db, workspace_id)
     profile = await _brand_profile(db, workspace_id)
     if conv and conv.get("source_ad_id") and not (conv.get("source_ad_text") or "").strip():
@@ -962,6 +1073,10 @@ async def gather(db, workspace_id: str, text: str, earlier: list[dict], *, conv:
         conv = {**conv, "source_ad_text": await ad_context.resolve(db, workspace_id, conv)}
     sources = await knowledge_sources(db, workspace_id, settings) + ad_source(conv)
     query = " ".join([m["text"] for m in earlier[-2:] if m["direction"] == Direction.INBOUND.value] + [text])
+    if topics and memory.REFERS_BACK.search(text):
+        query = f"{query} {topics}"
+    else:
+        topics = ""
     try:        # the business's own website: refreshed weekly in the background, never awaited here
         from . import site_knowledge
         await site_knowledge.ensure_fresh(db, workspace_id, profile, settings)
@@ -970,7 +1085,8 @@ async def gather(db, workspace_id: str, text: str, earlier: list[dict], *, conv:
         print(f"[Inbox] website knowledge skipped for {conversation_id or 'preview'}: {e}", flush=True)
     try:        # live price and availability from the business's catalog, for the items this message is about
         from app.agents.catalog.ai_tools import catalog_sources
-        sources = sources + await catalog_sources(db, workspace_id, text, earlier, message_id=message_id)
+        sources = sources + await catalog_sources(db, workspace_id, f"{text} {topics}".strip(), earlier,
+                                                  message_id=message_id)
     except Exception as e:                      # the catalog must never stop a reply
         print(f"[Inbox] catalog lookup failed for {conversation_id or 'preview'}: {e}", flush=True)
     if with_orders and conv and conv.get("kind", "dm") == "dm":
@@ -1018,14 +1134,19 @@ async def suggest(db, workspace_id: str, conversation_id: str, llm: Llm = openai
     if not target or not target["text"].strip():
         return None
     earlier = history[:history.index(target)]
+    steps = roles(llm)
+    remembered = await memory.recall(db, conv, earlier, steps["classify"])
+    waiting = handover.open_handover(conv)
 
     ctx = await gather(db, workspace_id, target["text"], earlier, conv=conv, conversation_id=conversation_id,
-                       message_id=target["id"], with_orders=with_orders, llm=llm)
+                       message_id=target["id"], with_orders=with_orders, llm=llm,
+                       topics=memory.topics_named(remembered))
     settings, kind = ctx["settings"], ctx["kind"]
     thought = await think(target["text"], earlier, sources=ctx["sources"], kind=kind,
                           platform=conv.get("platform", "facebook"), business_name=ctx["business_name"],
-                          profile=ctx["profile"], settings=settings, llms=roles(llm), voice_for=ctx["voice_for"],
-                          examples=ctx["examples"])
+                          profile=ctx["profile"], settings=settings, llms=steps, voice_for=ctx["voice_for"],
+                          examples=ctx["examples"], notes=memory.as_text(remembered),
+                          with_team=(waiting or {}).get("summary", ""), client=labels.has(conv, labels.CLIENTS))
     cls, situation, compiled, draft, brand_voice = (thought["classification"], thought["situation"],
                                                     thought["compiled"], thought["draft"], thought["brand_voice"])
 
@@ -1063,7 +1184,10 @@ async def suggest(db, workspace_id: str, conversation_id: str, llm: Llm = openai
         } if draft["text"] else None,
     }})
     return {"suggestion_id": suggestion_id, "conv": conv, "history": history,
-            "target": target, "classification": cls, "draft": draft, "situation": situation}
+            "target": target, "classification": cls, "draft": draft, "situation": situation,
+            "earlier": earlier, "notes": memory.as_text(remembered), "language": thought["language"],
+            "business_name": ctx["business_name"], "banned": compiled["banned"],
+            "order_confirmed": any(s.get("event") == "order_confirmed" for s in ctx["sources"])}
 
 
 def _aware(at: Optional[datetime]) -> Optional[datetime]:
@@ -1078,13 +1202,32 @@ def _handoff_since(conv: Optional[dict], at: datetime) -> datetime:
     return max(since, resumed) if resumed else since
 
 
+def _looks_automatic(history: list[dict], at: datetime) -> bool:
+    """Does the other side write like a bot? Either it answers faster than anyone could read, or it
+    keeps sending the same long message. A person saying "Yes" twice is neither."""
+    hour = [m for m in history if (_aware(m.get("received_at")) or at) > at - timedelta(hours=1)]
+    gaps, said = [], []
+    for before, m in zip(hour, hour[1:]):
+        if m["direction"] == Direction.INBOUND.value and before["direction"] == Direction.OUTBOUND.value \
+                and before.get("received_at") and m.get("received_at"):
+            gaps.append((_aware(m["received_at"]) - _aware(before["received_at"])).total_seconds())
+    for m in hour:
+        if m["direction"] == Direction.INBOUND.value:
+            said.append(re.sub(r"\W+", " ", (m["text"] or "").lower()).strip())
+    quick = sorted(gaps[-8:])
+    long_ones = [t for t in said[-8:] if len(t) > 25]
+    return (len(quick) >= 6 and quick[len(quick) // 2] < 4) or (len(long_ones) >= 6 and len(set(long_ones)) <= 2)
+
+
 def _activity(history: list[dict], at: datetime, conv: Optional[dict] = None) -> tuple[int, bool]:
     outbound = [m for m in history if m["direction"] == Direction.OUTBOUND.value]
     auto_sent = sum(1 for m in outbound if m["actor_id"] == AGENT_ACTOR
                     and (_aware(m.get("received_at")) or at) > at - timedelta(hours=1))
+    if MAX_AUTO_REPLIES_PER_HOUR <= auto_sent < MAX_IN_ANY_HOUR and not _looks_automatic(history, at):
+        auto_sent = MAX_AUTO_REPLIES_PER_HOUR - 1
     # Sending URI's draft unchanged is approving it, not taking the conversation over.
     human_replied = any(
-        m["actor_id"] != AGENT_ACTOR and not m.get("approved_draft")
+        m["actor_id"] != AGENT_ACTOR and not m.get("approved_draft") and not m.get("automatic")
         and (_aware(m.get("received_at")) or at) > _handoff_since(conv, at)
         for m in outbound)
     return auto_sent, human_replied
@@ -1097,43 +1240,35 @@ def verdict(settings: dict, conv: dict, history: list[dict], cls: dict, draft: d
     return decide_auto_reply(settings, conv, cls, draft, *_activity(history, at, conv), at)
 
 
-# A message the agent can't answer still gets a reply: silence reads as being
-# ignored. The holding line states no facts, so it is safe whatever was asked.
-HOLDING_REPLIES = {
-    "human": "Sure, I've asked a member of our team to pick this up. They'll reply to you here shortly.",
-    "problem": "I'm sorry about this. I've passed it to our team and someone will reply to you here shortly.",
-    "question": "Good question! I'm checking with our team and someone will get back to you here shortly.",
-}
+# A message the agent can't answer still gets a reply: silence reads as being ignored. The line is
+# written for what they asked (handover.compose); these are what goes out when that can't be used.
+HOLDING_REPLIES = handover.FIXED
 
 
-HOLD_AGAIN_AFTER = timedelta(hours=12)
+def holding_kind(cls: dict, situation: str) -> str:
+    if cls.get("wants_human"):
+        return "human"
+    if situation in ("complaint", "delivery_issue", "refund", "safety", "abuse") \
+            or cls.get("intent") == "complaint":
+        return "problem"
+    return "question"
 
 
 def holding_reply(cls: dict, situation: str) -> str:
-    if cls.get("wants_human"):
-        return HOLDING_REPLIES["human"]
-    if situation in ("complaint", "delivery_issue", "refund", "safety", "abuse") \
-            or cls.get("intent") == "complaint":
-        return HOLDING_REPLIES["problem"]
-    return HOLDING_REPLIES["question"]
+    return HOLDING_REPLIES[holding_kind(cls, situation)]
 
 
 def should_hold(settings: dict, conv: dict, history: list[dict],
                 at: Optional[datetime] = None) -> bool:
-    """A held reply gets a holding line when nothing but the message itself stopped
-    it. Not twice in a row: a customer still waiting on the last "someone will get
-    back to you" doesn't need another. After HOLD_AGAIN_AFTER, though, it's a new
-    wait — a question two days later deserves its own acknowledgement."""
+    """A held reply gets a line to the customer when nothing but the message itself stopped it,
+    every time they write: going quiet after "someone will get back to you" reads as being ignored.
+    MAX_HOLDING_PER_HOUR only stops a loop."""
     at = at or now()
     if gate(settings, conv, *_activity(history, at, conv), at):
         return False
-    outbound = [m for m in history if m["direction"] == Direction.OUTBOUND.value]
-    if not outbound:
-        return True
-    last = outbound[-1]
-    if last["actor_id"] != AGENT_ACTOR or (last.get("text") or "") not in HOLDING_REPLIES.values():
-        return True
-    return (_aware(last.get("received_at")) or at) <= at - HOLD_AGAIN_AFTER
+    lately = [m for m in history if m["direction"] == Direction.OUTBOUND.value and m.get("holding")
+              and (_aware(m.get("received_at")) or at) > at - timedelta(hours=1)]
+    return len(lately) < handover.MAX_HOLDING_PER_HOUR
 
 
 async def explain(db, workspace_id: str, result: dict) -> str:
@@ -1150,8 +1285,49 @@ async def explain(db, workspace_id: str, result: dict) -> str:
 
 async def process_inbound(db, workspace_id: str, conversation_id: str, message_id: str,
                           llm: Llm = openai_json, transport=None) -> dict:
-    """After a message is stored: label it, draft a reply, and auto-send if allowed."""
+    """After a message is stored: label it, draft a reply, and auto-send if allowed. The message says
+    how far this got, so one cut off by an error or a restart is picked up (pick_up_missed)."""
+    async def mark(state: str) -> None:
+        if ObjectId.is_valid(message_id):
+            await db[MESSAGES].update_one({"_id": ObjectId(message_id), "workspace_id": workspace_id},
+                                          {"$set": {"reply_state": state}})
+    await mark("working")
+    try:
+        out = await _answer(db, workspace_id, conversation_id, message_id, llm, transport)
+    except Exception:
+        await mark("failed")
+        raise
+    await mark("done")
+    return out
+
+
+async def _stay_out(db, workspace_id: str, conv: dict, message_id: str, settings: dict, why: dict) -> dict:
+    """Jane leaves this chat to people (labels.py). Nothing is read by a model or sent. The team is told
+    about a labelled client, because nobody else will answer; a private chat stays private."""
+    out = {"status": "left_to_people", "reason": why["text"], "code": why["code"]}
+    if why["code"] != "label" or not settings["auto_reply_enabled"]:
+        return out
+    rows = await _history(db, workspace_id, str(conv["_id"]))
+    target = next((m for m in rows if m["id"] == message_id), None)
+    if not target or _activity(rows, now(), conv)[1]:
+        return out                              # a person is already in this chat
+    reason = f"Labelled {why['label']}, so Jane leaves it to you"
+    await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {"needs_human": True, "handoff_reason": reason}})
+    name = await _customer_name(db, conv)
+    note = {"title": f"{name} sent you a message", "next_step": "Open the chat and reply to them.", "new": False,
+            "summary": f"They're labelled {why['label']}, so Jane left this one for you."}
+    await _tell_team(db, workspace_id, conv, target, note, reason, "", settings)
+    return out
+
+
+async def _answer(db, workspace_id: str, conversation_id: str, message_id: str, llm: Llm, transport) -> dict:
     settings = await load_settings(db, workspace_id)
+    # First of all: is this a chat Jane may speak in? Labels beat rules, instructions and fixed messages.
+    if ObjectId.is_valid(conversation_id):
+        chat = await db[CONVERSATIONS].find_one({"_id": ObjectId(conversation_id), "workspace_id": workspace_id})
+        why = await labels.quiet(db, workspace_id, chat)
+        if why:
+            return await _stay_out(db, workspace_id, chat, message_id, settings, why)
     try:
         from . import rules
         handled = await rules.run_rules(db, workspace_id, conversation_id, message_id, llm, transport)
@@ -1173,6 +1349,8 @@ async def process_inbound(db, workspace_id: str, conversation_id: str, message_i
                 await db[CONVERSATIONS].update_one({"_id": conv0["_id"]}, {"$set": {
                     "needs_human": True, "handoff_reason": pre.reason, "ai_blocked": pre.code}})
                 await _notify_onebox_blocked(db, workspace_id, conv0, pre)
+                if pre.code == "message_cap":
+                    await _to_a_person(db, workspace_id, conv0, message_id, settings, pre.reason, transport)
                 return {"status": "blocked", "reason": pre.reason, "code": pre.code}
     if ObjectId.is_valid(conversation_id):
         # Past the gate: a block from an earlier message (say, before a plan was bought) no
@@ -1273,7 +1451,7 @@ async def _record_grounding(db, workspace_id: str, record: dict, draft: dict) ->
 async def _notify_onebox_blocked(db, workspace_id: str, conv: dict, decision) -> None:
     """Tell the owner the AI has stopped on a customer, once per conversation."""
     if decision.code == "message_cap":
-        return                      # a long chat is the conversation's business, not an alert
+        return                      # a long chat is told as a customer waiting (_to_a_person)
     user_id = await _owner_of(db, workspace_id)
     if not user_id:
         return
@@ -1290,6 +1468,85 @@ async def _notify_onebox_blocked(db, workspace_id: str, conv: dict, decision) ->
         print(f"[Onebox] couldn't alert {workspace_id}: {e}", flush=True)
 
 
+async def _to_a_person(db, workspace_id: str, conv: dict, message_id: str, settings: dict, reason: str,
+                       transport=None) -> None:
+    """Jane can't reply here (the chat is past its limit, or the AI failed): the customer and the owner
+    both hear that a person takes it from here, instead of neither being told. No model is called."""
+    from .accounts import account_for
+    from .meta_transport import meta_transport
+    from .send import send_reply
+    if conv.get("assignee_id"):
+        return
+    waiting = handover.open_handover(conv)
+    rows = await _history(db, workspace_id, str(conv["_id"]))
+    target = next((m for m in rows if m["id"] == message_id), None)
+    if not target:
+        return
+    line = ""
+    if not waiting and not _activity(rows, now(), conv)[1]:
+        line = HOLDING_REPLIES["human"]
+        try:
+            record = await send_reply(db, workspace_id, str(conv["_id"]), line, idempotency_key=f"hold:{message_id}",
+                                      actor_id=AGENT_ACTOR, transport=transport or meta_transport,
+                                      account=await account_for(db, conv) or {})
+            line = line if record.get("delivery") == "accepted" else ""
+        except SendRefused:
+            line = ""
+    name = await _customer_name(db, conv)
+    await _tell_team(db, workspace_id, conv, target, {**handover.fallback_alert(name, reason), "new": False},
+                     reason, line, settings, quiet=True)
+
+
+async def _customer_name(db, conv: dict) -> str:
+    name = conv.get("display_name") or ""
+    if not name and ObjectId.is_valid(conv.get("contact_identity_id", "")):
+        ident = await db[IDENTITIES].find_one({"_id": ObjectId(conv["contact_identity_id"])}, {"display_name": 1})
+        name = (ident or {}).get("display_name") or ""
+    return handover.who(conv, name)
+
+
+async def _hand_over(db, workspace_id: str, result: dict, reason: str, said: str = "") -> dict:
+    """The words for the customer and the team, for this message (handover.compose)."""
+    conv, cls, target = result["conv"], result["classification"], result["target"]
+    return await handover.compose(
+        model_llm(models()["reply"], timeout=20) if result.get("llm") is None else result["llm"],
+        name=await _customer_name(db, conv), text=target["text"], raw_text=target.get("raw_text", ""),
+        attachments=target.get("attachments"), history=result.get("earlier") or [], notes=result.get("notes", ""),
+        reason=reason, business=result.get("business_name", ""), language=result.get("language", "en"),
+        kind=holding_kind(cls, result.get("situation", "")), earlier=handover.open_handover(conv), said=said,
+        banned=result.get("banned"))
+
+
+async def _tell_team(db, workspace_id: str, conv: dict, target: dict, note: dict, reason: str, told: str,
+                     settings: dict, quiet: bool = False) -> None:
+    """Keep the hand-over on the conversation and alert the business when there is something to say.
+    quiet: a person is already in this chat."""
+    earlier = handover.open_handover(conv)
+    alert = handover.should_alert(earlier, note.get("new", False), quiet)
+    fresh = not earlier or note.get("new")
+    summary = note["summary"] if fresh else earlier.get("summary", "")
+    if earlier and fresh and earlier.get("summary") and note["summary"] not in earlier["summary"]:
+        summary = f"{earlier['summary']} {note['summary']}"[-900:]
+    await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {"handover": {
+        "summary": summary, "reason": reason, "told": told or (earlier or {}).get("told", ""),
+        "at": (earlier or {}).get("at") or now(),
+        "alerted_at": now() if alert else (earlier or {}).get("alerted_at")}}})
+    if alert:
+        await notify_needs_reply(db, workspace_id, conv, note["title"],
+                                 handover.alert_text(note, raw_text=target.get("raw_text", target.get("text", "")),
+                                                     attachments=target.get("attachments"), told=told),
+                                 settings["alert_emails"])
+
+
+async def _someone_answered(db, workspace_id: str, conversation_id: str, history: list[dict]) -> bool:
+    """Did a person reply while Jane was writing?"""
+    seen = {m["id"] for m in history}
+    rows = await db[MESSAGES].find({"workspace_id": workspace_id, "conversation_id": conversation_id,
+                                    "direction": Direction.OUTBOUND.value}).sort("received_at", -1).to_list(5)
+    return any(str(r["_id"]) not in seen and r.get("actor_id") not in (AGENT_ACTOR, "", None)
+               and not r.get("automatic") for r in rows)
+
+
 async def _process_inbound(db, workspace_id: str, conversation_id: str, message_id: str,
                            llm: Llm, transport, settings: dict) -> dict:
     result = await suggest(db, workspace_id, conversation_id, llm, message_id, with_orders=True)
@@ -1298,7 +1555,8 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
     conv, history, cls, draft = (result["conv"], result["history"],
                                  result["classification"], result["draft"])
     # Someone ready to buy or book is a lead: it shows in Audience and the Ad leads view.
-    if cls["intent"] in ("purchase", "booking") and not conv.get("lead_stage"):
+    # A client who buys again is not a new lead.
+    if cls["intent"] in ("purchase", "booking") and not conv.get("lead_stage") and not labels.has(conv, labels.CLIENTS):
         await db[CONVERSATIONS].update_one({"_id": conv["_id"], "lead_stage": {"$in": [None, ""]}},
                                            {"$set": {"lead_stage": "new", "lead_interest": target_text(result)}})
 
@@ -1308,7 +1566,21 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
     if inbound and inbound[-1]["id"] != result["target"]["id"]:
         return {"status": "superseded"}
 
+    # Jane takes a few seconds to write. If the owner labelled the chat or answered it meanwhile,
+    # what she wrote stays unsent.
+    fresh = await db[CONVERSATIONS].find_one({"_id": conv["_id"]}) or conv
+    why = await labels.quiet(db, workspace_id, fresh)
+    if why:
+        return await _stay_out(db, workspace_id, fresh, result["target"]["id"], settings, why)
+    if await _someone_answered(db, workspace_id, conversation_id, history):
+        return {"status": "answered_by_person"}
+
+    result["llm"] = roles(llm)["reply"]
     send, reason = verdict(settings, conv, history, cls, draft)
+
+    if cls["intent"] == "spam" and settings["auto_reply_enabled"] and not (set(cls["exclusions"]) & _SERIOUS):
+        # Nobody is waiting for an answer to junk: it stays in the inbox, labelled, and that is all.
+        return {"status": "spam", "reason": reason}
 
     from .meta_transport import meta_transport
     from .send import send_reply
@@ -1322,8 +1594,12 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
             "handoff_reason": reason if settings["auto_reply_enabled"] else "",
         }})
         held = False
-        if settings["auto_reply_enabled"] and should_hold(settings, conv, history):
-            line = holding_reply(cls, result.get("situation", ""))
+        if not settings["auto_reply_enabled"]:
+            return {"status": "drafted", "reason": reason}
+        hold = should_hold(settings, conv, history)
+        note = await _hand_over(db, workspace_id, result, reason)
+        line = note["customer_line"]
+        if hold:
             try:
                 record = await send_reply(
                     db, workspace_id, conversation_id, line,
@@ -1332,15 +1608,17 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
                     account=account or {})
                 held = record.get("delivery") == "accepted"
                 if held:
+                    await db[MESSAGES].update_one(
+                        {"workspace_id": workspace_id, "provider_message_id": record.get("provider_message_id", "")},
+                        {"$set": {"holding": True}})
                     # A customer-visible AI line: it counts toward the message cap, but
                     # it answers nothing, so it is not what bills the conversation.
                     await onebox.record_outbound(db, workspace_id, conv, record.get("provider_message_id", ""),
                                                  AGENT_ACTOR)
             except SendRefused:
                 pass
-        if settings["auto_reply_enabled"]:
-            await notify_needs_reply(db, workspace_id, conv, result["target"]["text"], reason, held,
-                                     settings["alert_emails"])
+        await _tell_team(db, workspace_id, conv, result["target"], note, reason, line if held else "", settings,
+                         quiet=not hold)
         return {"status": "held" if held else "drafted", "reason": reason}
 
     decision = await onebox.authorize(db, workspace_id, conv, reserve=True)
@@ -1382,18 +1660,35 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
         {"_id": ObjectId(result["suggestion_id"])},
         {"$set": {"outcome": {"type": "auto_sent", "delivery": record.get("delivery"),
                               "at": now()}}})
-    follow_up = accepted and draft["unanswered"]
+    # Something for a person even though Jane answered: a fact to confirm, an order to take payment for.
+    confirmed = accepted and bool(result.get("order_confirmed"))
+    follow_up = accepted and (draft["unanswered"] or confirmed)
+    # Answering "hello" doesn't settle what the team still has.
+    waiting = handover.open_handover(conv)
     await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {
-        "needs_human": (not accepted) or follow_up,
-        "handoff_reason": ("Jane answered what she could and said the team will confirm the rest"
-                           if follow_up else "") if accepted else
+        "needs_human": (not accepted) or bool(follow_up) or bool(waiting),
+        "handoff_reason": ("Customer confirmed an order: send the payment details" if confirmed else
+                           "Jane answered what she could and said the team will confirm the rest"
+                           if follow_up else (waiting or {}).get("reason", "")) if accepted else
         f"Auto-reply didn't go through: {record.get('failure_reason') or record.get('delivery')}",
         **({"ai_suggestion": None, "last_auto_reply_at": now()} if accepted else {}),
     }})
-    if follow_up:
-        await notify_needs_reply(db, workspace_id, conv, result["target"]["text"],
-                                 "Jane answered what she could; a person should confirm the rest", False,
-                                 settings["alert_emails"])
+    if not accepted:
+        name = await _customer_name(db, conv)
+        why = f"{NOT_DELIVERED}: {record.get('failure_reason') or record.get('delivery')}"
+        await _tell_team(db, workspace_id, conv, result["target"], {**handover.fallback_alert(name, why), "new": False},
+                         why, "", settings)
+    elif follow_up:
+        reason = ("Customer confirmed an order and needs the payment details" if confirmed else
+                  "Jane answered what she could; a person should confirm the rest")
+        note = await _hand_over(db, workspace_id, result, reason, said=draft["text"])
+        await _tell_team(db, workspace_id, conv, result["target"], note, reason, draft["text"], settings)
+    elif accepted and waiting and handover.should_alert(waiting, False, False):
+        # They are still writing and nobody has picked it up.
+        name = await _customer_name(db, conv)
+        note = {"title": f"{name} is still waiting for your reply", "summary": waiting.get("summary", ""),
+                "next_step": "Open the chat and reply to them.", "new": False}
+        await _tell_team(db, workspace_id, conv, result["target"], note, waiting.get("reason", ""), draft["text"], settings)
     return {"status": "auto_sent" if accepted else "auto_failed",
             "delivery": record.get("delivery")}
 
@@ -1429,48 +1724,79 @@ async def _owner_of(db, workspace_id: str) -> str:
     return (brand or {}).get("owner_user_id", "")
 
 
-async def notify_needs_reply(db, workspace_id: str, conv: dict, text: str, reason: str,
-                             held: bool, also_email: Optional[list[str]] = None) -> None:
-    """Tell the business a customer is waiting on a person: once per wait, so a
-    customer sending five messages in a row is one alert, not five."""
-    from app.services import brand_notifier
+async def notify_needs_reply(db, workspace_id: str, conv: dict, title: str, message: str,
+                             also_email: Optional[list[str]] = None) -> None:
+    """Tell the business a customer is waiting on a person. When to tell them, and that it isn't
+    the same news twice, is decided before this (handover.should_alert)."""
+    from app.core.config import settings as app_settings
+    from app.services import brand_notifier, notification_channels
 
     user_id = await _owner_of(db, workspace_id)
     if not user_id:
         return
-    who = conv.get("display_name") or ""
-    if not who and ObjectId.is_valid(conv.get("contact_identity_id", "")):
-        ident = await db[IDENTITIES].find_one(
-            {"_id": ObjectId(conv["contact_identity_id"])}, {"display_name": 1})
-        who = (ident or {}).get("display_name") or ""
-    who = who or "A customer"
-    told = " Jane told them someone will reply shortly." if held else ""
-    from app.core.config import settings as app_settings
-    from app.services import notification_channels
-
     base = (app_settings.WEB_APP_URL or "https://www.urisocial.com").strip("'\"").rstrip("/")
-    link = f"{base}/workspace/?tab=messages"
-    title = f"{who} is waiting for a reply"
-    message = f'"{text[:200]}" — {reason}.{told}'
+    link = f"{base}/workspace/?tab=messages&conversation={conv['_id']}"
     try:
         result = await brand_notifier.notify(
-            db, user_id, workspace_id, "inbox_needs_reply", title=title, message=message,
-            link=link,
-            metadata={"conversation_id": str(conv["_id"])},
-            # One alert per wait: a fresh holding reply starts a new one, while
-            # follow-ups from a customer already waiting stay quiet for an hour.
-            dedupe_key=str(conv["_id"]), dedupe_hours=0 if held else 1)
+            db, user_id, workspace_id, "inbox_needs_reply", title=title, message=message, link=link,
+            metadata={"conversation_id": str(conv["_id"])}, dedupe_key=str(conv["_id"]),
+            link_label="Open this chat")
         if "skipped" in result:
             return
         owner = ((await db["users"].find_one({"userId": user_id}, {"email": 1})) or {}).get("email", "")
         for address in also_email or []:
             if address != (owner or "").lower():
-                ok, error = await notification_channels.send_email(
-                    address, title, message, link)
+                ok, error = await notification_channels.send_email(address, title, message, link, "Open this chat")
                 if not ok:
                     print(f"[Inbox] alert email to {address} failed: {error}", flush=True)
     except Exception as e:  # an alert failing must never cost the customer's message
         print(f"[Inbox] needs-reply alert failed for {workspace_id}: {e}", flush=True)
+
+
+# ── Messages a restart cut off ───────────────────────────────────────────────
+
+MISSED_AFTER = timedelta(minutes=4)
+MISSED_WITHIN = timedelta(hours=2)
+COULD_NOT_ANSWER = "Jane couldn't reply because of a technical problem"
+
+
+async def pick_up_missed(db, at: Optional[datetime] = None, transport=None, llm: Llm = openai_json) -> int:
+    """Answer customers whose message was stored but never looked at: a release or a crash stops the
+    work between the two. Each message is picked up once, and the reply's own key keeps it single."""
+    at = at or now()
+    rows = await db[CONVERSATIONS].find(
+        {"last_activity_at": {"$gte": at - MISSED_WITHIN, "$lte": at - MISSED_AFTER}}).sort(
+        "last_activity_at", -1).to_list(200)
+    done = 0
+    for conv in rows:
+        cid, ws = str(conv["_id"]), conv["workspace_id"]
+        last = await db[MESSAGES].find({"workspace_id": ws, "conversation_id": cid}) \
+            .sort("received_at", -1).limit(1).to_list(1)
+        m = last[0] if last else None
+        seen = _aware((m or {}).get("received_at"))
+        if not m or m.get("direction") != Direction.INBOUND.value or m.get("picked_up") or conv.get("ai_blocked") \
+                or not seen or not at - MISSED_WITHIN <= seen <= at - MISSED_AFTER:
+            continue
+        state = m.get("reply_state")
+        if state == "done" or (not state and await db[CLASSIFICATIONS].find_one(
+                {"workspace_id": ws, "message_id": str(m["_id"])})):
+            continue
+        settings = await load_settings(db, ws)
+        if not settings["auto_reply_enabled"]:
+            continue
+        claimed = await db[MESSAGES].update_one({"_id": m["_id"], "picked_up": {"$ne": True}}, {"$set": {"picked_up": True}})
+        if not claimed.modified_count:
+            continue
+        try:
+            await process_inbound(db, ws, cid, str(m["_id"]), llm, transport)
+            done += 1
+        except Exception as e:
+            print(f"[Inbox] couldn't pick up {m['_id']}: {type(e).__name__}: {str(e)[:160]}", flush=True)
+            # Twice is enough: a person hears about it, and so does the customer.
+            await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {
+                "needs_human": True, "handoff_reason": COULD_NOT_ANSWER}})
+            await _to_a_person(db, ws, conv, str(m["_id"]), settings, COULD_NOT_ANSWER, transport)
+    return done
 
 
 async def record_correction(db, workspace_id: str, conversation_id: str, intent: str,
@@ -1531,7 +1857,7 @@ async def record_outcome(db, workspace_id: str, conversation_id: str,
                         # What the team actually said: Jane's examples for similar messages.
                         "sent_text": sent_text.strip()[:1000]}}})
     await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {
-        "ai_suggestion": None, "needs_human": False, "handoff_reason": ""}})
+        "ai_suggestion": None, "needs_human": False, "handoff_reason": "", "handover": None}})
     return kind
 
 
@@ -1560,5 +1886,5 @@ async def hand_back(db, workspace_id: str, conversation_id: str, actor_id: str) 
     res = await db[CONVERSATIONS].update_one(
         {"_id": ObjectId(conversation_id), "workspace_id": workspace_id},
         {"$set": {"agent_resumed_at": now(), "assignee_id": "", "agent_resumed_by": actor_id,
-                  "needs_human": False, "handoff_reason": ""}})
+                  "needs_human": False, "handoff_reason": "", "handover": None}})
     return res.matched_count > 0

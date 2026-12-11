@@ -309,3 +309,13 @@ def test_the_owners_website_link_wins_over_the_playbook():
     profile = {"website": "www.urisocial.com"}
     assert site_knowledge.website_of(profile) == "www.urisocial.com"
     assert site_knowledge.website_of(profile, {"links": {"website": "https://urisocial.com"}}) == "https://urisocial.com"
+
+
+def test_a_price_question_that_names_nothing_still_finds_the_price_list():
+    pages = [{"title": t, "url": "u", "text": x} for t, x in (
+        ("About our service", "Know about our service. Our service helps you. Fund ads from ₦5,000 for the service."),
+        ("Service FAQ", "What is the service? The service posts for you. A ₦5,000 budget runs the service ads."),
+        ("How the service works", "To know about the service, sign up. Service ads start at ₦5,000."),
+        ("Plans", "Starter ₦30,000 monthly. Growth ₦45,000 monthly. Pro ₦75,000 monthly."))]
+    top = site_knowledge.rank(pages, "I want to know about your service How much is it?")
+    assert len(top) == 3 and any(p["title"] == "Plans" for p in top)

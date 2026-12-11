@@ -26,11 +26,11 @@ def request_args(model: str, max_output: int, temperature: float = 0.2,
 
 async def chat_json(model: str, system: str, user: str, *, max_output: int = 600, temperature: float = 0.2,
                     reasoning_effort: Optional[str] = "low", timeout: float = 45, api_key: Optional[str] = None,
-                    usage_sink: Optional[list] = None) -> dict:
+                    usage_sink: Optional[list] = None, retries: int = 2) -> dict:
     import openai
     from app.core.config import settings
 
-    client = openai.AsyncOpenAI(api_key=api_key or settings.jane_ads_openai_key)
+    client = openai.AsyncOpenAI(api_key=api_key or settings.jane_ads_openai_key, max_retries=retries)
     kwargs = request_args(model, max_output, temperature, reasoning_effort)
     try:
         resp = await client.chat.completions.create(

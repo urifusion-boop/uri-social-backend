@@ -230,6 +230,11 @@ async def connect(db, workspace_id: str, *, token: str, waba_id: str, phone_numb
     }
     if pin:
         row["registration_pin"] = pin
+    if coexistence:
+        # Who the owner already knows, so Jane can leave them alone. Meta allows asking once, within a
+        # day of connecting.
+        from . import phone_app
+        row["phone_sync"] = await phone_app.ask_for_contacts(phone_number_id, token)
     await db[CHANNEL_ACCOUNTS].update_one(
         {"workspace_id": workspace_id, "platform": Platform.WHATSAPP.value,
          "external_account_id": phone_number_id},

@@ -28,14 +28,18 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.dependencies import get_active_brand_context, get_db_dependency
 
+from . import labels
 from .entities import AUDIT, CONVERSATIONS, IDENTITIES, Status, now
 
 router = APIRouter(prefix="/inbox", tags=["Unified Inbox — desk"])
 
-PREFS = "inbox_desk_prefs"
+PREFS = labels.PREFS
 
 LEAD_STAGES = ("", "new", "qualified", "won", "lost")
-MAX_TAGS = 20
+MAX_TAGS = 30
+# The inbox column a person moved a chat to. Empty means "where Uri would put it"; Completed is the
+# conversation's own status, so a finished chat and a resolved one can never disagree.
+QUEUES = ("", "unassigned", "sales", "support", "complaints", "ad")
 MAX_TAG_LEN = 40
 MAX_NOTE_LEN = 2000
 MAX_NOTES = 200
@@ -46,7 +50,8 @@ MAX_BUTTONS = 3
 # website) — DMs carry text, so it goes out as a tap-able "Label: address" line under the
 # reply. The kind only picks the icon the team sees.
 BUTTON_KINDS = ("link", "book", "buy", "learn_more")
-DEFAULT_TAG_PRESETS = ["VIP", "Repeat customer", "Refund", "Spam review", "Urgent"]
+DEFAULT_TAG_PRESETS = [*labels.NEW_DEFAULTS, "VIP", "Repeat customer", "Refund", "Spam review", "Urgent"]
+PRESETS_VERSION = 1            # brands that saved their own list before 11 Dec 2026 get the two new labels once
 DEFAULT_CATEGORIES = ["Greetings", "Pricing", "Delivery", "Ads & promos", "Support"]
 
 
@@ -85,6 +90,7 @@ def desk_view(conv: dict) -> dict:
         "assignee_id": conv.get("assignee_id", ""),
         "starred": bool(conv.get("starred")),
         "tags": conv.get("tags") or [],
+        "queue": conv.get("queue") or "",
         "lead_stage": conv.get("lead_stage", ""),
         "lead_value": conv.get("lead_value"),
         "lead_interest": conv.get("lead_interest", ""),
@@ -106,7 +112,7 @@ async def update_desk(
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
     brand_ctx: dict = Depends(get_active_brand_context),
 ) -> dict:
-    """Change any of: status, assignee_id, starred, tags, lead_stage, lead_value,
+    """Change any of: status, queue, assignee_id, starred, tags, lead_stage, lead_value,
     lead_interest. Only the keys sent are changed."""
     ws = _workspace(brand_ctx)
     conv = await _conversation(db, ws, conversation_id)
@@ -117,7 +123,13 @@ async def update_desk(
             raise HTTPException(status_code=400, detail="Unknown status.")
         changes["status"] = status
         if status == Status.RESOLVED.value:
+            changes["handover"] = None          # settled: the next message starts afresh
             changes["resolved_at"] = now()
+    if "queue" in body:
+        queue = str(body["queue"] or "")
+        if queue not in QUEUES:
+            raise HTTPException(status_code=400, detail="Unknown inbox column.")
+        changes["queue"] = queue
     if "assignee_id" in body:
         assignee = str(body["assignee_id"] or "")
         if assignee and assignee not in {m["user_id"] for m in await _team(db, brand_ctx)}:
@@ -127,6 +139,9 @@ async def update_desk(
         changes["starred"] = bool(body["starred"])
     if "tags" in body:
         changes["tags"] = _clean_tags(body["tags"])
+        if labels.has(changes, labels.PERSONAL) and not labels.has(conv, labels.PERSONAL):
+            # A private chat isn't waiting on the team, and Jane's draft has no place in it.
+            changes.update(needs_human=False, handoff_reason="", handover=None, ai_suggestion=None)
     if "lead_stage" in body:
         stage = str(body["lead_stage"] or "")
         if stage not in LEAD_STAGES:
@@ -251,10 +266,15 @@ def _clean_replies(replies: Any, categories: list[str]) -> list[dict]:
 
 async def _prefs(db, ws: str) -> dict:
     doc = await db[PREFS].find_one({"workspace_id": ws}) or {}
+    presets = doc.get("tag_presets")
+    if presets is not None and doc.get("presets_version") != PRESETS_VERSION:
+        presets = [n for n in labels.NEW_DEFAULTS if not any(labels.same(n, p) for p in presets)] + presets
     return {
+        "label_rules": labels.clean_rules(doc.get("label_rules")),
+        "jane_replies_to": doc.get("jane_replies_to") if doc.get("jane_replies_to") in labels.AUDIENCES else labels.EVERYONE,
         "quick_replies": doc.get("quick_replies") or [],
         "categories": doc.get("categories") or list(DEFAULT_CATEGORIES),
-        "tag_presets": doc.get("tag_presets") if doc.get("tag_presets") is not None else list(DEFAULT_TAG_PRESETS),
+        "tag_presets": presets if presets is not None else list(DEFAULT_TAG_PRESETS),
     }
 
 
@@ -272,7 +292,7 @@ async def put_prefs(
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
     brand_ctx: dict = Depends(get_active_brand_context),
 ) -> dict:
-    """Replace any of quick_replies, categories, tag_presets (keys not sent are kept)."""
+    """Replace any of quick_replies, categories, tag_presets, label_rules, jane_replies_to (keys not sent are kept)."""
     ws = _workspace(brand_ctx)
     current = await _prefs(db, ws)
     changes: dict[str, Any] = {}
@@ -294,10 +314,61 @@ async def put_prefs(
                                     for r in current["quick_replies"]]
     if "tag_presets" in body:
         changes["tag_presets"] = _clean_tags(body["tag_presets"])
+        changes["presets_version"] = PRESETS_VERSION
+    if "label_rules" in body:
+        changes["label_rules"] = labels.clean_rules(body["label_rules"])
+    if "jane_replies_to" in body:
+        if body["jane_replies_to"] not in labels.AUDIENCES:
+            raise HTTPException(status_code=400, detail="Choose who Jane replies to.")
+        changes["jane_replies_to"] = body["jane_replies_to"]
     if changes:
         await db[PREFS].update_one({"workspace_id": ws},
                                    {"$set": {**changes, "workspace_id": ws, "updated_at": now()}}, upsert=True)
     return {**current, **changes}
+
+
+@router.get("/desk/people")
+async def get_people(
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """People labelled by number, and how many contacts the business's phone has shared."""
+    ws = _workspace(brand_ctx)
+    return {"people": await labels.list_people(db, ws),
+            "phone_contacts": await db[labels.PEOPLE].count_documents(
+                {"workspace_id": ws, "$or": [{"saved": True}, {"chatted": True}]})}
+
+
+@router.post("/desk/people")
+async def add_people(
+    people: str = Body(..., embed=True),
+    label: str = Body(..., embed=True),
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """Label people by WhatsApp number before they write: one per line, a name is optional."""
+    ws = _workspace(brand_ctx)
+    tag = (_clean_tags([label]) or [""])[0]
+    found = labels.read_people(people)
+    if not tag:
+        raise HTTPException(status_code=400, detail="Choose a label.")
+    if not found:
+        raise HTTPException(status_code=400, detail="Add at least one full phone number, e.g. 0803 123 4567.")
+    added = await labels.add_people(db, ws, found, tag)
+    await _audit(db, ws, brand_ctx.get("user_id", ""), "inbox.people", "", {"added": added, "label": tag})
+    return {"added": added, "people": await labels.list_people(db, ws)}
+
+
+@router.delete("/desk/people/{number}")
+async def delete_person(
+    number: str,
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    ws = _workspace(brand_ctx)
+    if not await labels.remove_person(db, ws, number):
+        raise HTTPException(status_code=404, detail="That number isn't on the list.")
+    return {"people": await labels.list_people(db, ws)}
 
 
 @router.post("/desk/prefs/quick-replies/{reply_id}/used")
@@ -327,7 +398,7 @@ def _aware(dt):
 
 def _stage(conv: dict) -> str:
     stage = conv.get("lead_stage") or ""
-    if stage == "won":
+    if stage == "won" or labels.has(conv, labels.CLIENTS):
         return "customer"
     if stage in ("new", "qualified"):
         return "lead"

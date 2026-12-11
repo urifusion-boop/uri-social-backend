@@ -244,7 +244,7 @@ class TestInboxSoundsLikeTheBrand:
 
         text = _DRAFT_SYSTEM.format(channel="Instagram", public_note="", situation_note="",
                                     language_rule="English.", length_rule="Short.", identity_note="",
-                                    goal_note="", instructions_note="", brand_style="10. Sound like this business.\n")
+                                    goal_note="", instructions_note="", chat_note="", brand_style="10. Sound like this business.\n")
         assert "10. Sound like this business." in text
         assert "must come from a source" in text         # hard facts only from the sources
 
