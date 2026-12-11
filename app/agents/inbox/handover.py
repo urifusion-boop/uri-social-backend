@@ -157,6 +157,8 @@ _WHY = (
     ("Customer confirmed an order", "They said yes to their order and are waiting for the next step."),
     ("A team member is handling", "They have written again in a chat your team is handling."),
     ("Assigned to", "They have written again in a chat assigned to your team."),
+    ("Jane couldn't reply because", "Jane couldn't answer this one because of a technical problem, so they need you."),
+    ("Jane's reply couldn't be delivered", "Jane wrote a reply but it couldn't be delivered. The account may need reconnecting."),
     ("This conversation reached", "This chat is very long, so Jane has stopped replying in it."),
 )
 
