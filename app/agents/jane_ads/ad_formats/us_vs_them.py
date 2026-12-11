@@ -143,7 +143,7 @@ def build_document(
     def _measure(row_list, max_value_lines=None):
         out = []
         for row_label, them_value, us_value in row_list:
-            them_lines = wrap_text(them_value, col_width - icon_gap, _FONT_VALUE)
+            them_lines = wrap_text(them_value, col_width - icon_gap - 36, _FONT_VALUE)  # clear of the other card
             us_lines = wrap_text(us_value, col_width - icon_gap, _FONT_VALUE, 700)  # drawn bold
             if max_value_lines:
                 them_lines = them_lines[:max_value_lines]

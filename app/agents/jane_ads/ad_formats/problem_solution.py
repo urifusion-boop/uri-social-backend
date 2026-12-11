@@ -62,8 +62,8 @@ _FONT_SMALLEST = 46
 _MAX_LINES = 2
 _ZONE_TEXT_PADDING = 48
 _LINE_PITCH = 1.22
-_LOGO_GAP = 14
-_ROOM = cta_footer.ROOM["button"]
+_LOGO_GAP = 22
+_ROOM = cta_footer.ROOM["button"] + 10
 
 
 class TextOverflowsBand(ValueError):
