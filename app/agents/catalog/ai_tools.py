@@ -164,6 +164,29 @@ def _facts(item: dict, res: dict, asked: Optional[dict], alts: list[dict]) -> st
     return " ".join(parts)
 
 
+PRICE_LIST_MAX = 12
+
+
+async def price_list(db, business_id: str, text: str) -> list[dict]:
+    """"How much is it?" names no item, so it matched nothing and Jane had no price to give. It gets the
+    main items and their prices, and no word on stock: that is checked once they pick one."""
+    from app.agents.inbox.site_knowledge import asks_price
+    if not asks_price(text):
+        return []
+    rows = await db[ITEMS].find({"business_id": business_id, "status": "active"}).to_list(800)
+    priced = [(p, c, i) for i in rows for p, c in [effective_price(i)] if p is not None]
+    if not priced:
+        return []
+    priced.sort(key=lambda r: r[0])
+    shown = priced[:PRICE_LIST_MAX]
+    every = {"monthly": " a month", "yearly": " a year", "annual": " a year", "weekly": " a week"}
+    lines = "; ".join(f"{i['name']} {money(p, c)}{every.get(i.get('billing_interval') or '', '')}" for p, c, i in shown)
+    more = (f" These are {len(shown)} of {len(priced)} items, cheapest first: give a few and ask what they are looking for."
+            if len(priced) > len(shown) else "")
+    return [{"id": "catalog:prices", "label": "Catalog · Price list", "text": f"PRICE LIST: {lines}.{more}",
+             "approved": True, "price_or_stock": False}]
+
+
 async def catalog_sources(db, business_id: str, text: str, earlier: Optional[list[dict]] = None,
                           message_id: str = "", now: Optional[datetime] = None) -> list[dict]:
     """Live catalog entries for the items a customer's message is about, as citable sources.
@@ -178,7 +201,7 @@ async def catalog_sources(db, business_id: str, text: str, earlier: Optional[lis
         recent = " ".join(m["text"] for m in earlier if m.get("direction") == "inbound")[-400:]
         matched = await search(db, business_id, f"{recent} {text}")
     if not matched:
-        return []
+        return await price_list(db, business_id, text)
     out = []
     for item in matched:
         variant = await _variant_named(db, business_id, item, text)
