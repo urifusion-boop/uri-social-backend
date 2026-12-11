@@ -20,7 +20,7 @@ itself is a caller-side guarantee, not something derivable from a string.
 """
 from typing import Dict, Optional, Tuple
 
-from ._text_metrics import wrap_text
+from ._text_metrics import wrap_evenly, wrap_text
 from .legibility import assert_legible
 from .tokens import AdFormatDef, PLACEHOLDER_TOKENS, logo_badge_layers
 
@@ -58,19 +58,6 @@ _PADDING = 88
 _CARD_MARGIN = 40  # the card stands clear of the canvas edges
 
 
-def _evenly(headline: str, max_width: int) -> list:
-    """The headline on as few lines as it needs, broken so no word is left alone on the last one."""
-    lines = wrap_text(headline, max_width, _FONT_HEADLINE, 700)
-    narrow = max_width
-    while len(lines) > 1 and narrow > max_width * 0.5:
-        narrow -= 20
-        tighter = wrap_text(headline, narrow, _FONT_HEADLINE, 700)
-        if len(tighter) != len(lines):
-            break
-        lines = tighter
-    return lines
-
-
 def build_document(
     headline: str,
     subline: Optional[str] = None,
@@ -101,7 +88,7 @@ def build_document(
     width, height = canvas_size
     max_text_width = width - 2 * _PADDING
 
-    headline_lines = _evenly(headline, max_text_width)
+    headline_lines = wrap_evenly(headline, max_text_width, _FONT_HEADLINE, 700)
     subline_lines = wrap_text(subline, max_text_width, _FONT_SUBLINE) if subline else []
     action_lines = wrap_text(action_line, max_text_width, _FONT_ACTION, 700) if action_line else []
 
