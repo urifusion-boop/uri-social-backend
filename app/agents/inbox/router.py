@@ -304,7 +304,8 @@ async def list_messages(
     rows = await db[MESSAGES].find({
         "workspace_id": brand_ctx.get("brand_id"),
         "conversation_id": conversation_id,
-    }).sort("received_at", 1).to_list(500)
+    }).sort("received_at", -1).to_list(500)          # the newest 500, shown oldest first
+    rows = agent.oldest_first(rows)
     return {"messages": [{
         "id": str(r["_id"]),
         "direction": r.get("direction"),

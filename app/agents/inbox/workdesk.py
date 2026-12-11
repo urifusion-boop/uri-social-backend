@@ -117,6 +117,7 @@ async def update_desk(
             raise HTTPException(status_code=400, detail="Unknown status.")
         changes["status"] = status
         if status == Status.RESOLVED.value:
+            changes["handover"] = None          # settled: the next message starts afresh
             changes["resolved_at"] = now()
     if "assignee_id" in body:
         assignee = str(body["assignee_id"] or "")
