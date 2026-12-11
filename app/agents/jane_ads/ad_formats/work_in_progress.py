@@ -82,14 +82,15 @@ def _scene_prompt(trade_activity: str, nigerian_setting: str, seasonal_context: 
         f"advertisement. {REPRESENTATION_BLOCK}. Depict safety equipment correctly "
         "where relevant; never depict dangerous practices. Show the work visibly "
         "incomplete — hands, tools, equipment or materials communicating the "
-        "job is actively underway. Candid, not posed — the worker should not "
+        "job is actively underway. The worker's whole head is inside the picture, "
+        "with clear space above the hair. Candid, not posed — the worker should not "
         "look at the camera unless the activity naturally requires it. Real, "
         "believable material texture and detail — not staged or artificial. "
         "Fill the frame edge to edge with the worker and "
         "the environment, including the left and right thirds — no large "
         "empty background areas anywhere in the frame. The only reserved "
-        "copy space is a slim strip along the very bottom, roughly an "
-        "eighth of the frame. The image must look like real work "
+        "copy space is a strip along the very bottom, roughly a "
+        "fifth of the frame. The image must look like real work "
         f"happening, not a finished project.{(' ' + seasonal) if seasonal else ''}"
     )
 
@@ -127,10 +128,13 @@ def build_document(
     # whether this URL came from a real upload or _scene_prompt's generation;
     # this is a scene filling the frame, not a floating product cutout (the
     # shadow/rotation composited_product supports don't apply here).
+    # The picture is square and starts at the top: the plate covers its lowest part (which its prompt keeps
+    # empty) and nothing is ever taken off the top, where the worker's head is.
     z += 1
     layers.append({
         "type": "ai_generated_background", "z_index": z,
-        "url": scene_image_url, "x": 0, "y": 0, "width": width, "height": height,
+        "url": scene_image_url, "x": 0, "y": 0, "width": width, "height": width if plate_y <= width else height,
+        "fit": "cover", "focus": (0.5, 0.0),
     })
 
     z += 1

@@ -701,7 +701,7 @@ async def _build_us_vs_them(business_name: str, category: str, description: str,
         document = await _with_button(
             lambda size, logo, strip: us_vs_them.build_document(
                 rows, canvas_size=size, tokens=tokens, brand_logo_url=logo, background_url=background_url,
-            ), business_name, tokens, brand_logo_url, brand_context)
+            ), "SEED-075", business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Us vs Them build failed: {e}", flush=True)
         return None
@@ -975,10 +975,11 @@ async def _build_problem_solution(business_name: str, category: str, description
     content = await _content_problem_solution(business_name, category, description, brand_context)
     if not content:
         return None
-    headline_font = _poster_style(brand_context, tokens, problem_solution.DEFAULT_FONT)["headline_font"]
+    headline_font = _playbook_headline_font(brand_context, problem_solution.DEFAULT_FONT)
     try:
-        size = problem_solution.layout(content["problem_text"], content["solution_text"], headline_font,
-                                       _CANVAS_SIZE)["photos"]
+        logo = await _problem_solution_logo(tokens, brand_logo_url, brand_context)
+        size = problem_solution.layout(content["problem_text"], content["solution_text"], headline_font, _CANVAS_SIZE,
+                                       logo["top_logo"]["height"] if "top_logo" in logo else 0)["photos"]
     except problem_solution.TextOverflowsBand as e:
         print(f"[VSG01] Problem/Solution copy too long: {e}", flush=True)
         return None
@@ -1012,17 +1013,11 @@ async def _build_problem_solution(business_name: str, category: str, description
         from app.utils.s3_upload import upload_bytes
         problem_url, solution_url = await asyncio.gather(
             *(upload_bytes(p, folder="uri-social/jane-ads/vsg01") for p in panels))
-        from .ad_formats.brand_tokens import bold_panel_colors
-        logo_look = await _logo_look(brand_logo_url, bold_panel_colors(tokens)[0])
         # build_document self-checks legibility (see its module docstring).
         return problem_solution.build_document(
             problem_url, solution_url, content["problem_text"], content["solution_text"],
-            button=_ad_button(brand_context), business_name=business_name,
-            canvas_size=_CANVAS_SIZE, tokens=tokens, brand_logo_url=brand_logo_url,
-            headline_font=headline_font,
-            logo_position=(brand_context or {}).get("logo_position") or "",
-            logo_size=(brand_context or {}).get("logo_size") or "", logo_look=logo_look,
-        )
+            button=_ad_button(brand_context), business_name=business_name, canvas_size=_CANVAS_SIZE, tokens=tokens,
+            headline_font=headline_font, **logo)
     except Exception as e:
         print(f"[VSG01] Problem/Solution build failed: {e}", flush=True)
         return None
@@ -1044,38 +1039,176 @@ _BUTTON_FORMAT_IDS = frozenset({
 })
 
 
-async def _with_button(build, business_name: str, tokens: dict, brand_logo_url: Optional[str],
-                       brand_context: Optional[dict], *, keeps_own_logo: bool = False) -> dict:
-    """The style laid out a little shorter, with the ad's website and button in the space under it as
-    part of the same design (cta_footer.py), so they never cover anything. build(canvas_size, logo_url,
-    strip) returns the style's document. The logo moves down there unless the style has its own place
-    for it (keeps_own_logo).
+async def _with_button(build, style: str, business_name: str, tokens: dict, brand_logo_url: Optional[str],
+                       brand_context: Optional[dict]) -> dict:
+    """The style laid out a little shorter, with what to do next in the space that leaves, as part of the
+    same design (cta_footer.py: a compact button or one slim line, whichever suits the style), and the
+    logo where the brand chose in its Playbook. build(canvas_size, logo_url, strip) returns the style's
+    document; words the style sets no font for are in the brand's own fonts.
 
     When the copy doesn't fit the shorter layout, or the result isn't legible, the ad is made on the
     full canvas without one: a button is never worth losing the ad for."""
-    from .ad_formats import cta_footer
-    width, height = _CANVAS_SIZE
-    try:
-        document = build((width, height - cta_footer.HEIGHT), brand_logo_url if keeps_own_logo else None, True)
+    from app.utils.fonts import use_instead_of_default
+    from .ad_formats._type import brand_fonts
+    from .ad_formats.brand_logo import place_brand_logo
+    with use_instead_of_default(*brand_fonts(brand_context)):
+        for logo_room in ((True, False) if style in _LOGO_ABOVE else (False,)):
+            try:
+                document = await _laid_out_with_button(
+                    build, style, business_name, tokens, brand_logo_url, brand_context, logo_room)
+                issues = check_legibility(document, tokens)
+                if not issues:
+                    return document
+                print(f"[VSG01] no room for a button: {issues[0].issue}", flush=True)
+            except Exception as e:
+                print(f"[VSG01] no room for a button: {type(e).__name__}: {e}", flush=True)
+        document = build(_CANVAS_SIZE, brand_logo_url, False)
+        _finish_text(document, brand_context)
         _keep_photo_shapes(document)
-        own_logo = None if keeps_own_logo else brand_logo_url
-        place = cta_footer.blend_down(document, height, tokens)
-        footer, _ = cta_footer.footer_layers(
-            _ad_button(brand_context), business_name, own_logo, place, tokens,
-            int(max(layer.get("z_index", 0) for layer in document["layers"])) + 1,
-            logo_position=(brand_context or {}).get("logo_position") or "",
-            logo_size=(brand_context or {}).get("logo_size") or "",
-            logo_look=await _logo_look(own_logo, place.ground))
-        document["layers"].extend(footer)
-        issues = check_legibility(document, tokens)
-        if not issues:
-            return document
-        print(f"[VSG01] no room for a button, made without one: {issues[0].issue}", flush=True)
-    except Exception as e:
-        print(f"[VSG01] no room for a button, made without one: {type(e).__name__}: {e}", flush=True)
-    document = build(_CANVAS_SIZE, brand_logo_url, False)
+        if style != "SEED-081":  # a receipt's logo is its heading
+            for layer in document["layers"]:
+                if layer.get("type") == "brand_asset":
+                    layer["role"] = "brand_logo"
+            place_brand_logo(document, brand_context)
+        return document
+
+
+# Styles on plain paper that start with their own words at the top: they move down to make room for a logo.
+_LOGO_ABOVE = frozenset({"SEED-088", "SEED-101"})
+
+
+async def _laid_out_with_button(build, style: str, business_name: str, tokens: dict, brand_logo_url: Optional[str],
+                                brand_context: Optional[dict], logo_room: bool) -> dict:
+    from .ad_formats import cta_footer as cta
+    width, height = _CANVAS_SIZE
+    bc = brand_context or {}
+    position, size = str(bc.get("logo_position") or ""), str(bc.get("logo_size") or "")
+    button, look = _ad_button(brand_context), cta.LOOKS[style]
+    on_top = cta.logo_on_top(position)
+    logo = cta.logo_layer(brand_logo_url, position, size, cta.EDGE, width) if brand_logo_url else None
+
+    if style == "SEED-082":  # its own slim strip holds the words and the button together
+        document = build(_CANVAS_SIZE, None, True)
+        _finish_text(document, brand_context)
+        _keep_photo_shapes(document)
+        if logo:
+            strip = max(l["y"] for l in document["layers"] if l.get("shape") == "rect")
+            if not on_top:
+                logo["y"] = strip - cta.EDGE // 2 - logo["height"]
+            await _add_logo(document, logo)
+        return document
+
+    above = logo["height"] + 20 if logo and on_top and logo_room else 0
+    room = cta.ROOM[look] + (28 if style == "SEED-078" else 0)  # its captions sit right above the row
+    document = build((width, height - room - above), brand_logo_url if style == "SEED-081" else None, True)
+    _finish_text(document, brand_context)
     _keep_photo_shapes(document)
+    if above:
+        cta.shift(document["layers"], above)
+        document["canvas"]["height"] += above
+    if style == "SEED-081":  # the receipt's logo is its heading, on the side and at the size the brand chose
+        for layer in document["layers"]:
+            if layer.get("type") == "brand_asset":
+                w, h = cta.logo_size_px(size)
+                left, right = layer["x"], width - layer["x"]
+                side = cta.logo_side(position)
+                layer.update(width=w, height=h, y=layer["y"] - (h - layer["height"]) // 2,
+                             x={"left": left, "center": (width - w) // 2, "right": right - w}[side],
+                             align_x={"left": 0.0, "center": 0.5, "right": 1.0}[side])
+        logo = None
+    top_z = max(layer.get("z_index", 0) for layer in document["layers"]) + 1
+
+    on_card = cta.card_on_picture(document, height, tokens, logo["height"] if logo and on_top else 0)
+    if on_card:
+        place, logo_fits = on_card
+    else:
+        place, logo_fits = cta.blend_down(document, height, tokens, look), style not in _LOGO_ABOVE or logo_room
+        look = "button" if look == "under" else look
+    in_row = logo if logo and not (on_top and logo_fits) else None
+    if in_row and not on_card:
+        in_row = {**in_row, **await _logo_colours(brand_logo_url, place.ground)}
+    document["layers"] += cta.row_layers(button, business_name, place, tokens, look, top_z,
+                                          None if on_card else in_row, centred=style == "SEED-078")
+    if logo and not in_row:
+        await _add_logo(document, logo)
+    elif in_row and on_card:
+        # At the bottom of the picture, as the brand chose; a tall card's button moves over for it.
+        in_row["y"] = height - cta.EDGE - in_row["height"]
+        pill = next(l for l in reversed(document["layers"]) if l.get("shape") == "rounded_rect")
+        side = cta.logo_side(position)
+        if pill["y"] + pill["height"] + 16 > in_row["y"]:
+            if side == "center":
+                in_row.update(x=place.left, align_x=0.0)
+            by = (place.left if side == "right" else place.right - pill["width"]) - pill["x"]
+            for layer in document["layers"]:
+                if layer.get("z_index", 0) > top_z:
+                    layer["x"] += by
+        await _add_logo(document, in_row)
     return document
+
+
+def _finish_text(document: dict, brand_context: Optional[dict]) -> None:
+    """Words the style names no font for get the brand's, and wrapped words an even, open line spacing."""
+    from app.utils.fonts import bundled_weights
+    from .ad_formats._type import brand_fonts
+    headline, body = brand_fonts(brand_context)
+    layers = []
+    for layer in document["layers"]:
+        if layer.get("type") == "text":
+            if not bundled_weights(layer.get("font_family") or ""):
+                layer["font_family"] = headline if layer.get("font_weight", 400) >= 600 else body
+            if "\n" in str(layer.get("content") or ""):
+                pitch = int(layer["font_size"] * 1.25)
+                layers += [{**layer, "content": line, "y": layer["y"] + i * pitch}
+                           for i, line in enumerate(layer["content"].split("\n"))]
+                continue
+        layers.append(layer)
+    document["layers"] = layers
+
+
+async def _add_logo(document: dict, logo: dict) -> None:
+    """The logo over whatever the ad shows there: in its own colours where they can be read, in one colour
+    where they can't, and on a soft shade where the picture behind it is busy."""
+    import io as _io
+    import numpy as np
+    from PIL import Image
+    from app.agents.social_media_manager.services.document_renderer_service import DocumentRendererService
+    z = max(layer.get("z_index", 0) for layer in document["layers"]) + 1
+    ground, busy = "#FFFFFF", False
+    try:
+        behind = {**document, "layers": [l for l in document["layers"] if l.get("type") != "text"]}
+        seen = Image.open(_io.BytesIO(await DocumentRendererService.render_to_png(behind))).convert("RGB")
+        px = np.asarray(seen.crop((logo["x"], logo["y"], logo["x"] + logo["width"], logo["y"] + logo["height"])),
+                        dtype=float).reshape(-1, 3)
+        ground = "#%02X%02X%02X" % tuple(int(c) for c in px.mean(axis=0))
+        busy = float((px @ np.array([0.299, 0.587, 0.114])).std()) > 26
+    except Exception as e:
+        print(f"[VSG01] logo background check failed: {e}", flush=True)
+    if busy:
+        width, height = document["canvas"]["width"], document["canvas"]["height"]
+        if logo["y"] < height // 3:
+            shade = {"y": 0, "height": logo["y"] + logo["height"] + 90, "from_alpha": 165, "to_alpha": 0}
+        else:
+            shade = {"y": logo["y"] - 90, "height": logo["height"] + 110, "from_alpha": 0, "to_alpha": 165}
+        # Straight over the picture it darkens, under everything else.
+        picture = max((l for l in document["layers"] if l.get("type") in ("ai_generated_background", "composited_product")
+                       and l.get("y", 0) <= logo["y"] < l.get("y", 0) + (l.get("height") or 0)),
+                      key=lambda l: l.get("z_index", 0), default=None)
+        if picture:
+            if shade["y"] == 0:
+                shade = {**shade, "y": max(0, picture["y"]), "height": shade["height"] - max(0, picture["y"])}
+            document["layers"].append({"type": "shape", "shape": "vgradient", "x": 0, "width": width,
+                                       "color": "#000000", "z_index": picture.get("z_index", 0) + 0.4, **shade})
+            ground = "#2A2A2A"
+    document["layers"].append({**logo, **await _logo_colours(logo["url"], ground), "z_index": z})
+
+
+async def _logo_colours(url: str, ground: str) -> dict:
+    from .ad_formats.brand_tokens import contrast_ratio
+    look = await _logo_look(url, ground)
+    if look == "tint":
+        return {"tint": max(("#FFFFFF", "#17141A"), key=lambda c: contrast_ratio(c, ground))}
+    return {"plate": True} if look == "plate" else {}
 
 
 def _keep_photo_shapes(document: dict) -> None:
@@ -1288,7 +1421,7 @@ async def _build_receipt(business_name: str, category: str, description: str, to
                 content["items"], content["total_label"], content["total_amount"],
                 business_name=business_name, canvas_size=size, tokens=tokens,
                 brand_logo_url=logo, background_url=background_url,
-            ), business_name, tokens, brand_logo_url, brand_context, keeps_own_logo=True)
+            ), "SEED-081", business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Receipt build failed: {e}", flush=True)
         return None
@@ -1317,7 +1450,7 @@ async def _build_review_card(business_name: str, category: str, description: str
             lambda size, logo, strip: review_card.build_document(
                 photo_url, real["quote"], real["attribution"],
                 star_rating=real["star_rating"], canvas_size=size, tokens=tokens, brand_logo_url=logo,
-            ), business_name, tokens, brand_logo_url, brand_context)
+            ), "SEED-093", business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Review Card build failed: {e}", flush=True)
         return None
@@ -1379,8 +1512,8 @@ async def _build_text_on_a_face(business_name: str, category: str, description: 
         return await _with_button(
             lambda size, logo, strip: text_on_a_face.build_document(
                 photo_url, stmt, permission_on_file=True, canvas_size=size, tokens=tokens,
-                brand_logo_url=logo, speaker="owner",
-            ), business_name, tokens, brand_logo_url, brand_context)
+                brand_logo_url=logo, speaker="owner", button=_ad_button(brand_context) if strip else None,
+            ), "SEED-082", business_name, tokens, brand_logo_url, brand_context)
 
     try:
         return await _try_build(statement)
@@ -1453,7 +1586,7 @@ async def _build_testimonial_offer(business_name: str, category: str, descriptio
                 photo_url, real["quote"], real["attribution"],
                 offer["offer_text"], permission_on_file=True,
                 price_or_terms=offer["price_or_terms"], canvas_size=size, tokens=tokens, brand_logo_url=logo,
-            ), business_name, tokens, brand_logo_url, brand_context)
+            ), "SEED-074", business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Testimonial + Offer build failed: {e}", flush=True)
         return None
@@ -1589,7 +1722,7 @@ async def _build_starter_pack(business_name: str, category: str, description: st
                 item_urls, item_labels, product_url, content["product_label"],
                 canvas_size=size, tokens=tokens, brand_logo_url=logo,
                 title=content.get("title"), font_family=font,
-            ), business_name, tokens, brand_logo_url, brand_context)
+            ), "SEED-088", business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Starter Pack build failed: {e}", flush=True)
         return None
@@ -1650,7 +1783,7 @@ async def _build_price_led_offer(business_name: str, category: str, description:
                                                   content["payment_line"]),
                 was_price=content["was_price"],
                 canvas_size=size, tokens=tokens, brand_logo_url=logo,
-            ), business_name, tokens, brand_logo_url, brand_context)
+            ), "SEED-096", business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Price-Led Offer build failed: {e}", flush=True)
         return None
@@ -1710,7 +1843,7 @@ async def _build_text_only(business_name: str, category: str, description: str, 
                 action_line=_action_beside_button(content["action_line"], strip, content["headline"],
                                                   content["subline"]),
                 canvas_size=size, tokens=tokens, brand_logo_url=logo, background_url=background_url,
-            ), business_name, tokens, brand_logo_url, brand_context)
+            ), "SEED-097", business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Text-Only build failed: {e}", flush=True)
         return None
@@ -1793,7 +1926,7 @@ async def _build_work_in_progress(business_name: str, category: str, description
         document = await _with_button(
             lambda size, logo, strip: work_in_progress.build_document(
                 scene_url, content["statement"], canvas_size=size, tokens=tokens, brand_logo_url=logo,
-            ), business_name, tokens, brand_logo_url, brand_context)
+            ), "SEED-098", business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Work In Progress build failed: {e}", flush=True)
         return None
@@ -2038,6 +2171,26 @@ async def _content_humour_cartoon(business_name: str, category: str, description
     return {"situation": situation, "headline": headline, "nigerian_setting": setting}
 
 
+def _playbook_headline_font(brand_context: Optional[dict], default: str) -> str:
+    """The brand's own headline font, or the style's when the brand chose none."""
+    from .ad_formats._type import brand_fonts
+    bc = brand_context or {}
+    return brand_fonts(bc)[0] if bc.get("primary_font") or bc.get("font_style") else default
+
+
+async def _problem_solution_logo(tokens: dict, brand_logo_url: Optional[str], brand_context: Optional[dict]) -> dict:
+    """{"top_logo": layer} or {"row_logo": layer}, whichever the brand chose, readable on the panel colour."""
+    if not brand_logo_url:
+        return {}
+    from .ad_formats import cta_footer
+    from .ad_formats.brand_tokens import bold_panel_colors
+    bc = brand_context or {}
+    position = str(bc.get("logo_position") or "")
+    logo = cta_footer.logo_layer(brand_logo_url, position, str(bc.get("logo_size") or ""), 32, _CANVAS_SIZE[0])
+    logo.update(await _logo_colours(brand_logo_url, bold_panel_colors(tokens)[0]))
+    return {"top_logo" if cta_footer.logo_on_top(position) else "row_logo": logo}
+
+
 async def _build_humour_cartoon(business_name: str, category: str, description: str, tokens: dict,
                                 photo_url: Optional[str] = None, brand_logo_url: Optional[str] = None,
                                 human_reviewed: bool = False, brand_context: Optional[dict] = None):
@@ -2069,7 +2222,7 @@ async def _build_humour_cartoon(business_name: str, category: str, description: 
         document = humour_cartoon.build_document(
             illustration_url, content["headline"], _ad_button(brand_context), human_reviewed=True,
             business_name=business_name, canvas_size=_CANVAS_SIZE, tokens=tokens,
-            headline_font=_poster_style(brand_context, tokens, humour_cartoon.DEFAULT_FONT)["headline_font"],
+            headline_font=_playbook_headline_font(brand_context, humour_cartoon.DEFAULT_FONT),
         )
     except Exception as e:
         print(f"[VSG01] Humour/Cartoon build failed: {e}", flush=True)
@@ -2242,7 +2395,7 @@ async def _build_censored_item(business_name: str, category: str, description: s
     from .ad_formats import censored_item, cta_footer
     width, height = _CANVAS_SIZE
     zone = (width, censored_item.photo_zone(content["reveal_text"], content.get("teaser"),
-                                            (width, height - cta_footer.HEIGHT)))
+                                            (width, height - cta_footer.ROOM["line"])))
     try:
         fitted_url, fitted = await _fitted_photo(photo_url, zone, tokens.get("surface", "#FFFFFF"))
         if obscure_box is None:
@@ -2254,7 +2407,7 @@ async def _build_censored_item(business_name: str, category: str, description: s
             lambda size, logo, strip: censored_item.build_document(
                 fitted_url, *obscure_box, content["reveal_text"], content["what_is_obscured"],
                 canvas_size=size, tokens=tokens, teaser=content.get("teaser"), photo_zone_height=zone[1],
-            ), business_name, tokens, brand_logo_url, brand_context)
+            ), "SEED-083", business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Censored Item build failed: {e}", flush=True)
         return None
@@ -2325,7 +2478,7 @@ async def _build_day1_day30(business_name: str, category: str, description: str,
                 photo_url, day30_photo_url, content["category"],
                 day1_label=content["day1_label"], day30_label=content["day30_label"],
                 canvas_size=size, tokens=tokens,
-            ), business_name, tokens, brand_logo_url, brand_context)
+            ), "SEED-078", business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Day 1 -> Day 30 build failed: {e}", flush=True)
         return None
@@ -2685,7 +2838,7 @@ async def _build_problems_vs_solution(business_name: str, category: str, descrip
                 content["problems"], solutions=content["solutions"], product_cutout_url=cutout,
                 canvas_size=size, tokens=tokens, brand_logo_url=logo,
                 **_poster_style(brand_context, tokens, problems_vs_solution.DEFAULT_FAMILY),
-            ), business_name, tokens, brand_logo_url, brand_context)
+            ), "SEED-101", business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:
         print(f"[VSG01] Problems vs Solution build failed: {e}", flush=True)
         return None

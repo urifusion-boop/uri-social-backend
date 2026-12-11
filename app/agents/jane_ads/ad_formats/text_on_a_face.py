@@ -51,10 +51,11 @@ enforced as guards, not just documented:
    it — there is no floating-text option to reach for by mistake.
 """
 import re
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 from ._content_guards import mentions_disallowed_personal_topic, presumes_viewer_attribute
-from ._text_metrics import wrap_text
+from . import cta_footer
+from ._text_metrics import text_width, wrap_text
 from .brand_tokens import bold_panel_colors
 from .legibility import assert_legible
 from .tokens import AdFormatDef, PLACEHOLDER_TOKENS, logo_badge_layers
@@ -77,7 +78,8 @@ _FONT_STATEMENT = 48  # bold, prominent, above the §1.6 floor — checked again
                       # 1252px against a ~968px plate), so this was tuned down using
                       # real measurements rather than picked by eye a second time
 _PADDING = 56
-_PHOTO_SHOWN = 0.82  # the share of a tall photo, from the top, shown on a shorter canvas
+_PHOTO_SHOWN = 0.72  # the share of a tall photo, from the top, shown above the slim strip
+_STRIP_PADDING = 32
 
 
 class PermissionNotOnFile(ValueError):
@@ -140,6 +142,46 @@ def _check_one_line(lines) -> None:
         )
 
 
+def _with_slim_strip(photo_url: str, statement: str, button: Dict[str, str], width: int, height: int,
+                     t: Dict[str, str]) -> Dict:
+    panel, ink = bold_panel_colors(t)
+    colors = cta_footer.pill_colors(panel, t)
+    _, pill_w = cta_footer.pill_layers(button, 0, 0, colors, width * 0.5)
+    room = width - 2 * _PADDING - pill_w - 40
+    for size, most in ((_FONT_STATEMENT, 1), (42, 2)):
+        lines = wrap_text(statement, room, size, 700)
+        if len(lines) <= most:
+            break
+    else:
+        _check_one_line(lines)
+    contact = button.get("contact") or ""
+    if len(lines) > 1 or text_width(contact, 28) > room:
+        contact = ""  # the words need the space; the button still says where to go
+    pitch = int(size * 1.2)
+    words_h = pitch * len(lines) + (40 if contact else 0)
+    strip_h = max(words_h, cta_footer.PILL_H) + 2 * _STRIP_PADDING
+    strip_y, middle = height - strip_h, height - strip_h // 2
+    layers = [
+        {"type": "composited_product", "url": photo_url, "x": 0, "y": 0, "width": width, "height": strip_y,
+         "fit": "whole", "keep_top": _PHOTO_SHOWN, "mirror": True},
+        {"type": "shape", "shape": "rect", "x": 0, "y": strip_y, "width": width, "height": strip_h,
+         "fill_color": panel},
+    ]
+    y = middle - words_h // 2 + pitch // 2
+    for i, line in enumerate(lines):
+        layers.append({"type": "text", "content": line, "x": _PADDING, "y": y + i * pitch, "font_size": size,
+                       "font_weight": 700, "color": ink, "text_align": "lm"})
+    if contact:
+        layers.append({"type": "text", "content": contact, "x": _PADDING, "y": y + len(lines) * pitch - 6,
+                       "font_size": 28, "font_weight": 400, "color": ink, "text_align": "lm", "secondary": True})
+    layers += cta_footer.pill_layers(button, width - _PADDING, middle, colors, width * 0.5, align="right")[0]
+    for z, layer in enumerate(layers, start=1):
+        layer["z_index"] = z
+    document = {"canvas": {"width": width, "height": height, "background_color": t["surface"]}, "layers": layers}
+    assert_legible(document, t)
+    return document
+
+
 def build_document(
     photo_url: str,
     statement: str,
@@ -150,8 +192,11 @@ def build_document(
     *,
     speaker: str = "owner",
     customer_words: str = "",
+    button: Optional[Dict[str, str]] = None,
 ) -> Dict:
     """
+    button: destination.ad_button(). With it, one slim strip under the photo holds the statement on the left
+    and a compact button on the right (cta_footer.py), and the photo has all the rest.
     photo_url: a real, permission-cleared close-up portrait — never
     generated (§1.2). Framing (eyes in the upper third) is a caller-side
     photography guarantee this module can't verify from a URL alone.
@@ -179,20 +224,15 @@ def build_document(
 
     t = tokens or PLACEHOLDER_TOKENS
     width, height = canvas_size
-    plate_max_width = width - 2 * _PADDING
+    if button:
+        return _with_slim_strip(photo_url, statement, button, width, height, t)
 
-    lines = wrap_text(statement, plate_max_width, _FONT_STATEMENT, 700)
+    lines = wrap_text(statement, width - 2 * _PADDING, _FONT_STATEMENT, 700)
     _check_one_line(lines)
 
     plate_height = int(_FONT_STATEMENT * 1.8)
     # Below the face, not across it: a line over someone's mouth reads as a gag.
     plate_y = int(height * 0.72)
-    photo_fit = {}
-    if height < width:
-        # A shorter canvas (the button strip is under it): the photo loses what is below the band rather
-        # than shrinking, so the face stays large and the band sits where it always did, under the chin.
-        plate_y = int(height * 0.72 / _PHOTO_SHOWN)
-        photo_fit = {"fit": "whole", "keep_top": _PHOTO_SHOWN}
 
     layers = []
     z = 0
@@ -200,7 +240,7 @@ def build_document(
     z += 1
     layers.append({
         "type": "composited_product", "z_index": z,
-        "url": photo_url, "x": 0, "y": 0, "width": width, "height": height, **photo_fit,
+        "url": photo_url, "x": 0, "y": 0, "width": width, "height": height,
     })
 
     # THIS brand's own bold panel colour (see bold_panel_colors), not the
@@ -210,16 +250,14 @@ def build_document(
     z += 1
     layers.append({
         "type": "shape", "z_index": z, "shape": "rect",
-        "x": 0, "y": plate_y, "width": width,
-        # With the button under it, the band runs on down as one panel holding both.
-        "height": height - plate_y if photo_fit else plate_height,
+        "x": 0, "y": plate_y, "width": width, "height": plate_height,
         "fill_color": panel_color,
     })
 
     z += 1
     layers.append({
         "type": "text", "z_index": z, "content": lines[0],
-        "x": width // 2, "y": plate_y + (plate_height - _FONT_STATEMENT) // 2 + (12 if photo_fit else 0),
+        "x": width // 2, "y": plate_y + (plate_height - _FONT_STATEMENT) // 2,
         "font_size": _FONT_STATEMENT, "font_weight": 700, "color": panel_text,
         "text_align": "ma",
     })

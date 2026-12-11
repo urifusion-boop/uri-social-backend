@@ -60,8 +60,8 @@ FORMAT = AdFormatDef(
 )
 
 _FONT_BODY = 44   # §1.6 floor
-_FONT_STARS = 48
-_FONT_ATTRIBUTION = 44
+_FONT_STARS = 44
+_FONT_ATTRIBUTION = 34
 
 
 class InvalidStarRating(ValueError):
@@ -170,7 +170,7 @@ def build_document(
             "§2.1-minimum 55% — shorten the quote"
         )
     ideal_product_zone = height - needed_field_height
-    product_zone_height = max(min_product_zone, min(int(height * 0.60), ideal_product_zone))
+    product_zone_height = max(min_product_zone, min(int(height * 0.68), ideal_product_zone))
 
     z += 1
     layers.append({
@@ -213,7 +213,7 @@ def build_document(
     layers.append({
         "type": "text", "z_index": z, "content": attribution,
         "x": content_x, "y": content_y,
-        "font_size": _FONT_ATTRIBUTION, "color": t["ink-quiet"],
+        "font_size": _FONT_ATTRIBUTION, "color": t["ink-quiet"], "secondary": True,
     })
     content_y += _FONT_ATTRIBUTION
 

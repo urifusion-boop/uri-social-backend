@@ -114,7 +114,7 @@ class TestBuildDocument:
         doc = build_document(DAY1_URL, DAY30_URL, category="training_cohort")
         for layer in doc["layers"]:
             if layer["type"] == "text":
-                assert layer["font_size"] >= 42
+                assert layer["font_size"] >= (28 if layer.get("secondary") else 42)
 
     def test_divider_uses_edge_token(self):
         doc = build_document(DAY1_URL, DAY30_URL, category="training_cohort")

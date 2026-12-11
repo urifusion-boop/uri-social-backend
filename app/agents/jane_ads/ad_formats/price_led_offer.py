@@ -50,8 +50,8 @@ FORMAT = AdFormatDef(
 )
 
 _FONT_PRICE = 88
-_FONT_WAS_PRICE = 44
-_FONT_LINE = 44
+_FONT_WAS_PRICE = 40
+_FONT_LINE = 36
 _FONT_ACTION = 44
 _PADDING = 56
 
@@ -107,7 +107,7 @@ def build_document(
             "minimum 58% — shorten the delivery/payment/action lines"
         )
     ideal_product_zone = height - needed_field_height
-    product_zone_height = max(min_product_zone, min(int(height * 0.66), ideal_product_zone))
+    product_zone_height = max(min_product_zone, min(int(height * 0.72), ideal_product_zone))
     field_height = height - product_zone_height
     # Centre the actual content within whatever field height results, rather
     # than padding from the top only — the 58-66% clamp above is a safety
@@ -164,6 +164,7 @@ def build_document(
         layers.append({
             "type": "text", "z_index": z, "content": was_price,
             "x": was_x, "y": was_y, "font_size": _FONT_WAS_PRICE, "color": muted_panel_text,
+            "secondary": True,
         })
         was_w = text_width(was_price, _FONT_WAS_PRICE)
         strike_y = was_y + _FONT_WAS_PRICE // 2
@@ -182,6 +183,7 @@ def build_document(
         layers.append({
             "type": "text", "z_index": z, "content": "\n".join(lines),
             "x": _PADDING, "y": content_y, "font_size": _FONT_LINE, "color": panel_text,
+            "secondary": True,
         })
         content_y += len(lines) * line_height
 

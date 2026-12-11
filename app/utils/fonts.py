@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from typing import List, Optional, Tuple
 
@@ -63,10 +65,28 @@ def _nearest(weights: Tuple[int, ...], wanted: int) -> int:
     return min(weights, key=lambda w: (abs(w - wanted), -w))
 
 
+# (headline family, body family) used for text that names no bundled family, instead of DejaVu.
+_INSTEAD: ContextVar[Optional[Tuple[str, str]]] = ContextVar("fonts_instead", default=None)
+
+
+@contextmanager
+def use_instead_of_default(headline: str, body: str):
+    """While this is open, text with no family of its own is measured (and drawn) in the brand's fonts.
+    Whatever is laid out inside must be given those families before it is drawn elsewhere."""
+    token = _INSTEAD.set((headline, body))
+    try:
+        yield
+    finally:
+        _INSTEAD.reset(token)
+
+
 def font_path(family: Optional[str], weight: int = 400) -> str:
     """The file to draw `family` at `weight` with. Falls back to DejaVu (the renderer's
     long-standing default) when the family isn't bundled."""
     weights = bundled_weights(family or "")
+    if not weights and _INSTEAD.get():
+        family = _INSTEAD.get()[0 if (weight or 400) >= 600 else 1]
+        weights = bundled_weights(family)
     if weights:
         w = _nearest(weights, int(weight or 400))
         slug = _slug(family or "")

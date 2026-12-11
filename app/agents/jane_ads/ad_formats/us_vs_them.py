@@ -36,7 +36,7 @@ FORMAT = AdFormatDef(
 # Interface/Review Card use) — unwrapped text was already a latent overflow
 # risk at the old smaller sizes and gets materially worse at 44px.
 _FONT_HEADER = 44
-_FONT_LABEL = 42
+_FONT_LABEL = 34
 _FONT_VALUE = 44
 
 
@@ -229,7 +229,7 @@ def build_document(
         z += 1
         layers.append({
             "type": "text", "z_index": z, "content": row_label,
-            "x": left_x, "y": row_y, "font_size": _FONT_LABEL, "color": t["ink-quiet"],
+            "x": left_x, "y": row_y, "font_size": _FONT_LABEL, "color": t["ink-quiet"], "secondary": True,
         })
 
         value_y = row_y + label_height + label_gap
@@ -251,7 +251,7 @@ def build_document(
         z += 1
         layers.append({
             "type": "text", "z_index": z, "content": row_label,
-            "x": right_x, "y": row_y, "font_size": _FONT_LABEL, "color": t["ink-quiet"],
+            "x": right_x, "y": row_y, "font_size": _FONT_LABEL, "color": t["ink-quiet"], "secondary": True,
         })
 
         z += 1

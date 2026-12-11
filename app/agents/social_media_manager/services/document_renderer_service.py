@@ -219,7 +219,7 @@ class DocumentRendererService:
                                          centering=tuple(layer.get("focus", (0.5, 0.5))))
         elif width and height and layer.get("fit") == "whole":
             product_image = DocumentRendererService._whole_photo(product_image, width, height,
-                                                                  layer.get("keep_top", 1.0))
+                                                                  layer.get("keep_top", 1.0), layer.get("mirror", False))
         elif width and height:
             product_image = product_image.resize((width, height), Image.Resampling.LANCZOS)
 
@@ -237,11 +237,14 @@ class DocumentRendererService:
         canvas.paste(product_image, (x, y), product_image if product_image.mode == 'RGBA' else None)
 
     @staticmethod
-    def _whole_photo(photo: Image.Image, width: int, height: int, keep_top: float = 1.0) -> Image.Image:
+    def _whole_photo(photo: Image.Image, width: int, height: int, keep_top: float = 1.0,
+                     mirror: bool = False) -> Image.Image:
         """The entire photo at its own proportions, centred in the box, its own edges carried on to fill
         the rest: a product is neither squashed nor cut, and no line shows where the photo ends. A photo
         already about the box's shape just fills it, and a cut-out (transparent) gets nothing behind it.
-        keep_top: a tall photo may lose its bottom, down to this share of its height, to be shown larger."""
+        keep_top: a tall photo may lose its bottom, down to this share of its height, to be shown larger.
+        mirror: narrow open sides are filled with the photo's own edge turned over, sharp, so a wall behind a
+        person simply goes on."""
         if keep_top < 1:
             shown = max(photo.height * keep_top, min(photo.height, photo.width * height / width))
             photo = photo.crop((0, 0, photo.width, round(shown)))
@@ -257,6 +260,14 @@ class DocumentRendererService:
             box = Image.new("RGBA", (width, height), (0, 0, 0, 0))
             box.alpha_composite(front, at)
             return box
+        if mirror and 0 < at[0] <= width * 0.14 and at[1] == 0:
+            side = width - front.width - at[0]
+            box = Image.new("RGB", (width, height))
+            flipped = ImageOps.mirror(front.convert("RGB"))
+            box.paste(flipped.crop((front.width - at[0], 0, front.width, height)), (0, 0))
+            box.paste(flipped.crop((0, 0, side, height)), (at[0] + front.width, 0))
+            box.paste(front.convert("RGB"), at)
+            return box.convert("RGBA")
         return DocumentRendererService._carry_edges_on(front.convert("RGB"), width, height).convert("RGBA")
 
     @staticmethod

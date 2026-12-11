@@ -89,12 +89,12 @@ class TestBuildDocument:
         assert len(product_layers) == 1
         assert product_layers[0]["url"] == PRODUCT_URL
 
-    def test_product_zone_stays_within_the_55_to_60_percent_band(self):
+    def test_product_zone_stays_within_the_55_to_68_percent_band(self):
         for quote in ("Fast delivery, great quality", "a" * 5, "This cream cleared up my dry patches and looks so premium for the price"):
             doc = build_document(PRODUCT_URL, quote, "Chidi O.", star_rating=5, brand_logo_url=PRODUCT_URL)
             product = next(l for l in doc["layers"] if l["type"] == "composited_product")
             height = doc["canvas"]["height"]
-            assert int(height * 0.55) <= product["height"] <= int(height * 0.60)
+            assert int(height * 0.55) <= product["height"] <= int(height * 0.68)
 
     def test_long_quote_with_logo_does_not_overlap_attribution(self):
         """Regression test for the real bug found by rendering: a fixed
@@ -119,4 +119,4 @@ class TestBuildDocument:
         doc = build_document(PRODUCT_URL, "Great product, fast and reliable", "Chidi O.", star_rating=4)
         for layer in doc["layers"]:
             if layer["type"] == "text":
-                assert layer["font_size"] >= 42
+                assert layer["font_size"] >= (28 if layer.get("secondary") else 42)
