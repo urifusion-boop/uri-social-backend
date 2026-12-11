@@ -46,6 +46,22 @@ def headline_family(brand_context: Optional[dict], default: str) -> str:
     return family if family in HEADLINE_SAFE else default
 
 
+# Brand fonts that stay readable in a line of small text.
+BODY_SAFE = {"Inter", "Montserrat", "Roboto Slab", "Nunito"}
+
+
+def brand_fonts(brand_context: Optional[dict]) -> tuple:
+    """(headline family, body family) the brand chose in its Playbook, Inter where it chose none or one
+    that can't be read at that size."""
+    bc = brand_context or {}
+
+    def pick(keys, safe):
+        family = next((BRAND_FONT_FAMILIES[bc[k]] for k in keys if bc.get(k) in BRAND_FONT_FAMILIES), "")
+        return family if family in safe else "Inter"
+
+    return pick(("primary_font", "font_style"), HEADLINE_SAFE), pick(("secondary_font", "font_style"), BODY_SAFE)
+
+
 def adjust_to_contrast(hex_color: str, against: str, min_ratio: float) -> str:
     """Same hue, lightness moved (lighter on dark, darker on light) only as far as needed to
     reach min_ratio against `against` — keeps the brand's colour recognisable while readable."""

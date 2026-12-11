@@ -66,7 +66,7 @@ FORMAT = AdFormatDef(
 
 _FONT_REVEAL = 48
 _FONT_TEASER = 56
-_FONT_REVEAL_UNDER = 44  # the reveal date when a teaser line leads
+_FONT_REVEAL_UNDER = 36  # the reveal date when a teaser line leads
 _TEASER_GAP = 10
 _PADDING = 56
 _MIN_PADDING = 36
@@ -218,6 +218,7 @@ def build_document(
         "type": "text", "z_index": z, "content": "\n".join(reveal_lines),
         "x": _PADDING, "y": text_y, "font_size": _FONT_REVEAL if not teaser_lines else _FONT_REVEAL_UNDER,
         "font_weight": 700 if not teaser_lines else 400, "color": panel_text,
+        "secondary": bool(teaser_lines),
     })
 
     document = {

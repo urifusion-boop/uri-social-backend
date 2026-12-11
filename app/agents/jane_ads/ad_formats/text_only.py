@@ -52,10 +52,23 @@ FORMAT = AdFormatDef(
 # for this format ("highest legibility burden in the library") since there's
 # no image to carry any of the weight if the type fails.
 _FONT_HEADLINE = 80
-_FONT_SUBLINE = 44
+_FONT_SUBLINE = 38
 _FONT_ACTION = 56
 _PADDING = 88
 _CARD_MARGIN = 40  # the card stands clear of the canvas edges
+
+
+def _evenly(headline: str, max_width: int) -> list:
+    """The headline on as few lines as it needs, broken so no word is left alone on the last one."""
+    lines = wrap_text(headline, max_width, _FONT_HEADLINE, 700)
+    narrow = max_width
+    while len(lines) > 1 and narrow > max_width * 0.5:
+        narrow -= 20
+        tighter = wrap_text(headline, narrow, _FONT_HEADLINE, 700)
+        if len(tighter) != len(lines):
+            break
+        lines = tighter
+    return lines
 
 
 def build_document(
@@ -88,7 +101,7 @@ def build_document(
     width, height = canvas_size
     max_text_width = width - 2 * _PADDING
 
-    headline_lines = wrap_text(headline, max_text_width, _FONT_HEADLINE, 700)
+    headline_lines = _evenly(headline, max_text_width)
     subline_lines = wrap_text(subline, max_text_width, _FONT_SUBLINE) if subline else []
     action_lines = wrap_text(action_line, max_text_width, _FONT_ACTION, 700) if action_line else []
 
@@ -158,7 +171,7 @@ def build_document(
         z += 1
         layers.append({
             "type": "text", "z_index": z, "content": "\n".join(subline_lines),
-            "x": width // 2, "y": y, "font_size": _FONT_SUBLINE, "color": t["ink-quiet"],
+            "x": width // 2, "y": y, "font_size": _FONT_SUBLINE, "color": t["ink-quiet"], "secondary": True,
             "text_align": "ma", "line_align": "center",
         })
         y += len(subline_lines) * subline_line_h

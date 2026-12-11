@@ -62,10 +62,11 @@ FORMAT = AdFormatDef(
 )
 
 _FONT_QUOTE = 44
-_FONT_ATTRIBUTION = 44
+_FONT_ATTRIBUTION = 34
 _FONT_OFFER = 48
 _FONT_PRICE = 52
 _PADDING = 56
+_OFFER_GAP = 6
 _MIN_OFFER_PADDING = 36  # above and below the offer when its words need the room
 _LINE_HEIGHT = int(_FONT_QUOTE * 1.3)
 
@@ -143,13 +144,8 @@ def build_document(
     width, height = canvas_size
     max_text_width = width - 2 * _PADDING
 
-    proof_zone_height = (height * 2) // 3
-    offer_zone_height = height - proof_zone_height
-
     quote_lines = wrap_text(f"“{quote}”", max_text_width, _FONT_QUOTE)
     quote_block_height = _quote_block_height(quote_lines, bool(attribution))
-    _check_proof_zone_fits(quote_block_height, proof_zone_height)
-    photo_height = proof_zone_height - quote_block_height
 
     offer_lines, price_lines = _offer_block_lines(offer_text, price_or_terms, max_text_width)
     offer_line_height = int(_FONT_OFFER * 1.3)
@@ -157,10 +153,15 @@ def build_document(
     offer_content_height = (
         2 * _MIN_OFFER_PADDING
         + len(offer_lines) * offer_line_height
-        + (24 + len(price_lines) * price_line_height if price_lines else 0)
+        + (_OFFER_GAP + len(price_lines) * price_line_height if price_lines else 0)
     )
-    _check_offer_zone_fits(offer_content_height, offer_zone_height)
-    offer_padding = _MIN_OFFER_PADDING + (offer_zone_height - offer_content_height) // 2  # centred in its panel
+    # The offer takes what its words need, at most the lower third: the rest is the customer's photo.
+    _check_offer_zone_fits(offer_content_height, height - (height * 2) // 3)
+    offer_zone_height = offer_content_height
+    proof_zone_height = height - offer_zone_height
+    _check_proof_zone_fits(quote_block_height, (height * 2) // 3)
+    photo_height = proof_zone_height - quote_block_height
+    offer_padding = _MIN_OFFER_PADDING
 
     layers = []
     z = 0
@@ -169,7 +170,7 @@ def build_document(
     layers.append({
         "type": "composited_product", "z_index": z,
         "url": customer_photo_url, "x": 0, "y": 0, "width": width, "height": photo_height,
-        "fit": "whole", "keep_top": 0.85,  # the person at their own proportions, never stretched to the band
+        "fit": "whole", "keep_top": 0.66,  # the person at their own proportions, never stretched to the band
     })
 
     quote_y = photo_height
@@ -191,6 +192,7 @@ def build_document(
         layers.append({
             "type": "text", "z_index": z, "content": attribution,
             "x": _PADDING, "y": content_y, "font_size": _FONT_ATTRIBUTION, "color": t["ink-quiet"],
+            "secondary": True,
         })
 
     # Offer band — lower third, THIS brand's own bold panel colour (see
@@ -222,7 +224,7 @@ def build_document(
         "x": _PADDING, "y": offer_content_y, "font_size": _FONT_OFFER, "font_weight": 700, "color": offer_panel_text,
     })
     if price_lines:
-        offer_content_y += len(offer_lines) * offer_line_height + 24
+        offer_content_y += len(offer_lines) * offer_line_height + _OFFER_GAP
         z += 1
         layers.append({
             "type": "text", "z_index": z, "content": "\n".join(price_lines),
