@@ -65,7 +65,7 @@ _PAD = 48
 
 def art_size(canvas_size: Tuple[int, int] = (1080, 1080)) -> Tuple[int, int]:
     """The cartoon's own box, so it is drawn in that shape and nothing is cropped off the joke."""
-    return canvas_size[0], canvas_size[1] - _HEAD_H - cta_footer.HEIGHT
+    return canvas_size[0], canvas_size[1] - _HEAD_H
 
 
 class HumanReviewRequired(ValueError):
@@ -119,7 +119,9 @@ def build_document(
                        "text_align": "lm"})
     for z, layer in enumerate(layers, start=1):
         layer["z_index"] = z
-    footer, _ = cta_footer.footer_layers(button, business_name, None, canvas_size, t, len(layers))
+    layers.extend(cta_footer.fade_layers(width, height, panel_color, 1))  # over the art only
+    footer, _ = cta_footer.footer_layers(button, business_name, None,
+        cta_footer.Place(panel_color, _PAD, width - _PAD, height - cta_footer.HEIGHT // 2), t, len(layers))
     layers.extend(footer)
 
     document = {
@@ -145,6 +147,8 @@ def _illustration_prompt(situation: str, nigerian_setting: str) -> str:
         "West African features, consistent with a Nigerian setting — never "
         "default to light-skinned or Western-coded characters. No real-world "
         "brand logos, uniforms, or liveries on any person or vehicle — "
-        "generic, unbranded clothing and vehicles only. Fill the frame edge "
+        "generic, unbranded clothing and vehicles only. Faces, hands and the "
+        "joke itself stay in the upper two thirds; the lowest quarter is only floor, "
+        "ground or the front of a counter. Fill the frame edge "
         "to edge with the scene, no empty background padding."
     )

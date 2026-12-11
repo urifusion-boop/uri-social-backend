@@ -185,7 +185,7 @@ def build_document(
     headline_font: str = DEFAULT_FONT,
     logo_position: str = "",
     logo_size: str = "",
-    logo_is_light: bool = False,
+    logo_look: str = "as_is",
 ) -> Dict:
     """
     problem_image_url / solution_image_url: the two halves of the one
@@ -221,11 +221,16 @@ def build_document(
                        "x": 0, "y": top + i * scene_h, "width": width, "height": scene_h})
     below = top + photos_height
     band("solution", below, canvas_size[1] - cta_footer.HEIGHT - below)
+    # The same panel goes on down behind the website and button.
+    layers.append({"type": "shape", "shape": "rect", "x": 0, "y": canvas_size[1] - cta_footer.HEIGHT,
+                   "width": width, "height": cta_footer.HEIGHT, "fill_color": panel_color})
     for z, layer in enumerate(layers, start=1):
         layer["z_index"] = z
     footer, _ = cta_footer.footer_layers(
-        button, business_name, brand_logo_url, canvas_size, t, len(layers),
-        logo_position=logo_position, logo_size=logo_size, logo_is_light=logo_is_light)
+        button, business_name, brand_logo_url,
+        cta_footer.Place(panel_color, _ZONE_TEXT_PADDING, width - _ZONE_TEXT_PADDING,
+                         canvas_size[1] - cta_footer.HEIGHT // 2), t, len(layers),
+        logo_position=logo_position, logo_size=logo_size, logo_look=logo_look)
     layers.extend(footer)
 
     document = {

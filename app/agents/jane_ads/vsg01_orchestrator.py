@@ -1012,7 +1012,8 @@ async def _build_problem_solution(business_name: str, category: str, description
         from app.utils.s3_upload import upload_bytes
         problem_url, solution_url = await asyncio.gather(
             *(upload_bytes(p, folder="uri-social/jane-ads/vsg01") for p in panels))
-        logo_is_light = await _logo_is_light(brand_logo_url)
+        from .ad_formats.brand_tokens import bold_panel_colors
+        logo_look = await _logo_look(brand_logo_url, bold_panel_colors(tokens)[0])
         # build_document self-checks legibility (see its module docstring).
         return problem_solution.build_document(
             problem_url, solution_url, content["problem_text"], content["solution_text"],
@@ -1020,7 +1021,7 @@ async def _build_problem_solution(business_name: str, category: str, description
             canvas_size=_CANVAS_SIZE, tokens=tokens, brand_logo_url=brand_logo_url,
             headline_font=headline_font,
             logo_position=(brand_context or {}).get("logo_position") or "",
-            logo_size=(brand_context or {}).get("logo_size") or "", logo_is_light=logo_is_light,
+            logo_size=(brand_context or {}).get("logo_size") or "", logo_look=logo_look,
         )
     except Exception as e:
         print(f"[VSG01] Problem/Solution build failed: {e}", flush=True)
@@ -1045,9 +1046,10 @@ _BUTTON_FORMAT_IDS = frozenset({
 
 async def _with_button(build, business_name: str, tokens: dict, brand_logo_url: Optional[str],
                        brand_context: Optional[dict], *, keeps_own_logo: bool = False) -> dict:
-    """The style drawn a little shorter with the ad's button in a strip under it (cta_footer.py), so
-    the button never covers anything. build(canvas_size, logo_url, strip) returns the style's document.
-    The logo moves to the strip unless the style has its own place for it (keeps_own_logo).
+    """The style laid out a little shorter, with the ad's website and button in the space under it as
+    part of the same design (cta_footer.py), so they never cover anything. build(canvas_size, logo_url,
+    strip) returns the style's document. The logo moves down there unless the style has its own place
+    for it (keeps_own_logo).
 
     When the copy doesn't fit the shorter layout, or the result isn't legible, the ad is made on the
     full canvas without one: a button is never worth losing the ad for."""
@@ -1056,15 +1058,15 @@ async def _with_button(build, business_name: str, tokens: dict, brand_logo_url: 
     try:
         document = build((width, height - cta_footer.HEIGHT), brand_logo_url if keeps_own_logo else None, True)
         _keep_photo_shapes(document)
-        strip_logo = None if keeps_own_logo else brand_logo_url
+        own_logo = None if keeps_own_logo else brand_logo_url
+        place = cta_footer.blend_down(document, height, tokens)
         footer, _ = cta_footer.footer_layers(
-            _ad_button(brand_context), business_name, strip_logo, _CANVAS_SIZE, tokens,
-            max(layer.get("z_index", 0) for layer in document["layers"]),
+            _ad_button(brand_context), business_name, own_logo, place, tokens,
+            int(max(layer.get("z_index", 0) for layer in document["layers"])) + 1,
             logo_position=(brand_context or {}).get("logo_position") or "",
             logo_size=(brand_context or {}).get("logo_size") or "",
-            logo_is_light=await _logo_is_light(strip_logo))
+            logo_look=await _logo_look(own_logo, place.ground))
         document["layers"].extend(footer)
-        document["canvas"]["height"] = height
         issues = check_legibility(document, tokens)
         if not issues:
             return document
@@ -1128,25 +1130,35 @@ async def _image_bytes(url: str) -> bytes:
         return resp.content
 
 
-async def _logo_is_light(url: Optional[str]) -> bool:
-    """A white or near-white logo on a transparent background, which would vanish on a light strip."""
+async def _logo_look(url: Optional[str], ground: str) -> str:
+    """How the brand's logo is drawn on a colour so it can be read: "as_is" in its own colours, "tint" in
+    one colour (a line or letter mark that would sink into the ground), or "plate" on a small light
+    plate (a badge with its own detail, which one colour would turn into a blob)."""
     if not url:
-        return False
+        return "as_is"
     try:
         import io as _io
         import numpy as np
         from PIL import Image
+        from .ad_formats.brand_tokens import contrast_ratio
         im = Image.open(_io.BytesIO(await _image_bytes(url))).convert("RGBA")
         im.thumbnail((200, 200))
         px = np.asarray(im, dtype=float)
         solid = px[..., 3] > 128
-        if not solid.any() or solid.mean() > 0.95:  # an opaque logo brings its own background
-            return False
-        light = (px[..., :3][solid] @ np.array([0.299, 0.587, 0.114])) > 200
-        return bool(light.mean() > 0.6)
+        if not solid.any():
+            return "as_is"
+        marks = px[..., :3][solid]
+        if solid.mean() > 0.92:  # an opaque file brings its own background
+            return "plate" if contrast_ratio(ground, "#FFFFFF") > 1.5 else "as_is"
+        typical = "#%02X%02X%02X" % tuple(int(c) for c in np.median(marks, axis=0))
+        if contrast_ratio(typical, ground) >= 3:
+            return "as_is"
+        light = marks @ np.array([0.299, 0.587, 0.114])
+        detail = (np.abs(light - np.median(light)) > 60).mean()
+        return "plate" if detail > 0.15 else "tint"
     except Exception as e:
         print(f"[VSG01] logo check failed: {e}", flush=True)
-        return False
+        return "as_is"
 
 
 # ── Shared: extract a REAL quote, never compose one ───────────────────────
@@ -1837,8 +1849,8 @@ async def _content_news_headline(business_name: str, category: str, description:
         "Below is that business's own description/context text:\n\n"
         f"{description}\n\n"
         "Does this text state a REAL, specific announcement worth leading with as news — "
-        "a new branch opening, a launch, a service that is now open or now available to people, an "
-        "admissions deadline, an event date, a genuine milestone, or anything else concrete? This format is photojournalistic 'news' style: the headline "
+        "a new branch opening, an admissions deadline, an event date, a genuine milestone, or "
+        "anything else concrete? This format is photojournalistic 'news' style: the headline "
         "must state something that actually happened or is happening, never invented sentiment "
         "or a generic promotional claim.\n"
         "If nothing concrete is stated, return headline as an empty string — do not invent one.\n"
@@ -1963,7 +1975,7 @@ async def _build_news_headline(business_name: str, category: str, description: s
         return news_headline.build_document(
             scene_url, c["headline"], secondary_line=c["secondary_line"],
             date_stamp=c["date_stamp"], canvas_size=_CANVAS_SIZE, tokens=tokens,
-            show_breaking_news_banner=True, business_name=business_name or "",
+            show_breaking_news_banner=True,
         )
 
     try:
@@ -2756,11 +2768,9 @@ def _contacts_in(description: str, brand_context: Optional[dict]) -> list:
     return out
 
 
-async def _gen_person_scene(prompt: str, brand_context: Optional[dict],
-                            size: Optional[tuple] = None) -> Optional[str]:
-    width, height = size or _CANVAS_SIZE
+async def _gen_person_scene(prompt: str, brand_context: Optional[dict]) -> Optional[str]:
     try:
-        return await _gen_scene_skin_checked(prompt, f"{width}x{height}", brand_context)
+        return await _gen_scene_skin_checked(prompt, f"{_CANVAS_SIZE[0]}x{_CANVAS_SIZE[1]}", brand_context)
     except SceneGenerationFailed as e:
         print(f"[VSG01] scene generation failed: {e}", flush=True)
         return None
@@ -2889,16 +2899,11 @@ async def _build_floating_cards(business_name: str, category: str, description: 
     content = await _content_floating_cards(business_name, category, description, brand_context)
     if not content:
         return None
-    style = _poster_style(brand_context, tokens, floating_cards.DEFAULT_FAMILY)
-    try:
-        size = floating_cards.photo_size(content["headline"], content["subline"], style["headline_font"], _CANVAS_SIZE)
-    except ValueError as e:
-        print(f"[VSG01] Floating Cards copy too long: {e}", flush=True)
-        return None
     scene = await _gen_person_scene(
-        floating_cards.scene_prompt(content["person"], content["device"], content["setting"]), brand_context, size)
+        floating_cards.scene_prompt(content["person"], content["device"], content["setting"]), brand_context)
     if not scene:
         return None
+    style = _poster_style(brand_context, tokens, floating_cards.DEFAULT_FAMILY)
     main, second = brand_pair((brand_context or {}).get("brand_colors"), tokens)
     try:
         return floating_cards.build_document(
@@ -2953,16 +2958,11 @@ async def _build_enrol_signup(business_name: str, category: str, description: st
     content = await _content_enrol_signup(business_name, category, description, brand_context)
     if not content:
         return None
-    style = _poster_style(brand_context, tokens, enrol_signup.DEFAULT_FAMILY)
-    try:
-        size = enrol_signup.photo_size(content["kicker"], content["headline"], style["headline_font"], _CANVAS_SIZE)
-    except ValueError as e:
-        print(f"[VSG01] Enrol / Sign-up copy too long: {e}", flush=True)
-        return None
     scene = await _gen_person_scene(
-        enrol_signup.scene_prompt(content["person"], content["setting"], content["doing"]), brand_context, size)
+        enrol_signup.scene_prompt(content["person"], content["setting"], content["doing"]), brand_context)
     if not scene:
         return None
+    style = _poster_style(brand_context, tokens, enrol_signup.DEFAULT_FAMILY)
     try:
         return enrol_signup.build_document(
             scene, content["kicker"], content["headline"], content["side_line"], content["button"],
