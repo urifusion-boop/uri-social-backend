@@ -14,7 +14,7 @@ the business's own (the brief or its brand profile); none is ever made up.
 from typing import Dict, List, Optional, Tuple
 
 from app.utils.fonts import text_width
-from ._type import fit_headline, tint, wrap_words
+from ._type import block_with_text, fit_headline, tint, wrap_words
 from .brand_tokens import contrast_ratio, darken_to_contrast
 from .legibility import assert_legible
 from .tokens import AdFormatDef, PLACEHOLDER_TOKENS
@@ -40,32 +40,12 @@ def scene_prompt(person: str, setting: str, doing: str) -> str:
     return (
         f"A bright, joyful lifestyle photograph of {person}, {doing}, laughing naturally. "
         f"{REPRESENTATION_BLOCK}. Setting: {setting} — the background softly blurred with shallow "
-        "depth of field, gentle greenery and a building behind. Framing: a wide picture; the person sits "
-        "on wide stone steps in the centre, close to the camera, seen from the head down to the knees, "
-        "the whole head in view with a small clear gap of background above the hair. "
+        "depth of field, gentle greenery and a building behind. Framing: square; the person sits "
+        "on wide stone steps in the centre of the lower half of the frame, seen whole from head to "
+        "shoes; the upper half of the frame is calm, blurred background (a headline goes there). "
         "Natural daylight, editorial advertising quality, real skin texture. No text, no logos, no "
         "signs, no readable screens."
     )
-
-
-_HEAD_WEIGHT, _TOP, _KICK_PITCH = 800, 190, 46
-
-
-def _headline_block(kicker: Optional[str], headline: str, headline_font: str, width: int) -> tuple:
-    left = int(width * 0.14)
-    size, big_lines = fit_headline(headline.upper(), headline_font, _HEAD_WEIGHT, width - left - PAD - 40, 2, 92, 58,
-                                   -0.01)
-    kick_lines = wrap_words(kicker, KICKER_FAMILY, 44, 600, int(width * 0.5))[:2] if kicker else []
-    big_top = _TOP + (len(kick_lines) * _KICK_PITCH + 14 if kick_lines else 0)
-    big_pitch = int(size * 1.22)
-    return size, big_lines, kick_lines, big_top, big_pitch, big_top + big_pitch * len(big_lines)
-
-
-def photo_size(kicker: Optional[str], headline: str, headline_font: str = DEFAULT_FAMILY,
-               canvas_size: Tuple[int, int] = (1080, 1080)) -> Tuple[int, int]:
-    """The picture's own space, under the headline: the words can't land on a face that isn't there."""
-    width, height = canvas_size
-    return width, height - _headline_block(kicker, headline, headline_font, width)[-1]
 
 
 def _swoosh(width: int, height: int) -> List[List[float]]:
@@ -108,16 +88,24 @@ def build_document(
     button_ink = deep if contrast_ratio(deep, button_fill) >= 7 else "#0E1A10"
     layers: List[Dict] = []
 
-    hw, left, top, kick_pitch = _HEAD_WEIGHT, int(width * 0.14), _TOP, _KICK_PITCH
-    size, big_lines, kick_lines, big_top, big_pitch, block_bottom = _headline_block(
-        kicker, headline, headline_font, width)
     layers.append({"type": "ai_generated_background", "url": scene_url, "x": 0, "y": 0, "width": width,
-                   "height": height, "fit": "stand", "stand_height": height - block_bottom})
+                   "height": height, "fit": "cover", "focus": (0.5, 0.6)})
+
+    big_text = headline.upper()
+    hw = 800
+    left = int(width * 0.14)
+    size, big_lines = fit_headline(big_text, headline_font, hw, width - left - PAD - 40, 2, 92, 58, -0.01)
+    kick_lines = wrap_words(kicker, KICKER_FAMILY, 44, 600, int(width * 0.5))[:2] if kicker else []
+    kick_pitch = 46
+    top = 190
+    big_top = top + (len(kick_lines) * kick_pitch + 14 if kick_lines else 0)
+    big_pitch = int(size * 1.22)
+    block_bottom = big_top + big_pitch * len(big_lines)
     # Deep wash through the top and the headline block, fading out above the person (§1.6).
     layers.append({"type": "shape", "shape": "vgradient", "x": 0, "y": 0, "width": width,
                    "height": block_bottom + 10, "color": WASH, "from_alpha": 224, "to_alpha": 206})
     layers.append({"type": "shape", "shape": "vgradient", "x": 0, "y": block_bottom + 10, "width": width,
-                   "height": 110, "color": WASH, "from_alpha": 206, "to_alpha": 0})
+                   "height": 220, "color": WASH, "from_alpha": 206, "to_alpha": 0})
 
     first, second = _swoosh(width, height)
     for pts in (first, second):

@@ -65,7 +65,7 @@ from ..visual_slots import resolve_nigerian_setting
 from ..layer2_generation import REPRESENTATION_BLOCK, generate_scene
 from .brand_tokens import bold_panel_colors
 from .legibility import assert_legible
-from ._text_metrics import text_width, wrap_text
+from ._text_metrics import wrap_text
 from .tokens import AdFormatDef, PLACEHOLDER_TOKENS
 from app.agents.social_media_manager.services.document_renderer_service import DocumentRendererService
 
@@ -150,7 +150,6 @@ def build_document(
     canvas_size: Tuple[int, int] = (1080, 1080),
     tokens: Dict[str, str] = None,
     show_breaking_news_banner: bool = False,
-    business_name: str = "",
 ) -> Dict:
     """
     photo_url: a real photo — either a Layer 2 generated scene (via
@@ -165,8 +164,6 @@ def build_document(
     never a fixed hex, same as every other coloured element in this
     format. Defaults to False — every existing caller keeps rendering
     exactly as before unless it opts in.
-
-    business_name: whose news it is, in plain words beside the date. Never a logo (§6.8).
     """
     if _SENSATIONAL_LABEL.search(headline) or (secondary_line and _SENSATIONAL_LABEL.search(secondary_line)):
         raise SensationalLabelRejected(
@@ -186,20 +183,12 @@ def build_document(
 
     headline_lines = wrap_text(headline, max_text_width, _FONT_HEADLINE, 700)
     secondary_lines = wrap_text(secondary_line, max_text_width, _FONT_SECONDARY) if secondary_line else []
-    meta = " · ".join(x for x in (business_name.strip(), date_stamp) if x)
-    meta_lines = [meta] if meta else []
-    if meta and text_width(meta, _FONT_DATE, 700) > max_text_width:
-        meta_lines = [x for x in (business_name.strip(), date_stamp) if x]
-    meta_pitch = int(_FONT_DATE * 1.3)
     bar_content_height = (
         2 * _PADDING
         + len(headline_lines) * _LINE_HEIGHT_HEADLINE
         + (24 + len(secondary_lines) * _LINE_HEIGHT_SECONDARY if secondary_lines else 0)
-        + (24 + _FONT_DATE + (len(meta_lines) - 1) * meta_pitch if meta_lines else 0)
+        + (24 + _FONT_DATE if date_stamp else 0)
     )
-    if business_name.strip():
-        # Naming the business may add one line; that line never costs the client the ad.
-        max_bar_zone_height += meta_pitch if date_stamp and len(meta_lines) > 1 else 0 if date_stamp else 24 + _FONT_DATE
     _check_bar_fits(bar_content_height, max_bar_zone_height)
 
     # Live-confirmed real failure: a headline + date_stamp with no
@@ -226,25 +215,39 @@ def build_document(
     })
 
     if show_breaking_news_banner:
-        # A two-tone tag standing on the headline bar, as on a TV lower third — deliberately not any
-        # one broadcaster's exact wordmark (§2.8 point 2), and every colour is this brand's own token.
-        # It used to sit at the top of the photo, where it covered the person's head.
-        _tag_h, _tag_pad, _tag_size = 76, 24, 46
+        # Two-tone banner sitting in the photo zone's upper-left, the same
+        # generic CONVENTION real outlets/advertisers use — deliberately
+        # not any one broadcaster's exact wordmark (§2.8 point 2) — but
+        # every colour in it comes from THIS brand's own tokens
+        # (_banner_colors/t["field"]/t["ink"]), never an invented hex.
+        _banner_x, _banner_y = 40, 48
+        _banner_w = int(width * 0.58)
+        _banner_bar_h = 84
         _bar_fill, _bar_text = _banner_colors(t)
-        x = _PADDING
-        for word, fill, ink in (("BREAKING", t["field"], t["ink"]), ("NEWS", _bar_fill, _bar_text)):
-            w = int(text_width(word, _tag_size, 700)) + 2 * _tag_pad
-            z += 1
-            layers.append({
-                "type": "shape", "z_index": z, "shape": "rect",
-                "x": x, "y": bar_y - _tag_h, "width": w, "height": _tag_h, "fill_color": fill,
-            })
-            z += 1
-            layers.append({
-                "type": "text", "z_index": z, "content": word, "x": x + _tag_pad, "y": bar_y - _tag_h + 12,
-                "font_size": _tag_size, "font_weight": 700, "color": ink,
-            })
-            x += w
+        z += 1
+        layers.append({
+            "type": "shape", "z_index": z, "shape": "rect",
+            "x": _banner_x, "y": _banner_y, "width": _banner_w, "height": _banner_bar_h,
+            "fill_color": _bar_fill,
+        })
+        z += 1
+        layers.append({
+            "type": "text", "z_index": z, "content": "BREAKING",
+            "x": _banner_x + 24, "y": _banner_y + 14,
+            "font_size": 52, "font_weight": 700, "color": _bar_text,
+        })
+        z += 1
+        layers.append({
+            "type": "shape", "z_index": z, "shape": "rect",
+            "x": _banner_x, "y": _banner_y + _banner_bar_h, "width": _banner_w, "height": _banner_bar_h,
+            "fill_color": t["field"],
+        })
+        z += 1
+        layers.append({
+            "type": "text", "z_index": z, "content": "NEWS",
+            "x": _banner_x + 24, "y": _banner_y + _banner_bar_h + 14,
+            "font_size": 52, "font_weight": 700, "color": t["ink"],
+        })
 
     # The panel is now a dark, on-brand-tinted plate — not flat white —
     # reusing the exact same brand-derived colour as the banner
@@ -289,7 +292,7 @@ def build_document(
         })
         content_y += len(secondary_lines) * _LINE_HEIGHT_SECONDARY + 24
 
-    for i, line in enumerate(meta_lines):
+    if date_stamp:
         # Same panel text colour, not the raw accent — the raw accent is
         # too close in hue to the darkened panel it would sit on to
         # guarantee contrast (two shades of the same colour rarely
@@ -297,8 +300,8 @@ def build_document(
         # bold weight, same as before.
         z += 1
         layers.append({
-            "type": "text", "z_index": z, "content": line,
-            "x": _PADDING, "y": content_y + i * meta_pitch, "font_size": _FONT_DATE, "font_weight": 700, "color": _panel_text,
+            "type": "text", "z_index": z, "content": date_stamp,
+            "x": _PADDING, "y": content_y, "font_size": _FONT_DATE, "font_weight": 700, "color": _panel_text,
         })
 
     document = {
