@@ -31,7 +31,7 @@ from zoneinfo import ZoneInfo
 
 from bson import ObjectId
 
-from . import handover, memory
+from . import handover, labels, memory
 from . import situation as sit
 from . import voice
 from .entities import CONVERSATIONS, IDENTITIES, MESSAGES, OUTBOX, Direction, Kind, now
@@ -60,7 +60,7 @@ def models() -> dict:
 
 
 MODEL = models()["reply"]
-AGENT_ACTOR = "uri-agent"
+AGENT_ACTOR = labels.AGENT_ACTOR
 
 INTENTS = ("purchase", "booking", "product_question", "support", "complaint",
            "praise", "engagement", "spam", "other")
@@ -688,7 +688,7 @@ def instructions_note(sources: list[dict]) -> str:
             "reply that does every part of each of them, its next step included, as well as answering.\n")
 
 
-def chat_note(notes: str, with_team: str) -> str:
+def chat_note(notes: str, with_team: str, client: bool = False) -> str:
     """How to use what is known about the rest of this chat. Empty for a short chat with nothing
     passed to a person, so those get exactly the prompt they had before."""
     out = ""
@@ -704,6 +704,10 @@ def chat_note(notes: str, with_team: str) -> str:
                 "that same thing and the sources don't settle it, say in fresh words that the team still has it and "
                 "will reply here, without a time (action \"answer\", unanswered []). Hand off again only for something "
                 "new that needs a person.\n")
+    if client:
+        out += ("   - This person is ALREADY a customer. Help them like one: answer, sort out what they need, take an "
+                "order if they ask. Never invite them to sign up, start a trial, book a demo or get started, and never "
+                "introduce the business to them.\n")
     return out
 
 
@@ -778,7 +782,7 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
                       language_rule: str = "", length_rule: str = "",
                       situation_note: str = "", assistant_names: Optional[list[str]] = None,
                       goal: str = "", examples: Optional[list[dict]] = None, notes: str = "",
-                      with_team: str = "") -> dict:
+                      with_team: str = "", client: bool = False) -> dict:
     # Short ids: a model copying a 24-character FAQ id back garbles one often enough that
     # a good reply was thrown out as "cited a source that doesn't exist".
     short = {f"S{i}": s["id"] for i, s in enumerate(sources, 1)}
@@ -790,7 +794,7 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
         identity_note=identity_note(list(assistant_names or []), business_name),
         goal_note=goal_note(goal),
         instructions_note=instructions_note(sources),
-        chat_note=chat_note(notes, with_team),
+        chat_note=chat_note(notes, with_team, client),
         language_rule=language_rule or voice.ENGLISH_RULE,
         length_rule=length_rule or voice.DEFAULT_LENGTH_RULE,
         public_note=("This is a PUBLIC comment reply that everyone can see: never ask for "
@@ -946,7 +950,7 @@ def _rank(draft: dict) -> tuple:
 async def think(text: str, earlier: list[dict], *, sources: list[dict], kind: str, platform: str,
                 business_name: str, profile: Optional[dict], settings: dict, llms: dict,
                 voice_for: Callable[[str], Awaitable[tuple]], examples: Optional[list[dict]] = None,
-                at: Optional[datetime] = None, notes: str = "", with_team: str = "") -> dict:
+                at: Optional[datetime] = None, notes: str = "", with_team: str = "", client: bool = False) -> dict:
     """Everything between a stored message and the send/hold decision. Production (suggest) and
     the quality check (evals) both call this, so the test measures what customers get."""
     names = settings.get("assistant_names") or []
@@ -966,8 +970,8 @@ async def think(text: str, earlier: list[dict], *, sources: list[dict], kind: st
                                  style=style, banned=banned + compiled["banned"],
                                  language_rule=compiled["language_rule"], length_rule=compiled["length_rule"],
                                  situation_note=situation_section(compiled), assistant_names=names,
-                                 goal=(settings.get("goal") or "") if settings.get("goal_enabled", True) else "",
-                                 examples=examples, notes=notes, with_team=with_team)
+                                 goal=(settings.get("goal") or "") if settings.get("goal_enabled", True) and not client else "",
+                                 examples=examples, notes=notes, with_team=with_team, client=client)
 
     draft = await write(llms["reply"])
     # Before a customer is told "someone will get back to you", a stronger model gets one try.
@@ -1035,6 +1039,7 @@ async def _history(db, workspace_id: str, conversation_id: str) -> list[dict]:
 
     return [{"id": str(r["_id"]), "direction": r.get("direction"), "text": text_of(r),
              "actor_id": r.get("actor_id", ""),
+             "automatic": bool(r.get("automatic")),      # the WhatsApp app's own greeting or away message
              "approved_draft": bool(r.get("approved_draft"))
              or (r.get("text") or "").strip() in sent_drafts,
              "provider_message_id": r.get("provider_message_id"),
@@ -1132,7 +1137,7 @@ async def suggest(db, workspace_id: str, conversation_id: str, llm: Llm = openai
                           platform=conv.get("platform", "facebook"), business_name=ctx["business_name"],
                           profile=ctx["profile"], settings=settings, llms=steps, voice_for=ctx["voice_for"],
                           examples=ctx["examples"], notes=memory.as_text(remembered),
-                          with_team=(waiting or {}).get("summary", ""))
+                          with_team=(waiting or {}).get("summary", ""), client=labels.has(conv, labels.CLIENTS))
     cls, situation, compiled, draft, brand_voice = (thought["classification"], thought["situation"],
                                                     thought["compiled"], thought["draft"], thought["brand_voice"])
 
@@ -1213,7 +1218,7 @@ def _activity(history: list[dict], at: datetime, conv: Optional[dict] = None) ->
         auto_sent = MAX_AUTO_REPLIES_PER_HOUR - 1
     # Sending URI's draft unchanged is approving it, not taking the conversation over.
     human_replied = any(
-        m["actor_id"] != AGENT_ACTOR and not m.get("approved_draft")
+        m["actor_id"] != AGENT_ACTOR and not m.get("approved_draft") and not m.get("automatic")
         and (_aware(m.get("received_at")) or at) > _handoff_since(conv, at)
         for m in outbound)
     return auto_sent, human_replied
@@ -1287,8 +1292,33 @@ async def process_inbound(db, workspace_id: str, conversation_id: str, message_i
     return out
 
 
+async def _stay_out(db, workspace_id: str, conv: dict, message_id: str, settings: dict, why: dict) -> dict:
+    """Jane leaves this chat to people (labels.py). Nothing is read by a model or sent. The team is told
+    about a labelled client, because nobody else will answer; a private chat stays private."""
+    out = {"status": "left_to_people", "reason": why["text"], "code": why["code"]}
+    if why["code"] != "label" or not settings["auto_reply_enabled"]:
+        return out
+    rows = await _history(db, workspace_id, str(conv["_id"]))
+    target = next((m for m in rows if m["id"] == message_id), None)
+    if not target or _activity(rows, now(), conv)[1]:
+        return out                              # a person is already in this chat
+    reason = f"Labelled {why['label']}, so Jane leaves it to you"
+    await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {"needs_human": True, "handoff_reason": reason}})
+    name = await _customer_name(db, conv)
+    note = {"title": f"{name} sent you a message", "next_step": "Open the chat and reply to them.", "new": False,
+            "summary": f"They're labelled {why['label']}, so Jane left this one for you."}
+    await _tell_team(db, workspace_id, conv, target, note, reason, "", settings)
+    return out
+
+
 async def _answer(db, workspace_id: str, conversation_id: str, message_id: str, llm: Llm, transport) -> dict:
     settings = await load_settings(db, workspace_id)
+    # First of all: is this a chat Jane may speak in? Labels beat rules, instructions and fixed messages.
+    if ObjectId.is_valid(conversation_id):
+        chat = await db[CONVERSATIONS].find_one({"_id": ObjectId(conversation_id), "workspace_id": workspace_id})
+        why = await labels.quiet(db, workspace_id, chat)
+        if why:
+            return await _stay_out(db, workspace_id, chat, message_id, settings, why)
     try:
         from . import rules
         handled = await rules.run_rules(db, workspace_id, conversation_id, message_id, llm, transport)
@@ -1499,6 +1529,15 @@ async def _tell_team(db, workspace_id: str, conv: dict, target: dict, note: dict
                                  settings["alert_emails"])
 
 
+async def _someone_answered(db, workspace_id: str, conversation_id: str, history: list[dict]) -> bool:
+    """Did a person reply while Jane was writing?"""
+    seen = {m["id"] for m in history}
+    rows = await db[MESSAGES].find({"workspace_id": workspace_id, "conversation_id": conversation_id,
+                                    "direction": Direction.OUTBOUND.value}).sort("received_at", -1).to_list(5)
+    return any(str(r["_id"]) not in seen and r.get("actor_id") not in (AGENT_ACTOR, "", None)
+               and not r.get("automatic") for r in rows)
+
+
 async def _process_inbound(db, workspace_id: str, conversation_id: str, message_id: str,
                            llm: Llm, transport, settings: dict) -> dict:
     result = await suggest(db, workspace_id, conversation_id, llm, message_id, with_orders=True)
@@ -1507,7 +1546,8 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
     conv, history, cls, draft = (result["conv"], result["history"],
                                  result["classification"], result["draft"])
     # Someone ready to buy or book is a lead: it shows in Audience and the Ad leads view.
-    if cls["intent"] in ("purchase", "booking") and not conv.get("lead_stage"):
+    # A client who buys again is not a new lead.
+    if cls["intent"] in ("purchase", "booking") and not conv.get("lead_stage") and not labels.has(conv, labels.CLIENTS):
         await db[CONVERSATIONS].update_one({"_id": conv["_id"], "lead_stage": {"$in": [None, ""]}},
                                            {"$set": {"lead_stage": "new", "lead_interest": target_text(result)}})
 
@@ -1516,6 +1556,15 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
     inbound = [m for m in history if m["direction"] == Direction.INBOUND.value]
     if inbound and inbound[-1]["id"] != result["target"]["id"]:
         return {"status": "superseded"}
+
+    # Jane takes a few seconds to write. If the owner labelled the chat or answered it meanwhile,
+    # what she wrote stays unsent.
+    fresh = await db[CONVERSATIONS].find_one({"_id": conv["_id"]}) or conv
+    why = await labels.quiet(db, workspace_id, fresh)
+    if why:
+        return await _stay_out(db, workspace_id, fresh, result["target"]["id"], settings, why)
+    if await _someone_answered(db, workspace_id, conversation_id, history):
+        return {"status": "answered_by_person"}
 
     result["llm"] = roles(llm)["reply"]
     send, reason = verdict(settings, conv, history, cls, draft)
