@@ -24,24 +24,43 @@ def test_words_match_the_destination(dest, cta, saved, expected):
     assert (button["text"], button["contact"]) == expected
 
 
+def box(layer):
+    if layer["type"] == "icon":
+        return layer["x"], layer["x"] + layer["size"]
+    if layer["type"] == "text":
+        return layer["x"], layer["x"] + cta_footer.text_width(
+            layer["content"], layer["font_family"], layer["font_size"], layer["font_weight"])
+    return layer["x"], layer["x"] + layer["width"]
+
+
 @pytest.mark.parametrize("contact", ["urisocial.com", "a-very-long-business-name-indeed.com.ng", ""])
-@pytest.mark.parametrize("logo", [None, "https://example.com/logo.png"])
-@pytest.mark.parametrize("side", ["bottom_left", "top_right"])
+@pytest.mark.parametrize("position", [None, "bottom_left", "bottom_center", "bottom_right"])
 @pytest.mark.parametrize("size", ["small", "large"])
-def test_nothing_beside_the_button_overlaps_or_leaves_its_place(contact, logo, side, size):
-    layers, _ = cta_footer.footer_layers(
-        {"text": "Message us on WhatsApp", "contact": contact, "icon": "whatsapp"}, "Uri Social", logo,
-        cta_footer.Place("#FFFFFF", 56, 1024, 1012), PLACEHOLDER_TOKENS, 0, logo_position=side, logo_size=size)
-    boxes = []
-    for l in layers:
-        if l["type"] == "shape" or l["type"] == "brand_asset":
-            boxes.append((l["x"], l["x"] + l["width"]))
-        elif l["type"] == "text" and l["content"] != "Message us on WhatsApp":
-            w = cta_footer.text_width(l["content"], cta_footer.FAMILY, l["font_size"], l["font_weight"])
-            boxes.append((l["x"] - w, l["x"]) if l["text_align"] == "rm" else (l["x"], l["x"] + w))
-    boxes.sort()
-    assert boxes[0][0] >= cta_footer.PAD - 1 and boxes[-1][1] <= 1080 - cta_footer.PAD + 1
-    assert all(a[1] < b[0] for a, b in zip(boxes, boxes[1:]))
+@pytest.mark.parametrize("look", ["button", "line", "under"])
+@pytest.mark.parametrize("button", [{"text": "Message us on WhatsApp", "icon": "whatsapp"},
+                                    {"text": "Learn More", "icon": "arrow-right"}])
+def test_nothing_in_the_row_overlaps_or_leaves_it(contact, position, size, look, button):
+    logo = cta_footer.logo_layer("https://example.com/logo.png", position, size, 44, 1080) if position else None
+    layers = cta_footer.row_layers({**button, "contact": contact}, "Uri Social",
+                                   cta_footer.Place("#FFFFFF", 56, 1024, 1006), PLACEHOLDER_TOKENS, look, 0, logo)
+    pill = next((l for l in layers if l.get("shape") == "rounded_rect"), None)
+    boxes = [box(l) for l in layers]
+    assert min(b[0] for b in boxes) >= 55 and max(b[1] for b in boxes) <= 1025
+    inside = []
+    if pill:
+        assert pill["height"] == cta_footer.PILL_H <= 60  # compact
+        inside = [b for l, b in zip(layers, boxes) if l is not pill and l["type"] != "brand_asset"
+                  and box(pill)[0] <= b[0] <= box(pill)[1]]
+        assert all(b[0] >= box(pill)[0] + 20 and b[1] <= box(pill)[1] - 20 for b in inside)
+    rest = sorted(b for l, b in zip(layers, boxes) if b not in inside)
+    assert all(a[1] <= b[0] + 1 for a, b in zip(rest, rest[1:]))
+
+
+def test_the_slim_line_reads_as_a_sentence():
+    assert cta_footer.said_as_a_line({"text": "Learn More", "contact": "urisocial.com", "icon": "arrow-right"}) == (
+        "Learn more at ", "urisocial.com")
+    assert cta_footer.said_as_a_line({"text": "Message us on WhatsApp", "contact": "", "icon": "whatsapp"}) == (
+        "", "Message us on WhatsApp")
 
 
 def test_the_ads_own_destination_reaches_the_style():

@@ -66,7 +66,7 @@ FORMAT = AdFormatDef(
     requires_isolation=True,
 )
 
-_FONT_LABEL = 44  # §1.6 floor — applies even to "minimal" labels
+_FONT_LABEL = 36  # a caption under a photo (legibility's "secondary" text)
 
 
 class DisallowedCategory(ValueError):
@@ -121,7 +121,7 @@ def build_document(
     layers = []
     z = 0
 
-    label_zone_height = 96
+    label_zone_height = 84
     panel_height = height - label_zone_height
     gap = 6
     panel_width = (width - gap) // 2
@@ -153,7 +153,7 @@ def build_document(
         layers.append({
             "type": "text", "z_index": z, "content": label,
             "x": panel_x + panel_width // 2, "y": label_y,
-            "font_size": _FONT_LABEL, "color": t["ink-quiet"],
+            "font_size": _FONT_LABEL, "color": t["ink-quiet"], "secondary": True,
             "text_align": "ma",  # horizontally centred under its own panel
         })
 

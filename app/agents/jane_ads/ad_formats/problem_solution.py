@@ -62,6 +62,8 @@ _FONT_SMALLEST = 46
 _MAX_LINES = 2
 _ZONE_TEXT_PADDING = 48
 _LINE_PITCH = 1.22
+_LOGO_GAP = 14
+_ROOM = cta_footer.ROOM["button"]
 
 
 class TextOverflowsBand(ValueError):
@@ -80,18 +82,21 @@ def _fit_band_text(text: str, zone_name: str, family: str, width: int) -> Tuple[
 
 def layout(
     problem_text: str, solution_text: str, headline_font: str = DEFAULT_FONT,
-    canvas_size: Tuple[int, int] = (1080, 1080),
+    canvas_size: Tuple[int, int] = (1080, 1080), logo_height: int = 0,
 ) -> Dict:
-    """Where everything goes, worked out from the words before any picture is drawn:
+    """logo_height: room kept above the first headline for a logo at the top of the ad.
+    Where everything goes, worked out from the words before any picture is drawn:
     {"problem"/"solution": (size, lines, band height), "photos": (width, height of both scenes)}."""
     width, height = canvas_size
     out, bands = {}, 0
     for name, text in (("problem", problem_text), ("solution", solution_text)):
         size, lines = _fit_band_text(text, name, headline_font, width)
         band = len(lines) * int(size * _LINE_PITCH) + _ZONE_TEXT_PADDING
+        if logo_height and name == "problem":
+            band += logo_height + _LOGO_GAP
         out[name] = (size, lines, band)
         bands += band
-    out["photos"] = (width, (height - cta_footer.HEIGHT - bands) // 2 * 2)
+    out["photos"] = (width, (height - _ROOM - bands) // 2 * 2)
     return out
 
 
@@ -181,11 +186,9 @@ def build_document(
     business_name: str = "",
     canvas_size: Tuple[int, int] = (1080, 1080),
     tokens: Dict[str, str] = None,
-    brand_logo_url: str = None,
     headline_font: str = DEFAULT_FONT,
-    logo_position: str = "",
-    logo_size: str = "",
-    logo_look: str = "as_is",
+    row_logo: Optional[Dict] = None,
+    top_logo: Optional[Dict] = None,
 ) -> Dict:
     """
     problem_image_url / solution_image_url: the two halves of the one
@@ -195,9 +198,11 @@ def build_document(
     problem, an outcome-stated solution (§2.3's caller-side guarantee, not
     enforced here — see module docstring's hard check 1).
     button: destination.ad_button() — see cta_footer.py.
+    top_logo / row_logo: the brand's logo (cta_footer.logo_layer), above the first headline or beside the
+    button, whichever the brand chose.
     """
     t = tokens or PLACEHOLDER_TOKENS
-    plan = layout(problem_text, solution_text, headline_font, canvas_size)
+    plan = layout(problem_text, solution_text, headline_font, canvas_size, top_logo["height"] if top_logo else 0)
     width, photos_height = plan["photos"]
     scene_h = photos_height // 2
     panel_color, panel_text = bold_panel_colors(t)
@@ -215,23 +220,25 @@ def build_document(
                            "y": first + i * pitch, "text_align": "lm"})
 
     top = plan["problem"][2]
-    band("problem", 0, top)
+    room = top_logo["height"] + _LOGO_GAP if top_logo else 0
+    band("problem", room, top - room)
+    if top_logo:
+        layers[0].update(y=0, height=top)
+        layers.append(dict(top_logo))
     for i, url in enumerate((problem_image_url, solution_image_url)):
         layers.append({"type": "ai_generated_background", "url": url,
                        "x": 0, "y": top + i * scene_h, "width": width, "height": scene_h})
     below = top + photos_height
-    band("solution", below, canvas_size[1] - cta_footer.HEIGHT - below)
+    band("solution", below, canvas_size[1] - _ROOM - below)
     # The same panel goes on down behind the website and button.
-    layers.append({"type": "shape", "shape": "rect", "x": 0, "y": canvas_size[1] - cta_footer.HEIGHT,
-                   "width": width, "height": cta_footer.HEIGHT, "fill_color": panel_color})
+    layers.append({"type": "shape", "shape": "rect", "x": 0, "y": canvas_size[1] - _ROOM,
+                   "width": width, "height": _ROOM, "fill_color": panel_color})
     for z, layer in enumerate(layers, start=1):
         layer["z_index"] = z
-    footer, _ = cta_footer.footer_layers(
-        button, business_name, brand_logo_url,
+    layers.extend(cta_footer.row_layers(
+        button, business_name,
         cta_footer.Place(panel_color, _ZONE_TEXT_PADDING, width - _ZONE_TEXT_PADDING,
-                         canvas_size[1] - cta_footer.HEIGHT // 2), t, len(layers),
-        logo_position=logo_position, logo_size=logo_size, logo_look=logo_look)
-    layers.extend(footer)
+                         cta_footer.middle_of_row(canvas_size[1], "button")), t, "button", len(layers), row_logo))
 
     document = {
         "canvas": {"width": canvas_size[0], "height": canvas_size[1], "background_color": t["surface"]},

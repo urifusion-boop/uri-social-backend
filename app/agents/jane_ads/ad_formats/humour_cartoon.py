@@ -120,9 +120,9 @@ def build_document(
     for z, layer in enumerate(layers, start=1):
         layer["z_index"] = z
     layers.extend(cta_footer.fade_layers(width, height, panel_color, 1))  # over the art only
-    footer, _ = cta_footer.footer_layers(button, business_name, None,
-        cta_footer.Place(panel_color, _PAD, width - _PAD, height - cta_footer.HEIGHT // 2), t, len(layers))
-    layers.extend(footer)
+    layers.extend(cta_footer.row_layers(
+        button, business_name, cta_footer.Place(panel_color, _PAD, width - _PAD,
+                                                cta_footer.middle_of_row(height, "button")), t, "button", len(layers)))
 
     document = {
         "canvas": {"width": width, "height": height, "background_color": t["surface"]},

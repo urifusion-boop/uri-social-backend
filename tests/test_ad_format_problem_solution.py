@@ -123,23 +123,22 @@ class TestBuildDocument:
         text = [l["content"] for l in doc()["layers"] if l["type"] == "text"]
         assert "Learn More" in text and "urisocial.com" in text
 
-    def test_logo_sits_on_the_strip_on_the_side_the_brand_chose(self):
-        left = next(l for l in doc(brand_logo_url=LOGO_URL)["layers"] if l["type"] == "brand_asset")
-        right = next(l for l in doc(brand_logo_url=LOGO_URL, logo_position="top_right", logo_size="large")["layers"]
-                     if l["type"] == "brand_asset")
-        assert left["x"] < 540 < right["x"]
-        assert right["height"] > left["height"]
-        assert left["y"] > 1080 - cta_footer.HEIGHT
+    @pytest.mark.parametrize("position", ["top_left", "top_right", "bottom_left", "bottom_right"])
+    def test_the_logo_is_where_the_brand_chose_and_off_the_people(self, position):
+        logo = cta_footer.logo_layer(LOGO_URL, position, "large", 32, 1080)
+        d = doc(**{"top_logo" if position.startswith("top") else "row_logo": logo})
+        assert check_legibility(d, PLACEHOLDER_TOKENS) == []
+        mark = next(l for l in d["layers"] if l["type"] == "brand_asset")
+        assert (mark["x"] < 540) == position.endswith("left") and (mark["y"] < 540) == position.startswith("top")
+        for scene in (l for l in d["layers"] if l["type"] == "ai_generated_background"):
+            assert mark["y"] + mark["height"] <= scene["y"] or mark["y"] >= scene["y"] + scene["height"]
+        if position.startswith("top"):
+            assert mark["y"] + mark["height"] < min(l["y"] - l["font_size"] / 2 for l in d["layers"] if l["type"] == "text")
 
     def test_the_solution_panel_carries_on_behind_the_button(self):
         panels = [l for l in doc()["layers"] if l["type"] == "shape" and l["width"] == 1080]
-        assert {p["fill_color"] for p in panels if p["y"] + p["height"] > 1080 - cta_footer.HEIGHT} == {
+        assert {p["fill_color"] for p in panels if p["y"] + p["height"] > 900} == {
             bold_panel_colors(PLACEHOLDER_TOKENS)[0]}
-
-    @pytest.mark.parametrize("kw", [{}, {"brand_logo_url": LOGO_URL}, {"brand_logo_url": LOGO_URL, "logo_look": "tint"},
-                                    {"brand_logo_url": LOGO_URL, "logo_position": "bottom_right"}])
-    def test_passes_the_legibility_check(self, kw):
-        assert check_legibility(doc(**kw), PLACEHOLDER_TOKENS) == []
 
     def test_text_too_long_for_its_band_is_refused(self):
         with pytest.raises(TextOverflowsBand):

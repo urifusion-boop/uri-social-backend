@@ -8,16 +8,18 @@ import pytest
 from PIL import Image
 
 from app.agents.jane_ads import vsg01_orchestrator as v
-from app.agents.jane_ads.ad_formats import price_led_offer, text_only
+from app.agents.jane_ads.ad_formats import cta_footer, price_led_offer, text_only
 from app.agents.jane_ads.ad_formats.legibility import check_legibility
 from app.agents.jane_ads.ad_formats.tokens import PLACEHOLDER_TOKENS as T
 from app.agents.social_media_manager.services.document_renderer_service import DocumentRendererService as R
+from app.utils.fonts import text_width
 
 BUTTON = {"text": "Learn More", "contact": "urisocial.com", "icon": "arrow-right"}
-BC = {"_ad_button": BUTTON, "logo_position": "bottom_left"}
+BC = {"_ad_button": BUTTON, "logo_position": "top_left", "logo_size": "large", "font_style": "modern_sans"}
 LOGO, PHOTO = "https://x.test/logo.png", "https://x.test/photo.png"
 REAL_LOOK = v._logo_look
 LOOK = AsyncMock(return_value="as_is")
+RENDER = AsyncMock(side_effect=OSError("no pictures in tests"))
 OFFER = {"offer_text": "Free setup this week", "price_or_terms": "₦15,000 a month"}
 QUOTE = {"quote": "I stopped losing orders", "attribution": "Amaka N.", "star_rating": 5}
 CONTENT = {
@@ -47,20 +49,22 @@ CONTENT = {
 }
 
 
-def make(fid, **kw):
+def make(fid, bc=None, **kw):
     patches = [patch.object(v, name, new=AsyncMock(return_value=value)) for name, value in CONTENT[fid].items()]
     patches += [patch.object(v, "generate_scene", new=AsyncMock(return_value=PHOTO)),
                 patch.object(v, "_generate_elegant_background", new=AsyncMock(return_value=PHOTO)),
                 patch.object(v, "verify_skin_rendering", new=AsyncMock(
                     return_value={"contains_person": False, "matches_target_range": True})),
                 patch.object(v, "_logo_look", new=LOOK)]
+    if RENDER:
+        patches.append(patch.object(R, "render_to_png", new=RENDER))
     photo = None if fid in ("SEED-101",) else PHOTO
     extra = {"day30_photo_url": PHOTO} if fid == "SEED-078" else {}
     for p in patches:
         p.start()
     try:
         return asyncio.run(v._BUILDERS[fid]("Uri Social", "software", "d", T, photo_url=photo, brand_logo_url=LOGO,
-                                            brand_context=BC, **extra, **kw))
+                                            brand_context=bc or BC, **extra, **kw))
     finally:
         for p in patches:
             p.stop()
@@ -71,22 +75,73 @@ def words(doc):
 
 
 def test_every_button_style_is_covered_here():
-    assert set(CONTENT) | {"SEED-080", "SEED-089"} == v._BUTTON_FORMAT_IDS
+    assert set(CONTENT) | {"SEED-080", "SEED-089"} == v._BUTTON_FORMAT_IDS == set(cta_footer.LOOKS)
 
 
+def action(doc):
+    return next(l for l in doc["layers"] if l["type"] == "text" and l["content"] in ("Learn More", "Learn more at "))
+
+
+def box(l):
+    if l["type"] != "text":
+        return l["x"], l["y"], l["x"] + l["width"], l["y"] + l["height"]
+    w = text_width(l["content"], l["font_family"], l["font_size"], l.get("font_weight", 400), l.get("tracking", 0))
+    anchor = l.get("text_align") or "la"
+    x = l["x"] - {"l": 0, "m": w / 2, "r": w}[anchor[0]]
+    y = l["y"] - (l["font_size"] / 2 if anchor[1] == "m" else 0)
+    return x, y, x + w, y + l["font_size"]
+
+
+def hit(a, b):
+    return a[0] < b[2] - 2 and b[0] < a[2] - 2 and a[1] < b[3] and b[1] < a[3]
+
+
+POSITIONS = ["top_left", "top_center", "top_right", "bottom_left", "bottom_center", "bottom_right"]
+
+
+@pytest.mark.parametrize("position", POSITIONS)
 @pytest.mark.parametrize("fid", sorted(CONTENT))
-def test_the_style_has_the_button_one_logo_and_nothing_in_its_row(fid):
-    doc = make(fid)
-    assert words(doc).count("Learn More") == 1
+def test_the_logo_is_where_the_playbook_says_and_nothing_overlaps(fid, position):
+    doc = make(fid, {**BC, "logo_position": position})
     assert check_legibility(doc, T) == []
-    assert sum(1 for l in doc["layers"] if l["type"] == "brand_asset") == 1
     assert (doc["canvas"]["width"], doc["canvas"]["height"]) == (1080, 1080)
-    button = next(l for l in doc["layers"] if l.get("content") == "Learn More")
-    for layer in doc["layers"]:  # nothing the style itself says or shows reaches down into the button's row
-        if layer["type"] == "text" and layer["content"] not in ("Learn More", "urisocial.com"):
-            assert layer["y"] + layer["font_size"] < button["y"] - 40, layer
-        if layer["type"] in ("composited_product", "ai_generated_background"):
-            assert layer.get("fit"), "a photo would be squashed into the shorter layout"
+    assert sum("earn" in w for w in words(doc) if w.startswith("Learn")) == 1
+    logos = [l for l in doc["layers"] if l["type"] == "brand_asset"]
+    assert len(logos) == 1
+    middle_x, middle_y = logos[0]["x"] + logos[0]["width"] / 2, logos[0]["y"] + logos[0]["height"] / 2
+    vertical, side = position.split("_")
+    if fid != "SEED-081":  # a receipt's logo heads the receipt, on the chosen side
+        assert (middle_y < 200) if vertical == "top" else (middle_y > 800)
+    if not (side == "center" and vertical == "bottom"):  # there the words beside it decide the side
+        assert {"left": middle_x < 300, "center": abs(middle_x - 540) < 5, "right": middle_x > 780}[side]
+    assert logos[0]["height"] == int(56 * 1.3)  # "large"
+    texts = [l for l in doc["layers"] if l["type"] == "text"]
+    for i, one in enumerate(texts):
+        x0, y0, x1, y1 = box(one)
+        assert x0 >= 0 and y0 >= 0 and x1 <= 1080 and y1 <= 1080, one
+        assert not hit(box(one), box(logos[0])), one
+        assert not any(hit(box(one), box(other)) for other in texts[i + 1:]
+                       if not (one.get("tracking") and other.get("tracking"))), one  # "your / problems" is set tight
+
+
+@pytest.mark.parametrize("fid,button", [(f, look != "line") for f, look in sorted(cta_footer.LOOKS.items()) if f in CONTENT])
+def test_only_ads_that_ask_people_to_act_get_a_button(fid, button):
+    doc = make(fid)
+    pills = [l for l in doc["layers"] if l.get("shape") == "rounded_rect" and l["height"] == cta_footer.PILL_H]
+    assert len([p for p in pills if p["y"] <= action(doc)["y"] <= p["y"] + p["height"]]) == int(button)
+
+
+def test_words_are_in_the_playbooks_fonts():
+    doc = make("SEED-096", {**BC, "primary_font": "geometric_bold", "secondary_font": "rounded_friendly"})
+    fonts = {l["content"]: l["font_family"] for l in doc["layers"] if l["type"] == "text"}
+    assert fonts["₦15,000"] == "Montserrat" and "Nunito" in fonts.values() and "Arial" not in fonts.values()
+    assert {l["font_family"] for l in make("SEED-093")["layers"] if l["type"] == "text"} == {"Inter"}
+
+
+def test_the_workers_head_is_never_cut_off():
+    """Seen on staging 2026-12-11: the picture lost its top, and the tailor's head with it."""
+    photo = next(l for l in make("SEED-098")["layers"] if l["type"] == "ai_generated_background")
+    assert (photo["y"], photo["width"], photo["height"], photo["focus"]) == (0, 1080, 1080, (0.5, 0.0))
 
 
 def behind(doc, x, y):
@@ -101,14 +156,13 @@ def behind(doc, x, y):
 @pytest.mark.parametrize("fid", sorted(CONTENT))
 def test_the_button_is_in_the_design_not_on_a_strip_of_its_own(fid):
     doc = make(fid)
-    row = next(l for l in doc["layers"] if l.get("content") == "urisocial.com")["y"]
-    # Straight up from the gap beside the website, the same colour goes on past the button's row.
-    assert behind(doc, 450, row) == behind(doc, 450, row - 62)
-    if fid in ("SEED-075", "SEED-081", "SEED-097"):  # a card on a background: inside the card, background clean
+    row = action(doc)["y"]
+    if cta_footer.LOOKS[fid] == "under":  # on the picture, close under the card, never in it
         card = max((l for l in doc["layers"] if l.get("shape") == "rounded_rect"), key=lambda l: l["width"] * l["height"])
-        assert card["y"] < row < card["y"] + card["height"] < 1080
-        assert abs(card["y"] - (1080 - card["y"] - card["height"])) <= 2
-        assert not [l for l in doc["layers"] if l.get("shape") == "vgradient"]
+        assert card["y"] + card["height"] + 32 == row - cta_footer.PILL_H // 2
+        assert behind(doc, 60, row) == "ai_generated_background"
+    else:  # the same colour goes on past the row
+        assert behind(doc, 1070, row) == behind(doc, 1070, row - 40)
 
 
 @pytest.mark.parametrize("marks,ground,look", [
@@ -133,15 +187,16 @@ def test_a_badge_logo_keeps_its_detail_on_a_plate():
         assert asyncio.run(REAL_LOOK("u", "#A31961")) == "plate"
 
 
-def test_when_it_cannot_fit_the_ad_is_exactly_what_it_was():
+def test_when_it_cannot_fit_the_ad_is_still_made_whole():
     def build(size, logo, strip):
         if strip:
             raise ValueError("too tall")
         return text_only.build_document("Every message in one place", action_line="Start today", brand_logo_url=logo,
                                         canvas_size=size, tokens=T)
-    doc = asyncio.run(v._with_button(build, "Uri", T, LOGO, BC))
-    assert doc == text_only.build_document("Every message in one place", action_line="Start today",
-                                           brand_logo_url=LOGO, tokens=T)
+    doc = asyncio.run(v._with_button(build, "SEED-097", "Uri", T, LOGO, BC))
+    assert words(doc) == ["Every message", "in one place", "Start today"]
+    logo = next(l for l in doc["layers"] if l["type"] == "brand_asset")
+    assert logo["x"] < 100 and logo["y"] < 100  # still where the brand chose
 
 
 def test_the_styles_own_action_line_gives_way_to_the_button_unless_it_carries_a_number():
@@ -202,20 +257,27 @@ def test_without_a_button_photos_still_keep_their_shape():
         if strip:
             raise ValueError("too tall")
         return price_led_offer.build_document(PHOTO, "₦15,000", canvas_size=size, tokens=T)
-    doc = asyncio.run(v._with_button(build, "Uri", T, LOGO, BC))
+    doc = asyncio.run(v._with_button(build, "SEED-096", "Uri", T, LOGO, BC))
     assert [l["fit"] for l in doc["layers"] if l["type"] == "composited_product"] == ["whole"]
 
 
-def test_the_top_of_a_face_photo_is_never_cut_and_the_band_stays_under_the_chin():
+def test_the_face_has_the_ad_to_itself_above_one_slim_strip():
     doc = make("SEED-082")
     photo = next(l for l in doc["layers"] if l["type"] == "composited_product")
-    band = next(l for l in doc["layers"] if l["type"] == "shape" and 60 < l["height"] < 120)
-    assert band["y"] / photo["height"] * photo["keep_top"] == pytest.approx(0.72, abs=0.01)
-    assert band["y"] + band["height"] <= photo["height"]
+    strip = next(l for l in doc["layers"] if l.get("shape") == "rect")
+    assert strip["height"] <= 170 and photo["height"] == strip["y"]
+    said = next(l for l in doc["layers"] if l.get("content") == "I reply late no more")
+    assert strip["y"] < said["y"] < 1080 and strip["y"] < action(doc)["y"] < 1080
     tall = Image.new("RGB", (900, 1350), (90, 60, 40))
     tall.paste((250, 250, 250), (0, 0, 900, 30))
-    out = R._whole_photo(tall, photo["width"], photo["height"], photo["keep_top"]).convert("RGB")
-    assert min(out.getpixel((540, 8))) > 230
+    out = R._whole_photo(tall, photo["width"], photo["height"], photo["keep_top"], True).convert("RGB")
+    assert min(out.getpixel((540, 8))) > 230 and min(out.getpixel((4, 8))) > 230
+
+
+def test_a_longer_line_wraps_in_the_strip_instead_of_losing_the_button():
+    with patch.dict(CONTENT["SEED-082"], {"_content_text_on_a_face": "I answer every customer before they ask twice"}):
+        doc = make("SEED-082")
+    assert "Learn More" in words(doc) and len([w for w in words(doc) if w.startswith(("I answer", "before"))]) >= 1
 
 
 @pytest.mark.parametrize("size", [(1080, 500), (537, 848)])

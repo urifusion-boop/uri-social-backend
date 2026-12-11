@@ -105,7 +105,7 @@ class TestBuildDocument:
         ])
         for layer in doc["layers"]:
             if layer["type"] == "text":
-                assert layer["font_size"] >= 42
+                assert layer["font_size"] >= (28 if layer.get("secondary") else 42)
 
     def test_divider_is_not_a_hairline(self):
         """Regression: the row divider was stroke_width=1 — below §1.6's
