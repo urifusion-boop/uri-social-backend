@@ -262,3 +262,10 @@ def test_moving_a_chat_is_saved_and_a_new_message_reopens_a_completed_one(w):
     assert conv["status"] == "open" and conv["queue"] == ""
     with pytest.raises(HTTPException):
         run(workdesk.update_desk(cid, body={"queue": "elsewhere"}, db=w.db, brand_ctx=CTX))
+
+
+def test_a_link_is_sent_as_an_address_people_can_tap():
+    from app.agents.inbox.agent import plain_links
+    assert plain_links("Start at [urisocial.com](https://www.urisocial.com/).") == "Start at https://www.urisocial.com/."
+    assert plain_links("[See our plans](https://a.com/p) today") == "See our plans: https://a.com/p today"
+    assert plain_links("Sizes [S, M] (ask us) https://a.com") == "Sizes [S, M] (ask us) https://a.com"

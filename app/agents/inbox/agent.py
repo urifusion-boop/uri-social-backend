@@ -776,6 +776,16 @@ def _unanswered(value: Any) -> bool:
     return value is True or (isinstance(value, str) and value.strip().lower() == "true")
 
 
+def plain_links(text: str) -> str:
+    """"[urisocial.com](https://www.urisocial.com/)" shows as raw brackets in every chat app we send to:
+    keep the address, and the words only when they say more than the address does."""
+    def plain(m: re.Match) -> str:
+        words, url = m.group(1).strip(), m.group(2)
+        bare = lambda v: re.sub(r"^(https?://)?(www\.)?|/$", "", v.strip().lower())
+        return url if not words or bare(words) in bare(url) else f"{words}: {url}"
+    return re.sub(r"\[([^\]\n]*)\]\((https?://[^\s)]+)\)", plain, text)
+
+
 async def draft_reply(text: str, history: list[dict], sources: list[dict], kind: str,
                       platform: str, business_name: str, llm: Llm,
                       language: str = "", style: str = "", banned: Optional[list[str]] = None,
@@ -821,7 +831,7 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
         rid = short.get(str(c).strip(), str(c).strip())
         if rid.startswith("rule:") and rid in known and rid not in asked:
             asked.append(rid)
-    reply = str(data.get("reply") or "").strip()[:1000]
+    reply = plain_links(str(data.get("reply") or "").strip())[:1000]
     cited = [c for c in asked if c in known]
     try:
         confidence = max(0, min(100, int(data.get("confidence") or 0)))
