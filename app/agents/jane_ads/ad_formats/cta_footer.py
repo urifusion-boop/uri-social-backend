@@ -152,7 +152,7 @@ def card_on_picture(document: Dict, height: int, tokens: Dict[str, str], logo_he
     by = min(y, low - group) - card["y"]
     shift([l for l in layers if l is not picture], by)
     document["canvas"]["height"] = picture["height"] = height
-    return Place(bold_panel_colors(tokens)[0], card["x"], card["x"] + card["width"],
+    return Place("#FFFFFF", card["x"], card["x"] + card["width"],
                  card["y"] + card["height"] + _UNDER_GAP + PILL_H // 2), fits
 
 
@@ -214,7 +214,7 @@ def pill_colors(ground: str, tokens: Dict[str, str]) -> Tuple[str, str]:
     deep, on_deep = bold_panel_colors(tokens)
     if contrast_ratio(deep, ground) >= 2.2:
         return deep, on_deep
-    if contrast_ratio("#FFFFFF", ground) > contrast_ratio(tokens["ink"], ground):
+    if contrast_ratio("#FFFFFF", ground) >= 2.2:
         return "#FFFFFF", deep if contrast_ratio(deep, "#FFFFFF") >= 7 else tokens["ink"]
     return tokens["ink"], "#FFFFFF"
 
@@ -246,7 +246,7 @@ def row_layers(button: Dict[str, str], business_name: str, place: Place, tokens:
         left, right = (left + logo["width"] + _GAP, right) if words_right else (left, right - logo["width"] - _GAP)
     if look == "under":
         x, align = (right, "right") if words_right else (left, "left") if logo else ((left + right) / 2, "center")
-        layers += pill_layers(button, x, middle, bold_panel_colors(tokens), right - left, False, align)[0]
+        layers += pill_layers(button, x, middle, pill_colors(ground, tokens), right - left, False, align)[0]
     elif look == "line":
         deep = bold_panel_colors(tokens)[0]
         color = deep if ink != "#FFFFFF" and contrast_ratio(deep, ground) >= 7 else ink

@@ -1121,6 +1121,9 @@ async def _laid_out_with_button(build, style: str, business_name: str, tokens: d
     on_card = cta.card_on_picture(document, height, tokens, logo["height"] if logo and on_top else 0)
     if on_card:
         place, logo_fits = on_card
+        half = (place.right - place.left) // 4
+        place.ground, _ = await _seen_behind(
+            document, (place.left + half, place.middle - cta.PILL_H // 2, place.right - half, place.middle + cta.PILL_H // 2))
     else:
         place, logo_fits = cta.blend_down(document, height, tokens, look), style not in _LOGO_ABOVE or logo_room
         look = "button" if look == "under" else look
@@ -1166,24 +1169,29 @@ def _finish_text(document: dict, brand_context: Optional[dict]) -> None:
     document["layers"] = layers
 
 
-async def _add_logo(document: dict, logo: dict) -> None:
-    """The logo over whatever the ad shows there: in its own colours where they can be read, in one colour
-    where they can't, and on a soft shade where the picture behind it is busy."""
+async def _seen_behind(document: dict, box: tuple) -> tuple:
+    """(the average colour, whether it is busy) of what the ad shows in `box`, words aside."""
     import io as _io
     import numpy as np
     from PIL import Image
     from app.agents.social_media_manager.services.document_renderer_service import DocumentRendererService
-    z = max(layer.get("z_index", 0) for layer in document["layers"]) + 1
-    ground, busy = "#FFFFFF", False
     try:
         behind = {**document, "layers": [l for l in document["layers"] if l.get("type") != "text"]}
         seen = Image.open(_io.BytesIO(await DocumentRendererService.render_to_png(behind))).convert("RGB")
-        px = np.asarray(seen.crop((logo["x"], logo["y"], logo["x"] + logo["width"], logo["y"] + logo["height"])),
-                        dtype=float).reshape(-1, 3)
+        px = np.asarray(seen.crop(box), dtype=float).reshape(-1, 3)
         ground = "#%02X%02X%02X" % tuple(int(c) for c in px.mean(axis=0))
-        busy = float((px @ np.array([0.299, 0.587, 0.114])).std()) > 26
+        return ground, float((px @ np.array([0.299, 0.587, 0.114])).std()) > 26
     except Exception as e:
-        print(f"[VSG01] logo background check failed: {e}", flush=True)
+        print(f"[VSG01] background check failed: {e}", flush=True)
+        return "#FFFFFF", False
+
+
+async def _add_logo(document: dict, logo: dict) -> None:
+    """The logo over whatever the ad shows there: in its own colours where they can be read, in one colour
+    where they can't, and on a soft shade where the picture behind it is busy."""
+    z = max(layer.get("z_index", 0) for layer in document["layers"]) + 1
+    ground, busy = await _seen_behind(
+        document, (logo["x"], logo["y"], logo["x"] + logo["width"], logo["y"] + logo["height"]))
     if busy:
         width, height = document["canvas"]["width"], document["canvas"]["height"]
         if logo["y"] < height // 3:
@@ -1231,22 +1239,24 @@ _ACTION_FILLERS = frozenset("now today here us me online on in to at up the a an
                             "message dm please and or".split())
 
 
-def _action_beside_button(action_line: Optional[str], strip: bool, *shown: Optional[str]) -> Optional[str]:
+def _action_beside_button(action_line: Optional[str], strip: bool, *shown: Optional[str],
+                          business_name: str = "") -> Optional[str]:
     """The style's own "Order now" says the same as the button, so beside the button it goes. Anything
     else in the line (a phone number, "Pay on delivery") is information and stays, unless one of the
-    ad's other lines (`shown`) already says it."""
+    ad's other lines (`shown`) already says it. "Get started with <the business>" is the button again too."""
     if not strip or not action_line:
         return action_line
 
     def plain(text):
         return re.findall(r"[\w'’₦]+", text.lower())
 
+    fillers = _ACTION_VERBS | _ACTION_FILLERS | set(plain(business_name or ""))
     parts = [p for p in re.split(r"[.!?]+(?=\s|$)|[,;](?=\s)|\s[–—|•·-]\s|\n", action_line) if p and p.strip()]
     said = [f' {" ".join(plain(s))} ' for s in shown if s]
     kept = []
     for part in parts:
         words = plain(part)
-        repeats_button = _ACTION_VERBS & set(words) and set(words) <= _ACTION_VERBS | _ACTION_FILLERS
+        repeats_button = _ACTION_VERBS & set(words) and set(words) <= fillers
         if words and not repeats_button and not any(f' {" ".join(words)} ' in line for line in said):
             part = part.strip()
             kept.append(part[0].upper() + part[1:])
@@ -1608,7 +1618,8 @@ async def _content_starter_pack(business_name: str, category: str, description: 
         "(<=7 words, ends with 'starter pack')\n"
         "- product_label: a short label for the business's own product (from its name/category)\n"
         "- items: 3-6 objects, each {\"description\": \"a short scene description for generating a "
-        "flat-lay photo of it, e.g. 'a pair of running shoes'\", \"label\": \"short caption\"}\n"
+        "flat-lay photo of it, e.g. 'a pair of running shoes'\", \"label\": \"short caption\"}. Never the "
+        "business's own product or another version of it: it is already in the grid\n"
         f"Every label (product_label included) sits under its photo on ONE line: 1-2 whole words, at most "
         f"{_STARTER_LABEL_CHARS} characters, e.g. 'Gym shoes', 'Zobo drink', 'Health app'. Never abbreviate "
         "or cut a word short ('Appt Cal' is wrong; 'Calendar' is right).\n"
@@ -1641,6 +1652,13 @@ def _brand_font(brand_context: Optional[dict]) -> str:
 _STARTER_LABEL_CHARS = 12
 
 
+def _without_the_product(items: list, product_label: str) -> list:
+    """The items without the product itself under the same name ("White watch", "Watch"), as long as three stay."""
+    product = set(re.findall(r"\w+", product_label.lower()))
+    others = [i for i in items if not set(re.findall(r"\w+", i[1].lower())) <= product]
+    return others if len(others) >= 3 else items
+
+
 async def _fit_starter_labels(business_name: str, category: str, product_label: str,
                               items: list, font_family: Optional[str] = None) -> Optional[dict]:
     """Every label must sit on one line under its photo (starter_pack's grid has room for one).
@@ -1648,6 +1666,7 @@ async def _fit_starter_labels(business_name: str, category: str, product_label: 
     left out (3 must remain), and the product's own label falls back to the business name."""
     from .ad_formats import starter_pack
 
+    items = _without_the_product(items, product_label)
     cell_w = starter_pack.cell_width_for(len(items) + 1)
     labels = [product_label] + [label for _, label in items]
     too_long = [l for l in labels if not starter_pack.label_fits(l, cell_w, font_family)]
@@ -1663,7 +1682,7 @@ async def _fit_starter_labels(business_name: str, category: str, product_label: 
         if isinstance(short, list) and len(short) == len(too_long):
             swap = {old: str(new).strip() for old, new in zip(too_long, short) if str(new).strip()}
             product_label = swap.get(product_label, product_label)
-            items = [(desc, swap.get(label, label)) for desc, label in items]
+            items = _without_the_product([(desc, swap.get(label, label)) for desc, label in items], product_label)
     items = [(desc, label) for desc, label in items if starter_pack.label_fits(label, cell_w, font_family)]
     if len(items) < 3:
         return None
@@ -1780,7 +1799,7 @@ async def _build_price_led_offer(business_name: str, category: str, description:
                 photo_url, content["price"],
                 delivery_line=content["delivery_line"], payment_line=content["payment_line"],
                 action_line=_action_beside_button(content["action_line"], strip, content["delivery_line"],
-                                                  content["payment_line"]),
+                                                  content["payment_line"], business_name=business_name),
                 was_price=content["was_price"],
                 canvas_size=size, tokens=tokens, brand_logo_url=logo,
             ), "SEED-096", business_name, tokens, brand_logo_url, brand_context)
@@ -1841,7 +1860,7 @@ async def _build_text_only(business_name: str, category: str, description: str, 
             lambda size, logo, strip: text_only.build_document(
                 content["headline"], subline=content["subline"],
                 action_line=_action_beside_button(content["action_line"], strip, content["headline"],
-                                                  content["subline"]),
+                                                  content["subline"], business_name=business_name),
                 canvas_size=size, tokens=tokens, brand_logo_url=logo, background_url=background_url,
             ), "SEED-097", business_name, tokens, brand_logo_url, brand_context)
     except Exception as e:

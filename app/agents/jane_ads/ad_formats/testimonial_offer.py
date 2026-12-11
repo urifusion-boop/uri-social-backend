@@ -44,7 +44,7 @@ from ..visual_slots import resolve_nigerian_setting
 from ..layer2_generation import generate_scene, seasonal_context_clause
 from .brand_tokens import bold_panel_colors
 from .legibility import assert_legible
-from ._text_metrics import wrap_text
+from ._text_metrics import wrap_evenly
 from .tokens import AdFormatDef, PLACEHOLDER_TOKENS, logo_badge_layers
 from app.agents.social_media_manager.services.document_renderer_service import DocumentRendererService
 
@@ -112,8 +112,8 @@ def _check_offer_zone_fits(offer_content_height: int, offer_zone_height: int) ->
 
 
 def _offer_block_lines(offer_text: str, price_or_terms: Optional[str], max_width: int):
-    offer_lines = wrap_text(offer_text, max_width, _FONT_OFFER, 700)
-    price_lines = wrap_text(price_or_terms, max_width, _FONT_PRICE, 700) if price_or_terms else []
+    offer_lines = wrap_evenly(offer_text, max_width, _FONT_OFFER, 700)
+    price_lines = wrap_evenly(price_or_terms, max_width, _FONT_PRICE, 700) if price_or_terms else []
     return offer_lines, price_lines
 
 
@@ -144,7 +144,7 @@ def build_document(
     width, height = canvas_size
     max_text_width = width - 2 * _PADDING
 
-    quote_lines = wrap_text(f"“{quote}”", max_text_width, _FONT_QUOTE)
+    quote_lines = wrap_evenly(f"“{quote}”", max_text_width, _FONT_QUOTE)
     quote_block_height = _quote_block_height(quote_lines, bool(attribution))
 
     offer_lines, price_lines = _offer_block_lines(offer_text, price_or_terms, max_text_width)
@@ -267,7 +267,7 @@ def build_document_no_person(
     proof_zone_height = (height * 2) // 3
     offer_zone_height = height - proof_zone_height
 
-    quote_lines = wrap_text(f"“{quote}”", max_text_width, _FONT_QUOTE)
+    quote_lines = wrap_evenly(f"“{quote}”", max_text_width, _FONT_QUOTE)
     quote_block_height = _quote_block_height(quote_lines, has_attribution=False)
     _check_proof_zone_fits(quote_block_height, proof_zone_height)
 

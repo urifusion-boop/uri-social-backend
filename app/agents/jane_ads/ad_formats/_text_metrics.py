@@ -61,3 +61,16 @@ def wrap_text(
             current = word
     lines.append(current)
     return lines
+
+
+def wrap_evenly(text: str, max_width: int, font_size: int, font_weight: int = 400) -> List[str]:
+    """The text on as few lines as it needs, broken so no word is left alone on the last one."""
+    lines = wrap_text(text, max_width, font_size, font_weight)
+    narrow = max_width
+    while len(lines) > 1 and narrow > max_width * 0.5:
+        narrow -= 20
+        tighter = wrap_text(text, narrow, font_size, font_weight)
+        if len(tighter) != len(lines):
+            break
+        lines = tighter
+    return lines

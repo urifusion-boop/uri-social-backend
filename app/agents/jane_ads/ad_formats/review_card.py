@@ -42,7 +42,7 @@ import re
 from typing import Dict, Optional, Tuple
 
 from ._content_guards import mentions_health_or_appearance_outcome
-from ._text_metrics import wrap_text
+from ._text_metrics import wrap_evenly
 from .tokens import AdFormatDef, PLACEHOLDER_TOKENS
 from app.agents.social_media_manager.services.document_renderer_service import DocumentRendererService
 
@@ -150,7 +150,7 @@ def build_document(
     # line the moment a realistic (not synthetic-short) 18-word quote
     # wrapped to three lines, found by actually rendering one, not assumed
     # safe from a one-line test string.
-    quote_lines = wrap_text(f"“{quote}”", max_text_width, _FONT_BODY)
+    quote_lines = wrap_evenly(f"“{quote}”", max_text_width, _FONT_BODY)
     needed_field_height = (
         2 * padding
         + (_FONT_STARS + 32 if star_rating is not None else 0)

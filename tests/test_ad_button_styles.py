@@ -366,3 +366,45 @@ def test_something_running_off_the_photo_is_cut_by_the_ads_edge_not_in_mid_air()
     out = R._whole_photo(photo, 1080, 600).convert("RGB")
     assert out.getpixel((600, 300)) == strap
     assert all(abs(a - b) <= 1 for x in (100, 850, 1000) for a, b in zip(out.getpixel((x, 300)), grey))
+
+
+def test_the_old_way_stays_clear_of_the_winning_card():
+    long = [("Messages", "Checking each app one by one all day", "One inbox"), ("Orders", "Writing in notebooks", "Saved")]
+    with patch.dict(CONTENT, {"SEED-075": {"_content_us_vs_them": long}}):
+        doc = make("SEED-075")
+    card = max(l["x"] for l in doc["layers"] if l.get("shape") == "rounded_rect" and l["height"] > 100)
+    left = [l for l in doc["layers"] if l["type"] == "text" and l["x"] < card and l["content"] in
+            " ".join(v for row in long for v in row[:2])]
+    assert left and all(box(l)[2] <= card - 20 for l in left)
+
+
+@pytest.mark.parametrize("ground", ["#CD1B78", "#FCE1EE", "#E13C8C", "#17141A"])
+def test_a_button_on_a_picture_stands_out_from_it(ground):
+    from app.agents.jane_ads.ad_formats.brand_tokens import contrast_ratio, resolve_brand_tokens
+    tokens = resolve_brand_tokens(["#CD1B78"])
+    with patch.object(v, "_seen_behind", new=AsyncMock(return_value=(ground, False))), patch.dict(globals(), {"T": tokens}):
+        doc = make("SEED-097")
+    pill = next(l for l in doc["layers"] if l.get("shape") == "rounded_rect" and l["height"] == cta_footer.PILL_H)
+    label = next(l for l in doc["layers"] if l["type"] == "text" and l["content"].startswith("Learn"))
+    assert contrast_ratio(pill["fill_color"], ground) >= 2.2
+    assert contrast_ratio(label["color"], pill["fill_color"]) >= 4.5
+
+
+def test_getting_started_with_the_business_is_the_button_said_again():
+    assert v._action_beside_button("Get started with Uri Social.", True, business_name="Uri Social") is None
+    assert v._action_beside_button("Get started with ₦5,000.", True, business_name="Uri Social") == "Get started with ₦5,000."
+
+
+def test_no_word_of_a_quote_is_left_alone_on_the_last_line():
+    from app.agents.jane_ads.ad_formats._text_metrics import wrap_evenly, wrap_text
+    text = "“I used to miss customer messages every day until my whole team started replying from it”"
+    width = next(w for w in range(400, 1100, 2) if len(wrap_text(text, w, 44)[-1].split()) == 1)
+    lines = wrap_evenly(text, width, 44)
+    assert len(lines) == len(wrap_text(text, width, 44))
+    assert len(lines[-1].split()) > 1 and " ".join(lines) == text
+
+
+def test_the_product_is_in_its_starter_pack_once():
+    items = [("a watch", "White watch"), ("a", "Notebook"), ("b", "Phone"), ("c", "Car keys")]
+    assert [l for _, l in v._without_the_product(items, "White watch")] == ["Notebook", "Phone", "Car keys"]
+    assert v._without_the_product(items[:3], "White watch") == items[:3]  # three must stay
