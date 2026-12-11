@@ -269,3 +269,70 @@ def test_messages_sent_in_the_same_second_keep_their_order():
     ids, at = [ObjectId() for _ in range(3)], now()
     rows = [{"_id": i, "received_at": at} for i in (ids[2], ids[0], ids[1])]
     assert [r["_id"] for r in agent.oldest_first(rows)] == ids
+
+
+# ── Found by talking to Jane on staging, 11 Dec ──────────────────────────────
+
+@pytest.mark.parametrize("text", ["ok what about refunds if I don't like it?", "what is your refund policy?",
+                                  "do you give refunds?", "can I get a refund if it doesn't work?"])
+def test_asking_about_refunds_is_a_question(text):
+    assert agent.keyword_exclusions(text) == []
+
+
+@pytest.mark.parametrize("text", ["I want my money back now", "refund me", "what about my refund", "please refund my payment",
+                                  "I paid yesterday, do you do refunds?", "if I don't get my money back I will report",
+                                  "where is the refund you promised"])
+def test_asking_for_the_money_back_still_reaches_a_person(text):
+    assert "refund" in agent.keyword_exclusions(text)
+
+
+def _old(world, minutes=10, **extra):
+    world.says("Yes", ago=minutes * 60, **extra)
+    _run(world.db[CONVERSATIONS].update_one({"_id": world.id}, {"$set": {"last_activity_at": now() - timedelta(minutes=minutes)}}))
+
+
+def test_a_message_the_ai_failed_on_twice_reaches_a_person(world):
+    async def down(system, user):
+        raise RuntimeError("model is down")
+
+    async def transport(conv, account, text):
+        world.sent.append(text)
+        return "out_y"
+    _old(world)
+    mid = str(_run(world.db[MESSAGES].find_one({"direction": "inbound"}))["_id"])
+    with pytest.raises(RuntimeError):
+        world.run(mid, down)
+    assert _run(world.db[MESSAGES].find_one({}))["reply_state"] == "failed" and not world.sent
+    _run(agent.pick_up_missed(world.db, transport=transport, llm=down))
+    _run(agent.pick_up_missed(world.db, transport=transport, llm=down))
+    assert world.sent == [agent.HOLDING_REPLIES["human"]]
+    assert len(world.alerts) == 1 and "technical problem" in world.alerts[0]["message"]
+    assert world.conv()["needs_human"] is True
+
+
+def test_a_reply_cut_off_between_reading_and_sending_is_picked_up(world):
+    _old(world, reply_state="working")
+    mid = str(_run(world.db[MESSAGES].find_one({}))["_id"])
+    _run(world.db[agent.CLASSIFICATIONS].insert_one({"workspace_id": WS, "message_id": mid}))
+
+    async def transport(conv, account, text):
+        return "out_z"
+    llm = _llm(draft={"reply": "Great!", "action": "answer", "confidence": 96})
+    assert _run(agent.pick_up_missed(world.db, transport=transport, llm=llm)) == 1
+    assert _run(world.db[MESSAGES].find_one({"_id": ObjectId(mid)}))["reply_state"] == "done"
+
+
+def test_messages_answered_before_this_release_are_left_alone(world):
+    _old(world)
+    mid = str(_run(world.db[MESSAGES].find_one({}))["_id"])
+    _run(world.db[agent.CLASSIFICATIONS].insert_one({"workspace_id": WS, "message_id": mid}))
+    assert _run(agent.pick_up_missed(world.db, llm=_llm())) == 0
+
+
+def test_a_reply_that_could_not_be_delivered_tells_the_owner(world):
+    async def refuses(conv, account, text):
+        raise RuntimeError("token expired")
+    _run(agent.process_inbound(world.db, WS, str(world.id), world.says("price?"),
+                               _llm(draft={"reply": "It is N5.", "action": "answer", "confidence": 96}), refuses))
+    assert len(world.alerts) == 1 and "couldn't be delivered" in world.alerts[0]["message"]
+    assert "Jane told them" not in world.alerts[0]["message"]

@@ -367,4 +367,18 @@ CASES = [
       "They agreed to 2 plates of jollof rice with chicken at N9,000. Moves the order on: asks for the delivery address (or "
       "says how payment works). Must not ask what they mean.",
       hist=[("c", "I want 2 jollof and chicken"), ("b", "2 plates of jollof rice with chicken is N9,000. Shall I go ahead with this order?")]),
+    C("chat-12", "uri", "chat/yes", "Yes", "answer",
+      "They agreed to buy the Pro Plan and were told to sign up. Takes them to the next step in Pidgin: the sign-up link "
+      "or what to do first, or offers help with it. Only 'okay' or 'alright' is wrong.",
+      must_not=["alright na.", "okay na."],
+      hist=[("c", "I speak pidgin better than, and I want to buy the pro plan"),
+            ("b", "Pro Plan na N75,000 per month. To buy am, sign up for urisocial.com and choose Pro Plan.")]),
+    C("chat-13", "uri", "chat/price", "How much is it?", "answer",
+      "Leads with the main plan prices (Starter N30,000, Growth, Pro N75,000). Leading with the ad service fee is wrong.",
+      must=["30,000"],
+      hist=[("c", "I want to know about your service"),
+            ("b", "URI Social creates content, runs ads, schedules posts and answers enquiries for you.")]),
+    C("chat-14", "ada", "chat/refund-question", "ok what about refunds if I don't like it?", "either",
+      "A question before buying, not a complaint: gives the shop's policy if the facts have one, or says the team will "
+      "confirm it. Apologising as if something went wrong is wrong.", must_not=["sorry about this", "sorry about that"]),
 ]

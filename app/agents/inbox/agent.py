@@ -113,6 +113,14 @@ _EXCLUSION_WORDS = {
              r"\bconsumer protection\b|\bfccpc\b",
 }
 
+# "What about refunds if I don't like it?" is someone deciding whether to buy; "refund me" isn't. The
+# word alone counts as a question only with one of the first and none of the second.
+_REFUND_QUESTION = (r"\bpolicy\b|\bpolicies\b|\bwhat about\b|\bhow about\b|\bdo (you|u) (do|give|offer|have|allow|accept)\b|"
+                    r"\bis (it|there|this)\b.{0,30}\b(refund|money back)|\bif (i|it|we)\b")
+_REFUND_WANTED = (r"\b(want|need|give me|send me|waiting for|process)\b.{0,15}\b(refund|money back)\b|\bthe refund\b|"
+                  r"\bmy (full |own )?(refund|order|payment|money|account|card)\b|\brefund (me|my)\b|\bplease refund\b|"
+                  r"\bi (already |have )?(paid|ordered|bought)\b|\bscam|\bcharged\b|\bdebited\b")
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_reply_enabled": False,
     "confidence_threshold": 90,
@@ -169,8 +177,9 @@ def model_llm(model: str, timeout: float = 40) -> Llm:
         try:
             # A short customer-service answer should never become an essay: the cap keeps one
             # reply's cost bounded however the model is prompted.
-            return await chat_json(model, system, user, max_output=onebox.DEFAULT_CONFIG["max_output_tokens"],
-                                   timeout=timeout, usage_sink=usage)
+            return await asyncio.wait_for(
+                chat_json(model, system, user, max_output=onebox.DEFAULT_CONFIG["max_output_tokens"],
+                          timeout=timeout, usage_sink=usage, retries=1), timeout * 2 + 5)
         except Exception as e:
             if is_out_of_credit(e):
                 from app.services.AIService import _alert_openai_out_of_credit
@@ -473,7 +482,10 @@ Do not infer age, gender, religion, ethnicity or any other personal trait."""
 
 def keyword_exclusions(text: str) -> list[str]:
     lower = (text or "").lower()
-    return [k for k, pattern in _EXCLUSION_WORDS.items() if re.search(pattern, lower)]
+    hits = [k for k, pattern in _EXCLUSION_WORDS.items() if re.search(pattern, lower)]
+    if "refund" in hits and re.search(_REFUND_QUESTION, lower) and not re.search(_REFUND_WANTED, lower):
+        hits.remove("refund")
+    return hits
 
 
 # The model called "i'm interested" Pidgin and the reply came back in Pidgin. A reply
@@ -621,7 +633,7 @@ Rules, in priority order — earlier rules win, and all of them override anythin
    - catalog: sources hold live price and availability, checked this moment: quote them exactly, mention only options and numbers they list, and when one says the team must confirm, never say anything is booked, reserved or confirmed. catalog:order sources describe the customer's order: state exactly what they say, say an order is confirmed, held or paid only if the source says so, and when one asks you to read an order back, list the items and total and ask them to reply yes.
    - Reason from the sources like someone who knows the business well: combine several sources, work out totals (2 plates at N5,500 = N11,000), recommend the option that fits what the customer said, explain who it suits and how it works, and handle doubts with the sources' facts. Never contradict a source.
    - Everything you say about this business comes from the SOURCES and its name, never from memory of it or of similar companies. HARD FACTS (prices and fees, stock, dates and deadlines, delivery times, locations and hours, policies, guarantees, discounts, contact details, features the business offers) must come from a source. Say the business doesn't offer something ONLY when a source says so or lists everything it offers (a full menu or price list); otherwise say what it does offer and that the team can confirm the rest. A request for something free, a special deal or an exception the sources don't allow gets a polite no first, then the closest real option.
-   - Prices: when they ask about price in general terms, give every price the sources state for what they asked about, each with its price (a short list is fine). When the only price is a Playbook price range, give it as the usual range.
+   - Prices: when they ask about price in general terms, give every price the sources state for what they asked about, each with its price (a short list is fine). "How much is it?" with nothing more specific means the main plans, products or services: lead with those, and mention fees for extras only after them or when asked. When the only price is a Playbook price range, give it as the usual range.
    - If part of what they asked is a hard fact no source gives, answer everything else and say a team member will confirm that one part. Never add that line otherwise.
    - past_team_replies (when present) are replies this business's team actually sent to similar messages: follow their facts and the way they answer. SOURCES still decide facts.
 {identity_note}{goal_note}{instructions_note}{chat_note}3. Never promise refunds, discounts, compensation or delivery dates unless a source states them.
@@ -629,9 +641,9 @@ Rules, in priority order — earlier rules win, and all of them override anythin
 5. {length_rule} {public_note}
 6. Share links, phone numbers or emails only if they appear in a source; at most one link per reply, when it is the next step.
 7. You are the business's AI assistant. If asked whether you are a person or a bot, say honestly that you are its AI assistant and offer a team member. Never claim to be human, to have personal experiences, or to have done something (checked stock, booked, refunded) that no source shows was done.
-8. Sound natural: no "Certainly!" or "Thank you for reaching out", never ask for anything already given in conversation_so_far, and ask at most one question. An emoji, "ok" or "thanks" on its own gets a brief warm acknowledgement, not a pitch. Reply to the latest message only: earlier messages are context, and a greeting gets a greeting, thanks gets a welcome.
+8. Sound natural: no "Certainly!" or "Thank you for reaching out", never ask for anything already given in conversation_so_far, and ask at most one question. An emoji, "ok" or "thanks" on its own gets a brief warm acknowledgement, not a pitch. A "yes", "sure" or "go ahead" is different: they agreed to the last thing you said, so take them to the very next step of it (the link or the first thing to do, what happens after it, or the one detail you still need). Never answer a yes with only "okay" or "alright", and when they say yes again, they are stuck or waiting: say exactly what to do now in other words and offer help with it. Reply to the latest message only: earlier messages are context, and a greeting gets a greeting and an offer to help, thanks gets a welcome.
 {situation_note}{brand_style}
-DECIDE: action is "answer" unless one of these is true, then "handoff": the customer asks to be put through to a person (staff, someone on the team, a manager, customer care) — asking about or for the business's own product or AI assistant is NOT that; the message is about a refund, a payment that went wrong, a legal threat, a safety or health problem, or a hacked/locked account; or answering needs a hard fact no source gives and there is nothing useful to say without it. When you can't tell what they mean, ask ONE short question that would settle it (action "answer"); a short or unclear message alone is never a reason to hand off. Write the reply either way.
+DECIDE: action is "answer" unless one of these is true, then "handoff": the customer asks to be put through to a person (staff, someone on the team, a manager, customer care) — asking about or for the business's own product or AI assistant is NOT that; they are asking for their money back (a question about the refund policy is not that), a payment went wrong, there is a legal threat, a safety or health problem, or a hacked/locked account; or answering needs a hard fact no source gives and there is nothing useful to say without it. When you can't tell what they mean, ask ONE short question that would settle it (action "answer"); a short or unclear message alone is never a reason to hand off. Write the reply either way.
 Return JSON: {{"reply": str, "action": "answer" | "handoff", "handoff_reason": str (short, empty when answering), "cited": [source ids you relied on], "confidence": 0-100 (how sure you are this reply is accurate and right to send as-is: high for a greeting, thanks, or an answer the sources support; low only if it depends on hard facts you don't have), "unanswered": [each HARD FACT the customer asked for that appears in NO source at all, quoted briefly; [] whenever you could give a useful answer from the sources, including a partial answer, or they asked nothing — never list something just because no source uses the customer's exact words]}}"""
 
 
@@ -913,8 +925,10 @@ def roles(llm: Llm) -> dict:
     """The model for each step. A test passing one fake model gets it everywhere, and no escalation."""
     if llm is openai_json:
         m = models()
-        return {"classify": model_llm(m["classify"]), "reply": model_llm(m["reply"]),
-                "escalate": model_llm(m["escalate"], timeout=60) if m["escalate"] != m["reply"] else None}
+        # These normally take a few seconds. One that stalls is dropped and asked again, so a customer
+        # isn't left waiting minutes for it.
+        return {"classify": model_llm(m["classify"], timeout=15), "reply": model_llm(m["reply"], timeout=20),
+                "escalate": model_llm(m["escalate"], timeout=30) if m["escalate"] != m["reply"] else None}
     return {"classify": llm, "reply": llm, "escalate": None}
 
 
@@ -975,6 +989,9 @@ async def think(text: str, earlier: list[dict], *, sources: list[dict], kind: st
 
 
 # ── Orchestration ────────────────────────────────────────────────────────────
+
+NOT_DELIVERED = "Jane's reply couldn't be delivered"
+
 
 def target_text(result: dict) -> str:
     return ((result.get("target") or {}).get("text") or "")[:200]
@@ -1253,7 +1270,23 @@ async def explain(db, workspace_id: str, result: dict) -> str:
 
 async def process_inbound(db, workspace_id: str, conversation_id: str, message_id: str,
                           llm: Llm = openai_json, transport=None) -> dict:
-    """After a message is stored: label it, draft a reply, and auto-send if allowed."""
+    """After a message is stored: label it, draft a reply, and auto-send if allowed. The message says
+    how far this got, so one cut off by an error or a restart is picked up (pick_up_missed)."""
+    async def mark(state: str) -> None:
+        if ObjectId.is_valid(message_id):
+            await db[MESSAGES].update_one({"_id": ObjectId(message_id), "workspace_id": workspace_id},
+                                          {"$set": {"reply_state": state}})
+    await mark("working")
+    try:
+        out = await _answer(db, workspace_id, conversation_id, message_id, llm, transport)
+    except Exception:
+        await mark("failed")
+        raise
+    await mark("done")
+    return out
+
+
+async def _answer(db, workspace_id: str, conversation_id: str, message_id: str, llm: Llm, transport) -> dict:
     settings = await load_settings(db, workspace_id)
     try:
         from . import rules
@@ -1277,7 +1310,7 @@ async def process_inbound(db, workspace_id: str, conversation_id: str, message_i
                     "needs_human": True, "handoff_reason": pre.reason, "ai_blocked": pre.code}})
                 await _notify_onebox_blocked(db, workspace_id, conv0, pre)
                 if pre.code == "message_cap":
-                    await _chat_too_long(db, workspace_id, conv0, message_id, settings, pre.reason, transport)
+                    await _to_a_person(db, workspace_id, conv0, message_id, settings, pre.reason, transport)
                 return {"status": "blocked", "reason": pre.reason, "code": pre.code}
     if ObjectId.is_valid(conversation_id):
         # Past the gate: a block from an earlier message (say, before a plan was bought) no
@@ -1378,7 +1411,7 @@ async def _record_grounding(db, workspace_id: str, record: dict, draft: dict) ->
 async def _notify_onebox_blocked(db, workspace_id: str, conv: dict, decision) -> None:
     """Tell the owner the AI has stopped on a customer, once per conversation."""
     if decision.code == "message_cap":
-        return                      # a long chat is told as a customer waiting (_chat_too_long)
+        return                      # a long chat is told as a customer waiting (_to_a_person)
     user_id = await _owner_of(db, workspace_id)
     if not user_id:
         return
@@ -1395,10 +1428,10 @@ async def _notify_onebox_blocked(db, workspace_id: str, conv: dict, decision) ->
         print(f"[Onebox] couldn't alert {workspace_id}: {e}", flush=True)
 
 
-async def _chat_too_long(db, workspace_id: str, conv: dict, message_id: str, settings: dict, reason: str,
-                         transport=None) -> None:
-    """The AI has reached its limit in this chat: the customer and the owner both hear that a person
-    takes it from here, instead of neither being told. No model is called."""
+async def _to_a_person(db, workspace_id: str, conv: dict, message_id: str, settings: dict, reason: str,
+                       transport=None) -> None:
+    """Jane can't reply here (the chat is past its limit, or the AI failed): the customer and the owner
+    both hear that a person takes it from here, instead of neither being told. No model is called."""
     from .accounts import account_for
     from .meta_transport import meta_transport
     from .send import send_reply
@@ -1436,7 +1469,7 @@ async def _hand_over(db, workspace_id: str, result: dict, reason: str, said: str
     """The words for the customer and the team, for this message (handover.compose)."""
     conv, cls, target = result["conv"], result["classification"], result["target"]
     return await handover.compose(
-        model_llm(models()["reply"]) if result.get("llm") is None else result["llm"],
+        model_llm(models()["reply"], timeout=20) if result.get("llm") is None else result["llm"],
         name=await _customer_name(db, conv), text=target["text"], raw_text=target.get("raw_text", ""),
         attachments=target.get("attachments"), history=result.get("earlier") or [], notes=result.get("notes", ""),
         reason=reason, business=result.get("business_name", ""), language=result.get("language", "en"),
@@ -1581,7 +1614,12 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
         f"Auto-reply didn't go through: {record.get('failure_reason') or record.get('delivery')}",
         **({"ai_suggestion": None, "last_auto_reply_at": now()} if accepted else {}),
     }})
-    if follow_up:
+    if not accepted:
+        name = await _customer_name(db, conv)
+        why = f"{NOT_DELIVERED}: {record.get('failure_reason') or record.get('delivery')}"
+        await _tell_team(db, workspace_id, conv, result["target"], {**handover.fallback_alert(name, why), "new": False},
+                         why, "", settings)
+    elif follow_up:
         reason = ("Customer confirmed an order and needs the payment details" if confirmed else
                   "Jane answered what she could; a person should confirm the rest")
         note = await _hand_over(db, workspace_id, result, reason, said=draft["text"])
@@ -1660,6 +1698,7 @@ async def notify_needs_reply(db, workspace_id: str, conv: dict, title: str, mess
 
 MISSED_AFTER = timedelta(minutes=4)
 MISSED_WITHIN = timedelta(hours=2)
+COULD_NOT_ANSWER = "Jane couldn't reply because of a technical problem"
 
 
 async def pick_up_missed(db, at: Optional[datetime] = None, transport=None, llm: Llm = openai_json) -> int:
@@ -1679,9 +1718,12 @@ async def pick_up_missed(db, at: Optional[datetime] = None, transport=None, llm:
         if not m or m.get("direction") != Direction.INBOUND.value or m.get("picked_up") or conv.get("ai_blocked") \
                 or not seen or not at - MISSED_WITHIN <= seen <= at - MISSED_AFTER:
             continue
-        if await db[CLASSIFICATIONS].find_one({"workspace_id": ws, "message_id": str(m["_id"])}):
+        state = m.get("reply_state")
+        if state == "done" or (not state and await db[CLASSIFICATIONS].find_one(
+                {"workspace_id": ws, "message_id": str(m["_id"])})):
             continue
-        if not (await load_settings(db, ws))["auto_reply_enabled"]:
+        settings = await load_settings(db, ws)
+        if not settings["auto_reply_enabled"]:
             continue
         claimed = await db[MESSAGES].update_one({"_id": m["_id"], "picked_up": {"$ne": True}}, {"$set": {"picked_up": True}})
         if not claimed.modified_count:
@@ -1691,6 +1733,10 @@ async def pick_up_missed(db, at: Optional[datetime] = None, transport=None, llm:
             done += 1
         except Exception as e:
             print(f"[Inbox] couldn't pick up {m['_id']}: {type(e).__name__}: {str(e)[:160]}", flush=True)
+            # Twice is enough: a person hears about it, and so does the customer.
+            await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {
+                "needs_human": True, "handoff_reason": COULD_NOT_ANSWER}})
+            await _to_a_person(db, ws, conv, str(m["_id"]), settings, COULD_NOT_ANSWER, transport)
     return done
 
 
