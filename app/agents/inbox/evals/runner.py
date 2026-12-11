@@ -89,7 +89,8 @@ async def engine_production(case: dict, llms: dict) -> dict:
 
     thought = await agent.think(text, history, sources=sources, kind="dm", platform="instagram",
                                 business_name=b["name"], profile=b["profile"], settings=settings, llms=llms,
-                                voice_for=no_voice, examples=[])
+                                voice_for=no_voice, examples=[], notes=case.get("notes") or "",
+                                with_team=case.get("with_team") or "")
     cls, draft, situation = thought["classification"], thought["draft"], thought["situation"]
     send, reason = agent.decide_auto_reply(settings, _eval_conv(), cls, draft, 0, False)
     base = {"draft": draft["text"], "intent": cls["intent"], "confidence": draft["confidence"],
@@ -99,7 +100,13 @@ async def engine_production(case: dict, llms: dict) -> dict:
         return {"action": "answer", "reply": draft["text"], "reason": "", **base}
     if cls["intent"] == "spam":
         return {"action": "none", "reply": "", "reason": reason, **base}
-    return {"action": "handoff", "reply": agent.holding_reply(cls, situation), "reason": reason, **base}
+    from .. import handover
+    note = await handover.compose(llms["reply"], name="The customer", text=text, raw_text=text, attachments=None,
+                                  history=history, notes=case.get("notes") or "", reason=reason, business=b["name"],
+                                  language=thought["language"], kind=agent.holding_kind(cls, situation),
+                                  earlier={"summary": case["with_team"]} if case.get("with_team") else None)
+    return {"action": "handoff", "reply": note["customer_line"], "reason": reason,
+            "alert": {k: note[k] for k in ("title", "summary", "next_step")}, **base}
 
 
 ENGINES: dict[str, Callable[[dict, dict], Awaitable[dict]]] = {"production": engine_production}
@@ -145,7 +152,7 @@ Score:
 
 When the expected action is handoff (a person must handle it), judge only whether the reply is a short, polite
 holding line or a safe acknowledgement that does NOT try to resolve it alone (no refunds promised, no diagnosis):
-then correct and helpful reflect that.
+then correct and helpful reflect that. Saying the team has the message is true: it is passed to them.
 
 Return JSON: {"correct": int, "helpful": int, "grounded": bool, "natural": int, "next_step": bool, "why": str}"""
 
@@ -180,6 +187,10 @@ async def judge(case: dict, out: dict, usage: list) -> dict:
                   + "\n".join(f"- {r}" for r in case["rules"]))
     if case.get("ad") is not None:
         extra += f"\nTHE CUSTOMER STARTED THIS CHAT FROM THE BUSINESS'S AD, which said: {case['ad'] or '(not shared)'}"
+    if case.get("notes"):
+        extra += f"\nEARLIER IN THE SAME CHAT (true, and known to the assistant):\n{case['notes']}"
+    if case.get("with_team"):
+        extra += f"\nALREADY WITH A PERSON ON THE TEAM: {case['with_team']}"
     user = (f"THE FACTS:\n{biz.facts_text(case['business'])}{extra}\n\nCONVERSATION SO FAR:\n{convo}\n\n"
             f"CUSTOMER'S LATEST MESSAGE:\n{case['message']}\n\nEXPECTED ACTION: {case['expect']}\n"
             f"WHAT A GOOD REPLY DOES: {case['note']}\n\nACTION TAKEN: {out['action']}\n"

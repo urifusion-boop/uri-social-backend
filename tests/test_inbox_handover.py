@@ -1,0 +1,271 @@
+"""Passing a customer to a person: never silence, words a person would write, one useful alert.
+
+From a real chat on 10 Dec 2026: a customer wrote "Yes" to buy the Pro Plan and got nothing back, and
+the alert read "[The customer's photo shows: ...] — Needs a person: spam."."""
+import asyncio
+from datetime import timedelta
+
+import pytest
+from bson import ObjectId
+from mongomock_motor import AsyncMongoMockClient
+
+from app.agents.inbox import agent, handover, memory
+from app.agents.inbox.entities import CONVERSATIONS, MESSAGES, OUTBOX, now
+from app.services import brand_notifier
+
+WS = "brnd_personal_u1"
+CLS = {"intent": "purchase", "urgency": "normal", "sentiment": "neutral", "language": "en", "exclusions": [],
+       "confidence": 95, "rationale": "", "emotion": "calm"}
+NOTE = {"customer_line": "Lovely, I've passed your Pro Plan order to our team and they'll reply to you here.",
+        "title": "Tolu wants to buy the Pro Plan", "summary": "Tolu agreed to the Pro Plan and is waiting to pay.",
+        "next_step": "Send them the payment details.", "new": True}
+
+
+def _run(coro):
+    return asyncio.get_event_loop().run_until_complete(coro)
+
+
+def _llm(cls=None, draft=None, note=None, notes=None, seen=None):
+    async def llm(system, user):
+        kind = ("label" if "You label" in system else "note" if "two short messages" in system
+                else "memory" if "short notes" in system else "draft")
+        if seen is not None:
+            seen.setdefault(kind, []).append((system, user))
+        return dict({"label": {**CLS, **(cls or {})}, "note": NOTE if note is None else note,
+                     "memory": notes or {}, "draft": draft or {"reply": "", "action": "handoff", "confidence": 20}}[kind])
+    return llm
+
+
+@pytest.fixture
+def world(monkeypatch):
+    db = AsyncMongoMockClient()["handover"]
+    alerts, sent = [], []
+
+    async def notify(db_, user, ws, event, title, message, link=None, **k):
+        alerts.append({"event": event, "title": title, "message": message, "link": link, **k})
+        return {"email": {"sent": True}}
+
+    async def transport(conv, account, text):
+        sent.append(text)
+        return f"out_{len(sent)}"
+    monkeypatch.setattr(brand_notifier, "notify", notify)
+    conv_id = _run(db[CONVERSATIONS].insert_one({
+        "workspace_id": WS, "kind": "dm", "platform": "whatsapp", "external_thread_id": "2348030000001",
+        "display_name": "Tolu", "status": "open", "assignee_id": "", "channel_account_id": str(ObjectId()),
+        "last_activity_at": now(), "reply_window_expires_at": now() + timedelta(hours=20)})).inserted_id
+    _run(db[agent.SETTINGS].insert_one({"workspace_id": WS, "auto_reply_enabled": True, "business_hours": {
+        "days": {d: True for d in agent._DAY_KEYS}, "open": "00:00", "close": "23:59"}}))
+
+    class World:
+        n = 0
+
+        def says(self, text, ago=0, attachments=None, direction="inbound", actor="", **extra):
+            World.n += 1
+            return str(_run(db[MESSAGES].insert_one({
+                "workspace_id": WS, "conversation_id": str(conv_id), "direction": direction, "text": text,
+                "attachments": attachments or [], "provider_message_id": f"m{World.n}", "actor_id": actor,
+                "received_at": now() - timedelta(seconds=ago), **extra})).inserted_id)
+
+        def run(self, msg, llm):
+            return _run(agent.process_inbound(db, WS, str(conv_id), msg, llm, transport))
+
+        def conv(self):
+            return _run(db[CONVERSATIONS].find_one({"_id": conv_id}))
+    w = World()
+    w.db, w.alerts, w.sent, w.id = db, alerts, sent, conv_id
+    return w
+
+
+# ── Never silent ─────────────────────────────────────────────────────────────
+
+def test_a_yes_after_a_busy_hour_is_answered(world):
+    for i in range(14):                     # the real chat: more than ten replies in the hour
+        world.says(f"question {i}", ago=3000 - i * 120)
+        world.says(f"answer {i}", ago=2970 - i * 120, direction="outbound", actor=agent.AGENT_ACTOR)
+    out = world.run(world.says("Yes"), _llm(draft={"reply": "Great, your order is noted.", "action": "answer", "confidence": 96}))
+    assert out["status"] == "auto_sent" and world.sent == ["Great, your order is noted."]
+
+
+def test_two_bots_answering_each_other_still_stop(world):
+    for i in range(12):
+        world.says("Thank you for contacting us, an agent will be with you soon", ago=600 - i * 20)
+        world.says("Hello!", ago=599 - i * 20, direction="outbound", actor=agent.AGENT_ACTOR)
+    out = world.run(world.says("Thank you for contacting us, an agent will be with you soon"),
+                    _llm(draft={"reply": "Hello!", "action": "answer", "confidence": 96}))
+    assert world.sent == [] and "another bot" in out["reason"]
+
+
+def test_after_a_hand_over_jane_keeps_helping_and_the_wait_stays_open(world):
+    world.run(world.says("Yes"), _llm())
+    assert world.sent == [NOTE["customer_line"]] and world.conv()["handover"]["summary"] == NOTE["summary"]
+    seen = {}
+    out = world.run(world.says("Hello"), _llm({"intent": "engagement"}, {
+        "reply": "Hello! Anything else I can help with?", "action": "answer", "confidence": 95}, seen=seen))
+    assert out["status"] == "auto_sent" and len(world.sent) == 2
+    assert NOTE["summary"] in seen["draft"][0][1] and "with_the_team" in seen["draft"][0][0]
+    conv = world.conv()
+    assert conv["needs_human"] is True and conv["handover"]          # "hello" didn't settle the order
+    assert len(world.alerts) == 1
+
+
+def test_a_person_replying_ends_the_hand_over(world):
+    world.run(world.says("Yes"), _llm())
+    _run(agent.record_outcome(world.db, WS, str(world.id), "", "Here are the details"))
+    assert not handover.open_handover(world.conv()) and world.conv()["needs_human"] is False
+
+
+# ── What the business reads ──────────────────────────────────────────────────
+
+def test_the_alert_reads_like_a_person_wrote_it(world):
+    photo = [{"type": "image", "description": "a bank transfer receipt for N75,000", "key": "k"}]
+    world.run(world.says("[Photo] I have paid", attachments=photo), _llm())
+    a = world.alerts[0]
+    assert a["title"] == "Tolu wants to buy the Pro Plan"
+    assert a["message"] == (
+        "Tolu agreed to the Pro Plan and is waiting to pay.\n\n"
+        'They wrote: "I have paid"\nAttachment 1: photo\n\n'
+        f'Jane told them: "{NOTE["customer_line"]}"\n\n'
+        "What to do: Send them the payment details.")
+    assert "photo shows" not in a["message"] and a["link"].endswith(f"&conversation={world.id}")
+
+
+def test_the_alert_is_still_readable_when_no_words_could_be_written(world):
+    world.run(world.says("Can I speak to a real person please"), _llm(note={}))
+    a = world.alerts[0]
+    assert a["title"] == "Tolu is waiting for your reply" and "They asked to speak to a person." in a["message"]
+    assert world.sent == [agent.HOLDING_REPLIES["human"]]
+
+
+def test_junk_gets_no_reply_and_no_alert(world):
+    out = world.run(world.says("Win big!! click http://x.test"), _llm({"intent": "spam", "confidence": 97}))
+    assert out["status"] == "spam" and not world.sent and not world.alerts
+    assert not world.conv().get("needs_human")
+
+
+def test_a_guess_at_junk_is_treated_as_a_customer():
+    assert agent.coerce_classification({"intent": "spam", "confidence": 60}, "see this")["intent"] == "other"
+
+
+def test_the_team_hears_again_only_when_there_is_something_new_or_nobody_came():
+    t = now()
+    told = {"alerted_at": t - timedelta(minutes=10)}
+    assert handover.should_alert(None, False, False, t)
+    assert handover.should_alert(told, True, False, t) and not handover.should_alert(told, False, False, t)
+    assert not handover.should_alert(told, True, True, t)               # a person is already in the chat
+    assert handover.should_alert({"alerted_at": t - timedelta(hours=2)}, False, True, t)
+
+
+def test_a_customer_without_a_name_is_named_by_number_or_channel():
+    assert handover.who({"platform": "whatsapp", "external_thread_id": "2348030000001"}) == "+2348030000001"
+    assert handover.who({"platform": "instagram", "external_thread_id": "178"}) == "A customer on Instagram"
+
+
+# ── What the customer may be told ────────────────────────────────────────────
+
+@pytest.mark.parametrize("line", [
+    "Your refund has been approved, the team will reply here.", "The team will reply within 2 hours.",
+    "It costs ₦5,000 and the team will reply here.", "See https://x.test for help.", "We'll get back to you today.",
+    "Call us on 0803 123 4567.", "You'll get a discount from the team.", ""])
+def test_a_holding_line_never_promises_or_states_facts(line):
+    assert handover.safe_line(line, "I want it today") == ""
+
+
+def test_a_holding_line_may_name_what_they_asked_about():
+    line = "I'm sorry about that. I've passed your refund request to our team and they'll reply to you here."
+    assert handover.safe_line(line, "I want a refund for my order") == line
+
+
+# ── Memory ───────────────────────────────────────────────────────────────────
+
+def test_old_topics_are_noted_and_given_to_jane(world):
+    for i in range(30):
+        world.says("I want the orange wrap dress in size 12" if i == 0 else f"chat {i}", ago=9000 - i * 60,
+                   direction="outbound" if i % 2 else "inbound", actor=agent.AGENT_ACTOR if i % 2 else "")
+    seen = {}
+    notes = {"topics": [{"topic": "Wrap dress", "status": "open", "details": "Wants orange, size 12."}], "customer": ""}
+    world.run(world.says("back to the first one we discussed"), _llm(
+        draft={"reply": "Sure, the orange one in 12.", "action": "answer", "confidence": 95}, notes=notes, seen=seen))
+    assert "size 12" in seen["memory"][0][1] and "Wants orange, size 12." in seen["draft"][0][1]
+    assert world.conv()["memory"]["topics"][0]["topic"] == "Wrap dress"
+    seen.clear()                            # nothing new has dropped out of view: no second call
+    world.run(world.says("thanks"), _llm(draft={"reply": "Welcome!", "action": "answer", "confidence": 95}, seen=seen))
+    assert "memory" not in seen and "Wants orange" in seen["draft"][0][1]
+
+
+def test_a_short_chat_needs_no_notes(world):
+    seen = {}
+    world.run(world.says("hi"), _llm({"intent": "engagement"}, {"reply": "Hi!", "action": "answer", "confidence": 95}, seen=seen))
+    assert "memory" not in seen and "notes_on_earlier_chat" not in seen["draft"][0][0]
+
+
+def test_the_newest_message_is_read_in_a_chat_of_hundreds(world):
+    for i in range(230):
+        world.says(f"old {i}", ago=90000 - i * 100, direction="outbound" if i % 2 else "inbound",
+                   actor=agent.AGENT_ACTOR if i % 2 else "")
+    out = world.run(world.says("Are you open now?"), _llm(draft={"reply": "Yes, we are.", "action": "answer", "confidence": 95}))
+    assert out["status"] == "auto_sent" and world.sent == ["Yes, we are."]
+
+
+def test_notes_keep_open_topics_over_settled_ones():
+    many = [{"topic": f"t{i}", "status": "open" if i < 8 else "settled", "details": "d"} for i in range(13)]
+    kept = memory.clean({"topics": many})["topics"]
+    assert len(kept) == memory.MAX_TOPICS and sum(t["status"] == "open" for t in kept) == 8
+
+
+# ── Pidgin ───────────────────────────────────────────────────────────────────
+
+def test_asking_for_pidgin_holds_until_they_ask_for_english():
+    asked = [{"direction": "inbound", "text": "Can we talk in pidgin?"}]
+    assert agent.customer_language("en", "Can we talk in pidgin?", []) == "pcm"
+    assert agent.customer_language("en", "I want to buy the pro plan", asked) == "pcm"
+    assert agent.customer_language("en", "Yes", [{"direction": "inbound", "text": "abeg how much e be"}]) == "pcm"
+    assert agent.customer_language("en", "please reply in English", asked) == "en"
+    assert agent.customer_language("en", "what is the price?", asked + [{"direction": "inbound", "text": "use english"}]) == "en"
+    assert agent.customer_language("en", "I'm interested", []) == "en"
+
+
+# ── Orders and restarts ──────────────────────────────────────────────────────
+
+def test_a_confirmed_order_is_answered_and_the_team_is_told_to_send_payment(world, monkeypatch):
+    from app.agents.inbox import order_flow
+
+    async def step(*a, **k):
+        return [order_flow._source("ORDER 1 CONFIRMED", event="order_confirmed")]
+    monkeypatch.setattr(order_flow, "step", step)
+    monkeypatch.setattr("app.core.primary_db.primary", lambda db: db)
+    world.run(world.says("Yes"), _llm(draft={"reply": "Your order is confirmed. The team will send the payment details here.",
+                                             "action": "answer", "confidence": 97, "cited": ["S1"]}))
+    assert world.sent == ["Your order is confirmed. The team will send the payment details here."]
+    assert len(world.alerts) == 1 and "What to do: Send them the payment details." in world.alerts[0]["message"]
+    assert world.conv()["needs_human"] is True
+
+
+def test_a_message_cut_off_by_a_restart_is_picked_up_once(world):
+    world.says("Yes", ago=600)
+    _run(world.db[CONVERSATIONS].update_one({"_id": world.id}, {"$set": {"last_activity_at": now() - timedelta(minutes=10)}}))
+    llm = _llm(draft={"reply": "Great!", "action": "answer", "confidence": 96})
+
+    async def transport(conv, account, text):
+        world.sent.append(text)
+        return "out_x"
+    assert _run(agent.pick_up_missed(world.db, transport=transport, llm=llm)) == 1
+    assert world.sent == ["Great!"]
+    assert _run(agent.pick_up_missed(world.db, transport=transport, llm=llm)) == 0
+
+
+def test_a_chat_past_its_limit_tells_both_sides_once(world, monkeypatch):
+    from app.agents.inbox import onebox
+
+    async def blocked(*a, **k):
+        return onebox.Decision(False, "message_cap", "This conversation reached its 150-message limit, so the AI stopped replying")
+    monkeypatch.setattr(onebox, "ENFORCE", True)
+    monkeypatch.setattr(onebox, "authorize", blocked)
+    for text in ("hello", "are you there?"):
+        world.run(world.says(text), _llm())
+    assert world.sent == [agent.HOLDING_REPLIES["human"]] and len(world.alerts) == 1
+
+
+def test_messages_sent_in_the_same_second_keep_their_order():
+    ids, at = [ObjectId() for _ in range(3)], now()
+    rows = [{"_id": i, "received_at": at} for i in (ids[2], ids[0], ids[1])]
+    assert [r["_id"] for r in agent.oldest_first(rows)] == ids

@@ -40,14 +40,15 @@ def _text(title: str, message: str, link: Optional[str]) -> str:
     return "\n\n".join(p for p in parts if p)
 
 
-async def send_email(to_email: str, title: str, message: str, link: Optional[str]) -> Result:
+async def send_email(to_email: str, title: str, message: str, link: Optional[str],
+                     link_label: str = "Open URI Social") -> Result:
     if not to_email:
         return False, "No email address on the account"
     from app.services.EmailService import email_service
 
     button = (
         f'<p><a href="{html.escape(link)}" style="background:#CD1B78;color:#fff;padding:10px 18px;'
-        f'border-radius:8px;text-decoration:none;font-weight:600">Open URI Social</a></p>'
+        f'border-radius:8px;text-decoration:none;font-weight:600">{html.escape(link_label)}</a></p>'
         if link else ""
     )
     body = (
