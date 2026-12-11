@@ -210,14 +210,16 @@ def build_document(
     z += 1
     layers.append({
         "type": "shape", "z_index": z, "shape": "rect",
-        "x": 0, "y": plate_y, "width": width, "height": plate_height,
+        "x": 0, "y": plate_y, "width": width,
+        # With the button under it, the band runs on down as one panel holding both.
+        "height": height - plate_y if photo_fit else plate_height,
         "fill_color": panel_color,
     })
 
     z += 1
     layers.append({
         "type": "text", "z_index": z, "content": lines[0],
-        "x": width // 2, "y": plate_y + (plate_height - _FONT_STATEMENT) // 2,
+        "x": width // 2, "y": plate_y + (plate_height - _FONT_STATEMENT) // 2 + (12 if photo_fit else 0),
         "font_size": _FONT_STATEMENT, "font_weight": 700, "color": panel_text,
         "text_align": "ma",
     })

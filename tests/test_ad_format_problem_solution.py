@@ -131,12 +131,12 @@ class TestBuildDocument:
         assert right["height"] > left["height"]
         assert left["y"] > 1080 - cta_footer.HEIGHT
 
-    def test_a_white_logo_gets_a_dark_strip(self):
-        strip = next(l for l in doc(brand_logo_url=LOGO_URL, logo_is_light=True)["layers"]
-                     if l.get("y") == 1080 - cta_footer.HEIGHT and l["type"] == "shape")
-        assert strip["fill_color"] == bold_panel_colors(PLACEHOLDER_TOKENS)[0]
+    def test_the_solution_panel_carries_on_behind_the_button(self):
+        panels = [l for l in doc()["layers"] if l["type"] == "shape" and l["width"] == 1080]
+        assert {p["fill_color"] for p in panels if p["y"] + p["height"] > 1080 - cta_footer.HEIGHT} == {
+            bold_panel_colors(PLACEHOLDER_TOKENS)[0]}
 
-    @pytest.mark.parametrize("kw", [{}, {"brand_logo_url": LOGO_URL}, {"brand_logo_url": LOGO_URL, "logo_is_light": True},
+    @pytest.mark.parametrize("kw", [{}, {"brand_logo_url": LOGO_URL}, {"brand_logo_url": LOGO_URL, "logo_look": "tint"},
                                     {"brand_logo_url": LOGO_URL, "logo_position": "bottom_right"}])
     def test_passes_the_legibility_check(self, kw):
         assert check_legibility(doc(**kw), PLACEHOLDER_TOKENS) == []

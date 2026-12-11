@@ -1,13 +1,14 @@
 """Every style that should carry the ad's button does, without covering or losing anything, and goes
 back to the ad it made before when there's no room."""
 import asyncio
+import io
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from PIL import Image
 
 from app.agents.jane_ads import vsg01_orchestrator as v
-from app.agents.jane_ads.ad_formats import cta_footer, price_led_offer, text_only
+from app.agents.jane_ads.ad_formats import price_led_offer, text_only
 from app.agents.jane_ads.ad_formats.legibility import check_legibility
 from app.agents.jane_ads.ad_formats.tokens import PLACEHOLDER_TOKENS as T
 from app.agents.social_media_manager.services.document_renderer_service import DocumentRendererService as R
@@ -15,6 +16,8 @@ from app.agents.social_media_manager.services.document_renderer_service import D
 BUTTON = {"text": "Learn More", "contact": "urisocial.com", "icon": "arrow-right"}
 BC = {"_ad_button": BUTTON, "logo_position": "bottom_left"}
 LOGO, PHOTO = "https://x.test/logo.png", "https://x.test/photo.png"
+REAL_LOOK = v._logo_look
+LOOK = AsyncMock(return_value="as_is")
 OFFER = {"offer_text": "Free setup this week", "price_or_terms": "₦15,000 a month"}
 QUOTE = {"quote": "I stopped losing orders", "attribution": "Amaka N.", "star_rating": 5}
 CONTENT = {
@@ -50,7 +53,7 @@ def make(fid, **kw):
                 patch.object(v, "_generate_elegant_background", new=AsyncMock(return_value=PHOTO)),
                 patch.object(v, "verify_skin_rendering", new=AsyncMock(
                     return_value={"contains_person": False, "matches_target_range": True})),
-                patch.object(v, "_logo_is_light", new=AsyncMock(return_value=False))]
+                patch.object(v, "_logo_look", new=LOOK)]
     photo = None if fid in ("SEED-101",) else PHOTO
     extra = {"day30_photo_url": PHOTO} if fid == "SEED-078" else {}
     for p in patches:
@@ -72,19 +75,62 @@ def test_every_button_style_is_covered_here():
 
 
 @pytest.mark.parametrize("fid", sorted(CONTENT))
-def test_the_style_has_the_button_one_logo_and_nothing_under_the_strip(fid):
+def test_the_style_has_the_button_one_logo_and_nothing_in_its_row(fid):
     doc = make(fid)
     assert words(doc).count("Learn More") == 1
     assert check_legibility(doc, T) == []
     assert sum(1 for l in doc["layers"] if l["type"] == "brand_asset") == 1
-    top = doc["canvas"]["height"] - cta_footer.HEIGHT
     assert (doc["canvas"]["width"], doc["canvas"]["height"]) == (1080, 1080)
-    strip_z = min(l["z_index"] for l in doc["layers"] if l.get("y") == top and l.get("height") == cta_footer.HEIGHT)
-    for layer in doc["layers"]:
-        if layer["z_index"] < strip_z and layer.get("height"):
-            assert layer["y"] + layer["height"] <= top, layer
+    button = next(l for l in doc["layers"] if l.get("content") == "Learn More")
+    for layer in doc["layers"]:  # nothing the style itself says or shows reaches down into the button's row
+        if layer["type"] == "text" and layer["content"] not in ("Learn More", "urisocial.com"):
+            assert layer["y"] + layer["font_size"] < button["y"] - 40, layer
         if layer["type"] in ("composited_product", "ai_generated_background"):
             assert layer.get("fit"), "a photo would be squashed into the shorter layout"
+
+
+def behind(doc, x, y):
+    """The colour or picture seen at a point, ignoring words and fades."""
+    over = [l for l in doc["layers"] if l.get("width") and l.get("height") and l.get("shape") != "vgradient"
+            and l["type"] in ("shape", "composited_product", "ai_generated_background")
+            and l["x"] <= x <= l["x"] + l["width"] and l["y"] <= y < l["y"] + l["height"]]
+    top = max(over, key=lambda l: l["z_index"], default=None)
+    return (top.get("fill_color") or top["type"]) if top else doc["canvas"]["background_color"]
+
+
+@pytest.mark.parametrize("fid", sorted(CONTENT))
+def test_the_button_is_in_the_design_not_on_a_strip_of_its_own(fid):
+    doc = make(fid)
+    row = next(l for l in doc["layers"] if l.get("content") == "urisocial.com")["y"]
+    # Straight up from the gap beside the website, the same colour goes on past the button's row.
+    assert behind(doc, 450, row) == behind(doc, 450, row - 62)
+    if fid in ("SEED-075", "SEED-081", "SEED-097"):  # a card on a background: inside the card, background clean
+        card = max((l for l in doc["layers"] if l.get("shape") == "rounded_rect"), key=lambda l: l["width"] * l["height"])
+        assert card["y"] < row < card["y"] + card["height"] < 1080
+        assert abs(card["y"] - (1080 - card["y"] - card["height"])) <= 2
+        assert not [l for l in doc["layers"] if l.get("shape") == "vgradient"]
+
+
+@pytest.mark.parametrize("marks,ground,look", [
+    ((205, 27, 120), "#FFFFFF", "as_is"), ((205, 27, 120), "#A31961", "tint"), ((255, 255, 255), "#FFFFFF", "tint"),
+    ((255, 255, 255), "#12355B", "as_is")])
+def test_the_logo_can_always_be_read(marks, ground, look):
+    logo = Image.new("RGBA", (200, 100), (0, 0, 0, 0))
+    logo.paste(marks + (255,), (20, 20, 180, 60))
+    buf = io.BytesIO()
+    logo.save(buf, "PNG")
+    with patch.object(v, "_image_bytes", new=AsyncMock(return_value=buf.getvalue())):
+        assert asyncio.run(REAL_LOOK("u", ground)) == look
+
+
+def test_a_badge_logo_keeps_its_detail_on_a_plate():
+    logo = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
+    logo.paste((160, 25, 95, 255), (20, 20, 180, 180))
+    logo.paste((255, 255, 255, 255), (50, 50, 120, 150))
+    buf = io.BytesIO()
+    logo.save(buf, "PNG")
+    with patch.object(v, "_image_bytes", new=AsyncMock(return_value=buf.getvalue())):
+        assert asyncio.run(REAL_LOOK("u", "#A31961")) == "plate"
 
 
 def test_when_it_cannot_fit_the_ad_is_exactly_what_it_was():

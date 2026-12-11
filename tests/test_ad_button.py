@@ -28,12 +28,12 @@ def test_words_match_the_destination(dest, cta, saved, expected):
 @pytest.mark.parametrize("logo", [None, "https://example.com/logo.png"])
 @pytest.mark.parametrize("side", ["bottom_left", "top_right"])
 @pytest.mark.parametrize("size", ["small", "large"])
-def test_nothing_on_the_strip_overlaps_or_leaves_it(contact, logo, side, size):
+def test_nothing_beside_the_button_overlaps_or_leaves_its_place(contact, logo, side, size):
     layers, _ = cta_footer.footer_layers(
         {"text": "Message us on WhatsApp", "contact": contact, "icon": "whatsapp"}, "Uri Social", logo,
-        (1080, 1080), PLACEHOLDER_TOKENS, 0, logo_position=side, logo_size=size)
+        cta_footer.Place("#FFFFFF", 56, 1024, 1012), PLACEHOLDER_TOKENS, 0, logo_position=side, logo_size=size)
     boxes = []
-    for l in layers[1:]:
+    for l in layers:
         if l["type"] == "shape" or l["type"] == "brand_asset":
             boxes.append((l["x"], l["x"] + l["width"]))
         elif l["type"] == "text" and l["content"] != "Message us on WhatsApp":

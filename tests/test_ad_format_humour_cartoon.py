@@ -86,9 +86,11 @@ class TestBuildDocument:
         doc = build()
         art = next(l for l in doc["layers"] if l["type"] == "ai_generated_background")
         assert (art["width"], art["height"]) == art_size()
+        assert art["y"] + art["height"] == 1080  # the picture runs to the edge, with no strip under it
         for layer in doc["layers"]:
-            if layer is not art:
-                assert layer["y"] < art["y"] or layer["y"] >= art["y"] + art["height"]
+            if layer is not art and layer["y"] >= art["y"]:
+                assert layer["y"] > art["y"] + art["height"] * 0.6, layer
+                assert layer["type"] != "shape" or layer.get("shape") == "vgradient" or layer["width"] < 700, layer
 
     def test_a_wrapped_headline_never_leaves_one_word_alone(self):
         lines = words(build())[:-2]
