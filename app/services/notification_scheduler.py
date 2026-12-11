@@ -226,6 +226,19 @@ def _job_whatsapp_number_health():
     _run_async("whatsapp_number_health", _run)
 
 
+def _job_inbox_missed_messages():
+    """Onebox: answer customers whose message a restart cut off before Jane looked at it."""
+    async def _run():
+        from app.database import get_db
+        from app.agents.inbox.agent import pick_up_missed
+        db = get_db()
+        await db["inbox_conversations"].create_index([("last_activity_at", -1)], name="recent_activity")
+        done = await pick_up_missed(db)
+        if done:
+            print(f"📨 Onebox: picked up {done} message(s) a restart had cut off")
+    _run_async("inbox_missed_messages", _run)
+
+
 def _job_jane_ads_growth():
     """Growth Intelligence: refresh Meta snapshots, detect, diagnose, recommend, run
     authorised changes and evaluate finished ones."""
@@ -596,6 +609,14 @@ def start_notification_scheduler():
         _job_whatsapp_number_health,
         CronTrigger(hour=7, minute=0),
         id="whatsapp_number_health",
+        **_JOB_DEFAULTS,
+    )
+
+    # Onebox: a customer whose message a restart cut off is answered within minutes.
+    _scheduler.add_job(
+        _job_inbox_missed_messages,
+        CronTrigger(minute="*/2"),
+        id="inbox_missed_messages",
         **_JOB_DEFAULTS,
     )
 

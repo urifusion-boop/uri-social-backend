@@ -139,9 +139,11 @@ def test_brand_policy_can_send_situations_to_a_person():
 
 # ── Compiling ────────────────────────────────────────────────────────────────
 
-def test_without_a_voice_replies_stay_in_english():
-    c = voice.compile_voice(None, "general", "dm", "pcm")
-    assert c["language_rule"] == voice.ENGLISH_RULE and c["voice_lines"] is None
+def test_without_a_voice_the_customer_is_answered_in_the_language_they_use():
+    c = voice.compile_voice(None, "general", "dm", "en")
+    assert c["language_rule"] == voice.ENGLISH_RULE and c["voice_lines"] is None and c["pidgin"] is False
+    p = voice.compile_voice(None, "general", "dm", "pcm")
+    assert p["language_rule"] == voice.MIRROR_PIDGIN_RULE and p["pidgin"] is True
     assert c["length_rule"] == voice.DEFAULT_LENGTH_RULE
 
 
@@ -150,7 +152,8 @@ def test_pidgin_only_when_the_brand_allows_it_and_the_customer_wrote_it():
     assert voice.compile_voice(p, "general", "dm", "pcm")["pidgin"] is True
     assert voice.compile_voice(p, "general", "dm", "en")["pidgin"] is False
     closed = voice.normalize_profile({"language": {"allowed": ["en"], "pidgin": "switch"}})
-    assert voice.compile_voice(closed, "general", "dm", "pcm")["language_rule"] == voice.ENGLISH_RULE
+    turn = voice.compile_voice(closed, "general", "dm", "pcm")
+    assert turn["language_rule"].startswith(voice.ENGLISH_RULE) and turn["pidgin"] is False
 
 
 def test_comments_stay_short_even_for_a_detailed_voice():
@@ -322,6 +325,8 @@ def _capture_llm(seen: dict, cls_extra=None, reply="We open at 9am."):
     async def llm(system, user):
         if "You label" in system:
             return {**CLS_FAQ, **(cls_extra or {})}
+        if "two short messages" in system:      # the hand-over wording
+            return {}
         seen["system"] = system
         return {"reply": reply, "cited": ["faq:6500000000000000000000a1"], "confidence": 97}
     return llm
