@@ -244,7 +244,10 @@ class DocumentRendererService:
         already about the box's shape just fills it, and a cut-out (transparent) gets nothing behind it.
         keep_top: a tall photo may lose its bottom, down to this share of its height, to be shown larger.
         mirror: narrow open sides are filled with the photo's own edge turned over, sharp, so a wall behind a
-        person simply goes on."""
+        person simply goes on. A shoulder or sleeve at that edge would show twice, so the photo is then cut a
+        little higher, above it."""
+        if mirror and keep_top < 1:
+            keep_top = DocumentRendererService._above_the_shoulders(photo, keep_top)
         if keep_top < 1:
             shown = max(photo.height * keep_top, min(photo.height, photo.width * height / width))
             photo = photo.crop((0, 0, photo.width, round(shown)))
@@ -269,6 +272,20 @@ class DocumentRendererService:
             box.paste(front.convert("RGB"), at)
             return box.convert("RGBA")
         return DocumentRendererService._carry_edges_on(front.convert("RGB"), width, height).convert("RGBA")
+
+    @staticmethod
+    def _above_the_shoulders(photo: Image.Image, keep_top: float) -> float:
+        """The largest share of the photo, from `keep_top` down to 0.08 less, whose two side edges are still
+        plain at the bottom (nothing there but what is above it)."""
+        import numpy as np
+        small = np.asarray(photo.convert("RGB").resize((100, 200)), dtype=float)
+        sides = [small[:, :12], small[:, -12:]]
+        for less in (0, 0.02, 0.04, 0.06, 0.08):
+            rows = int(200 * (keep_top - less))
+            if all(np.abs(side[rows - 6:rows].mean(axis=1) - np.median(side[:rows], axis=(0, 1))).max() < 40
+                   for side in sides):
+                return keep_top - less
+        return keep_top - 0.04
 
     @staticmethod
     def _carry_edges_on(front: Image.Image, width: int, height: int) -> Image.Image:

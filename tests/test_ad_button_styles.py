@@ -408,3 +408,13 @@ def test_the_product_is_in_its_starter_pack_once():
     items = [("a watch", "White watch"), ("a", "Notebook"), ("b", "Phone"), ("c", "Car keys")]
     assert [l for _, l in v._without_the_product(items, "White watch")] == ["Notebook", "Phone", "Car keys"]
     assert v._without_the_product(items[:3], "White watch") == items[:3]  # three must stay
+
+
+def test_a_sleeve_at_the_edge_is_not_shown_twice():
+    photo = Image.new("RGB", (600, 900), (120, 60, 50))
+    assert R._above_the_shoulders(photo, 0.72) == 0.72
+    photo.paste((80, 70, 200), (450, 620, 600, 900))  # a sleeve running off the right edge, from 69% down
+    kept = R._above_the_shoulders(photo, 0.72)
+    assert 0.64 <= kept < 0.69
+    out = R._whole_photo(photo, 1080, 919, keep_top=0.72, mirror=True).convert("RGB")
+    assert all(out.getpixel((x, 915))[2] < 120 for x in (5, 1000, 1075))
