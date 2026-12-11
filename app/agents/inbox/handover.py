@@ -120,6 +120,8 @@ def safe_line(line: Any, said_by_customer: str, banned: Optional[list[str]] = No
     if not 8 <= len(line) <= 350:
         return ""
     said = (said_by_customer or "").lower()
+    if "money back" in said:
+        said += " refund"                       # the same request in other words
     if foreign_contacts(line, []) or re.search(r"[₦$£€]", line):
         return ""
     if any(n not in re.findall(r"\d+", said) for n in re.findall(r"\d+", line)):

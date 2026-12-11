@@ -336,3 +336,8 @@ def test_a_reply_that_could_not_be_delivered_tells_the_owner(world):
                                _llm(draft={"reply": "It is N5.", "action": "answer", "confidence": 96}), refuses))
     assert len(world.alerts) == 1 and "couldn't be delivered" in world.alerts[0]["message"]
     assert "Jane told them" not in world.alerts[0]["message"]
+
+
+def test_money_back_may_be_called_a_refund():
+    line = "I'm sorry about this. Your refund request is with our team and they'll reply to you here."
+    assert handover.safe_line(line, "I want my money back now") == line
