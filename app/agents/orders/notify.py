@@ -86,7 +86,8 @@ async def maybe(db, order_id: str, kind: str, actor: str, payload: dict, transpo
         from app.agents.inbox.agent import AGENT_ACTOR
         from app.agents.inbox.send import send_reply
         record = await send_reply(db, order["business_id"], channel["conversation_id"], text, idempotency_key=f"order:{note['dedupe']}"[:120],
-                                  actor_id=AGENT_ACTOR, transport=transport or meta_transport, account=await account_for(db, conv) or {})
+                                  actor_id=AGENT_ACTOR, transport=transport or meta_transport, account=await account_for(db, conv) or {},
+                                  order_update=True)
         return await _finish(db, note, "sent" if record.get("delivery") == "accepted" else f"not_sent:{record.get('failure_reason') or record.get('delivery')}")
     except Exception as e:                      # a message that can't go (closed window, bad token) never breaks the order
         return await _finish(db, note, f"not_sent:{str(e)[:120]}")

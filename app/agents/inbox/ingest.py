@@ -76,7 +76,8 @@ async def ensure_indexes(db) -> None:
         unique=True, name="uniq_thread")
     await db[CONVERSATIONS].create_index([("workspace_id", 1), ("last_activity_at", -1)])
     await db[RAW_EVENTS].create_index([("received_at", -1)])
-    from . import onebox
+    from . import labels, onebox
+    await labels.create_indexes(db)
     await db[onebox.EVENTS].create_index([("workspace_id", 1), ("event_id", 1)], unique=True, name="uniq_onebox_event")
     await db[onebox.LEDGER].create_index(
         [("workspace_id", 1), ("period_id", 1), ("billing_conversation_id", 1)], unique=True, name="uniq_usage_ledger")
@@ -267,6 +268,10 @@ async def _upsert_conversation(db, workspace_id: str, channel_account_id: str,
         base = ev.get("provider_timestamp") or now()
         set_fields["reply_window_expires_at"] = base + timedelta(hours=24)
 
+    if not await db[CONVERSATIONS].find_one(key, {"_id": 1}):
+        from .labels import starting_labels
+        on_insert["tags"] = await starting_labels(db, workspace_id, platform, key["external_thread_id"],
+                                                  bool(ev.get("source_ad_id")))
     doc = await db[CONVERSATIONS].find_one_and_update(
         key,
         {"$setOnInsert": on_insert,
@@ -276,14 +281,15 @@ async def _upsert_conversation(db, workspace_id: str, channel_account_id: str,
         upsert=True, return_document=True,
     )
     if doc.get("status") == "resolved":
-        await db[CONVERSATIONS].update_one({"_id": doc["_id"]}, {"$set": {"status": "open"}})
+        await db[CONVERSATIONS].update_one({"_id": doc["_id"]}, {"$set": {"status": "open", "queue": ""}})
     # A thread that already existed and is now reopened from an ad: the ad gets the
     # credit for this lead, but only if nothing claimed it first.
     if ev.get("source_ad_id") and not doc.get("source_ad_id"):
         await db[CONVERSATIONS].update_one(
             {"_id": doc["_id"], "source_ad_id": {"$in": ["", None]}},
             {"$set": {"source_ad_id": ev["source_ad_id"], "attribution_evidence": "referral",
-                      "source_ad_text": ev.get("source_ad_text") or ""}})
+                      "source_ad_text": ev.get("source_ad_text") or ""},
+             "$addToSet": {"tags": "Ad lead"}})
     return str(doc["_id"])
 
 

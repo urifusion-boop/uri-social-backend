@@ -26,7 +26,7 @@ from .channels import (
     begin_replace, finish_replace, in_sync_with_connections, link_workspace_channels,
     release_channels, subscription_issue,
 )
-from . import agent, instructions, rules
+from . import agent, instructions, labels, phone_app, rules
 from .forward import FORWARD_HEADER, claimed_by_staging, forward_delivery, forward_url, handled_remotely
 from .meta_transport import meta_transport
 from .send import SendRefused, send_reply
@@ -57,7 +57,8 @@ async def verify_meta_webhook(
 
 async def _claimed_here(db, raw_body: bytes) -> bool:
     try:
-        events = parse_meta_event(json.loads(raw_body))
+        payload = json.loads(raw_body)
+        events = parse_meta_event(payload) + [{"external_account_id": n} for _, n, _ in phone_app.changes(payload)]
     except ValueError:
         return False
     return await claimed_by_staging(events, lambda account_id: account_for_event(db, account_id))
@@ -87,17 +88,24 @@ async def receive_meta_webhook(
             print(f"[Inbox] webhook handled by the forward target: {remote}", flush=True)
             return {"status": "forwarded", "events": remote.get("events", 0), "stored": 0, "matched": 0}
 
-    await store_raw(db, "meta", raw_body, dict(request.headers))
-
     try:
         payload = json.loads(raw_body)
     except ValueError:
+        payload = None
+    # Past chats from the owner's phone are private: who they talked to is used, what was said is
+    # never kept, not even in the raw log.
+    if not (isinstance(payload, dict) and phone_app.is_history(payload)):
+        await store_raw(db, "meta", raw_body, dict(request.headers))
+    if not isinstance(payload, dict):
         return {"status": "ignored", "reason": "unparseable body"}
 
     events = parse_meta_event(payload)
     if payload.get("object") == "whatsapp_business_account":
         from .whatsapp import apply_statuses
         await apply_statuses(db, payload)
+        from_phone = await phone_app.apply(db, payload, account_for_event)
+        if from_phone and not events:
+            return {"status": "ok", "events": from_phone, "stored": from_phone, "matched": from_phone}
     # Logged on EVERY delivery, including ones that parse to nothing: silence in
     # the log then means Meta sent nothing, rather than us dropping it quietly.
     print(f"[Inbox] webhook received: object={payload.get('object')!r} "
@@ -236,6 +244,7 @@ async def list_conversations(
         async for ident in db[IDENTITIES].find({"_id": {"$in": oids}}):
             names[str(ident["_id"])] = ident.get("display_name") or ""
 
+    off = await labels.reasons(db, brand_ctx.get("brand_id"), rows)
     out = []
     for r in rows:
         last = await db[MESSAGES].find({"conversation_id": str(r["_id"])}) \
@@ -253,6 +262,9 @@ async def list_conversations(
             # Present only when the provider supplied it (PRD §8.6).
             "source_post_id": r.get("source_post_id", ""),
             "source_ad_id": r.get("source_ad_id", ""),
+            # Why Jane stays out of this chat (labels.py), or None.
+            "jane_off": off.get(str(r["_id"])),
+            "queue": r.get("queue") or "",
             "lead_stage": r.get("lead_stage", ""),
             "lead_value": r.get("lead_value"),
             "lead_interest": r.get("lead_interest", ""),
@@ -315,6 +327,7 @@ async def list_messages(
                         for i, a in enumerate(r.get("attachments") or []) if isinstance(a, dict)],
         "delivery": r.get("delivery"),
         "by_agent": r.get("actor_id") == agent.AGENT_ACTOR,
+        "from_phone": r.get("actor_id") == labels.PHONE_ACTOR,
         "grounding": r.get("grounding"),
         "provider_timestamp": r.get("provider_timestamp"),
         "received_at": r.get("received_at"),
