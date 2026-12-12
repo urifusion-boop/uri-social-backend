@@ -1,11 +1,14 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Query
 from pydantic import BaseModel, Field
 from typing import Optional
 from datetime import datetime
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.core.auth_bearer import JWTBearer
+from app.core.config import settings
 from app.dependencies import get_db_dependency
+from app.routers.public_forms_router import _email_html
+from app.services.EmailService import email_service
 
 router = APIRouter(prefix="/bug-reports", tags=["Bug Reports"])
 
@@ -23,9 +26,39 @@ def _get_user_id(token: dict) -> str:
     return token.get("claims", {}).get("userId", "")
 
 
+async def _email_team(report: dict, reporter_email: Optional[str]) -> None:
+    """Tell the team about a new report. Runs after the response, so a slow or broken mail server never
+    holds up or fails the person reporting; the report is already saved."""
+    title = f"[Bug Report] {report['category']}: {report['title']}"
+    subject = " ".join(title.split())[:150]  # one line: a header must not carry a line break
+    body = _email_html(
+        "New bug report",
+        {
+            "Title": report["title"],
+            "Category": report["category"],
+            "From": reporter_email or f"user {report['user_id']}",
+            "Steps": report["steps_to_reproduce"] or "-",
+            "Page": report["page_url"] or "-",
+            "Browser": report["browser_info"] or "-",
+            "Report ID": report["report_id"],
+        },
+        report["description"],
+    )
+    for to in [a.strip() for a in (settings.BUG_REPORT_EMAILS or "").split(",") if a.strip()]:
+        try:
+            ok = await email_service.send_raw_email(
+                to_email=to, subject=subject, html_body=body, reply_to=reporter_email
+            )
+        except Exception as e:
+            ok = False
+            print(f"⚠️ Bug report email failed: {e}")
+        print(f"{'📧 Bug report emailed' if ok else '⚠️ Bug report NOT emailed'} | report_id={report['report_id']} -> {to}")
+
+
 @router.post("/report")
 async def report_bug(
     body: BugReportRequest,
+    background: BackgroundTasks,
     token: dict = Depends(JWTBearer()),
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
 ):
@@ -67,6 +100,8 @@ async def report_bug(
             )
     except Exception as sentry_err:
         print(f"⚠️ Sentry capture failed (non-blocking): {sentry_err}")
+
+    background.add_task(_email_team, doc, token.get("claims", {}).get("email"))
 
     return {
         "status": True,
