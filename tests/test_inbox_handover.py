@@ -214,14 +214,48 @@ def test_notes_keep_open_topics_over_settled_ones():
 
 # ── Pidgin ───────────────────────────────────────────────────────────────────
 
-def test_asking_for_pidgin_holds_until_they_ask_for_english():
-    asked = [{"direction": "inbound", "text": "Can we talk in pidgin?"}]
-    assert agent.customer_language("en", "Can we talk in pidgin?", []) == "pcm"
-    assert agent.customer_language("en", "I want to buy the pro plan", asked) == "pcm"
-    assert agent.customer_language("en", "Yes", [{"direction": "inbound", "text": "abeg how much e be"}]) == "pcm"
-    assert agent.customer_language("en", "please reply in English", asked) == "en"
-    assert agent.customer_language("en", "what is the price?", asked + [{"direction": "inbound", "text": "use english"}]) == "en"
-    assert agent.customer_language("en", "I'm interested", []) == "en"
+def test_the_reply_language_is_the_request_then_the_remembered_choice_then_their_own_language():
+    rl = agent.reply_language
+    assert rl({"language": "en", "language_request": "pcm"}) == "pcm"            # "can we talk in pidgin?"
+    assert rl({"language": "en", "language_request": ""}, "pcm") == "pcm"        # asked earlier, still holds
+    assert rl({"language": "pcm", "language_request": "en"}, "pcm") == "en"      # "speak in normal English", any wording
+    assert rl({"language": "en", "language_request": "default"}, "pcm") == "en"  # "no more pidgin"
+    assert rl({"language": "pcm", "language_request": ""}) == "pcm"             # no request: the language they write in
+    assert rl({"language": "yo", "language_request": ""}) == "yo"
+    assert rl({"language": "other", "language_request": ""}) == "en"
+
+
+def test_language_codes_from_the_model_are_cleaned():
+    assert agent._language("PCM") == "pcm" and agent._language("en-NG") == "en-ng"
+    assert agent._language("Nigerian Pidgin") == "other" and agent._language(None) == "other"
+    assert agent._language_request(None) == "" and agent._language_request("null") == ""
+    assert agent._language_request("EN") == "en" and agent._language_request("default") == "default"
+    assert agent._language_request("plain english please") == ""
+
+
+def _drafted_in(seen):
+    """The language rule each draft was written under, read from the drafting prompt."""
+    from app.agents.inbox.voice import MIRROR_PIDGIN_RULE
+    return [MIRROR_PIDGIN_RULE in system + user for system, user in seen.get("draft", [])]
+
+
+def test_a_language_the_customer_asks_for_is_kept_on_the_conversation_until_they_ask_again(world):
+    seen: dict = {}
+    reply = {"reply": "Sure.", "action": "answer", "confidence": 95}
+    world.run(world.says("Can we talk in pidgin?"), _llm(cls={"language": "en", "language_request": "pcm"}, draft=reply, seen=seen))
+    assert world.conv()["reply_language"] == "pcm"
+    # Later messages in English, with no request, are still answered in Pidgin.
+    world.run(world.says("What is URI?"), _llm(cls={"language": "en", "language_request": None}, draft=reply, seen=seen))
+    assert world.conv()["reply_language"] == "pcm"
+    # Any wording the model reads as a request for English switches it back, and it stays.
+    world.run(world.says("Speak in normal English"), _llm(cls={"language": "en", "language_request": "en"}, draft=reply, seen=seen))
+    world.run(world.says("Hello"), _llm(cls={"language": "en", "language_request": None}, draft=reply, seen=seen))
+    assert world.conv()["reply_language"] == "en"
+    assert _drafted_in(seen) == [True, True, False, False]
+
+
+def test_the_label_step_is_asked_for_a_language_request_in_any_wording():
+    assert "language_request" in agent._CLASSIFY_SYSTEM and "any wording" in agent._CLASSIFY_SYSTEM
 
 
 # ── Orders and restarts ──────────────────────────────────────────────────────

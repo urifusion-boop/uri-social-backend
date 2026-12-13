@@ -471,8 +471,12 @@ def test_small_talk_stays_engagement():
 
 
 def test_english_isnt_answered_in_pidgin():
-    from app.agents.inbox.agent import coerce_classification
-    assert coerce_classification({"language": "pcm"}, "i'm interested")["language"] == "en"
+    """The label step is told what counts as Pidgin (its words or grammar, not a Nigerian flavour), and a
+    short neutral message keeps the language of the chat; no fixed word list second-guesses it."""
+    from app.agents.inbox.agent import _CLASSIFY_SYSTEM, coerce_classification
+    assert '"pcm" only when the message itself uses Pidgin words or grammar' in _CLASSIFY_SYSTEM
+    assert "too short or neutral to show a language" in _CLASSIFY_SYSTEM
+    assert coerce_classification({"language": "en"}, "i'm interested")["language"] == "en"
     assert coerce_classification({"language": "pcm"}, "abeg how much e cost")["language"] == "pcm"
 
 

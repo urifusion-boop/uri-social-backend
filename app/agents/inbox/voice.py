@@ -1028,8 +1028,10 @@ async def preview(db, workspace_id: str, profile: dict, llm: Llm,
         lang = language
         if not situation:
             cls = sit.signals({}, sc["message"])
-            if re.search(agent._PIDGIN_WORDS, sc["message"].lower()):
-                lang = "pcm"
+            try:        # the same reading of language (and of any request for one) as a real reply
+                lang = agent.reply_language(await agent.classify(sc["message"], [], llm, business=business))
+            except Exception:
+                lang = language
             situation = sit.situation_of({**cls, "intent": "other", "exclusions":
                                           agent.keyword_exclusions(sc["message"])},
                                          sc["message"], "first_contact")
