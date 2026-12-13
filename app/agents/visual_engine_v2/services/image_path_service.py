@@ -7,6 +7,7 @@ PRD Section 8: Imagery Layer Routes
 - Path B: User uploads image + background removal
 """
 
+from app.core import ai_models
 from typing import Dict, List, Optional
 from PIL import Image
 import io
@@ -84,7 +85,7 @@ class ImagePathService:
             try:
                 print(f"🎨 [Path A] Generating imagery-only with GPT Image 2 ({size}), attempt {attempt}/2")
                 response = await self.openai_client.images.generate(
-                    model="gpt-image-2",
+                    model=ai_models.IMAGE_GENERATE,
                     prompt=prompt,
                     size=size,
                     quality="medium",
