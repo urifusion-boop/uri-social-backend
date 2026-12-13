@@ -41,8 +41,7 @@ NOT_MODELS = {
 OTHER_SERVICES: dict[str, dict[str, str]] = {
     "whatsapp-agent": {
         "gpt-6-luna": "app/core/ai_models.py SMALL / WRITER tiers (chat, flows, Jane intelligence)",
-        "gpt-6.2-sol": "app/core/ai_models.py DEEP tier",
-        "gpt-5.5": "app/services/whatsapp_flow_service.py (Jane's conversation model)",
+        "gpt-6.2-sol": "app/core/ai_models.py DEEP tier (Jane's conversation model, whatsapp_flow_service.py)",
         "gpt-image-2.6-sunburst": "app/core/ai_models.py IMAGE_EDIT (reference-image edits)",
         "gpt-image-2.6-flare": "app/core/ai_models.py IMAGE_GENERATE (new images)",
     },
