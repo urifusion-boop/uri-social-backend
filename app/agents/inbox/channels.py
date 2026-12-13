@@ -137,6 +137,8 @@ async def release_channels(db, workspace_id: str, platform: str = "",
         q["platform"] = platform
     if external_account_id:
         q["external_account_id"] = str(external_account_id)
+    from .accounts import remember_numbers
+    await remember_numbers(db, await db[CHANNEL_ACCOUNTS].find(q).to_list(50))
     result = await db[CHANNEL_ACCOUNTS].delete_many(q)
     if result.deleted_count:
         print(f"[Inbox] released {result.deleted_count} channel row(s) for "
@@ -173,6 +175,8 @@ async def prune_stale_claims(db, workspace_id: str, external_account_id: str) ->
             print(f"[Inbox] {other} still connects {external_account_id}; "
                   f"leaving its claim in place — routing stays ambiguous", flush=True)
             continue
+        from .accounts import remember_numbers
+        await remember_numbers(db, [row])
         # Deleted by the natural key (workspace + platform + account), which is
         # what makes a row unique, rather than by _id.
         await db[CHANNEL_ACCOUNTS].delete_one({

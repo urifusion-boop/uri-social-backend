@@ -230,6 +230,11 @@ async def connect(db, workspace_id: str, *, token: str, waba_id: str, phone_numb
     }
     if pin:
         row["registration_pin"] = pin
+    if coexistence:
+        # Who the owner already knows, so Jane can leave them alone. Meta allows asking once, within a
+        # day of connecting.
+        from . import phone_app
+        row["phone_sync"] = await phone_app.ask_for_contacts(phone_number_id, token)
     await db[CHANNEL_ACCOUNTS].update_one(
         {"workspace_id": workspace_id, "platform": Platform.WHATSAPP.value,
          "external_account_id": phone_number_id},
@@ -455,7 +460,8 @@ async def _send(account: dict, payload: dict) -> str:
     token = account.get("access_token") or ""
     phone_number_id = account.get("external_account_id") or ""
     if not (token and phone_number_id):
-        raise Exception("this WhatsApp number isn't fully connected")
+        raise Exception("the WhatsApp number this chat came in on isn't connected any more. "
+                        "Open Onebox → Settings → Connections and reconnect it, then send again")
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
             r = await client.post(f"{_graph()}/{phone_number_id}/messages",

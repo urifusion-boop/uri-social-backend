@@ -97,7 +97,15 @@ def rank(chunks: list[dict], query: str, k: int = TOP_K) -> list[dict]:
         if score > 0:
             scored.append((score, c))
     scored.sort(key=lambda x: -x[0])
-    return [c for _, c in scored[:k]]
+    top = [c for _, c in scored[:k]]
+    # "How much is it?" names nothing, so a passage with one stray price (an ad budget example) could
+    # crowd out the price list. The passage with the most prices always comes along.
+    if price_q:
+        prices = {i: len(_PRICE.findall(c["text"])) for i, c in enumerate(chunks)}
+        best = max(prices, key=lambda i: prices[i])
+        if prices[best] > 1 and not any(c is chunks[best] for c in top):
+            top = top[:max(k - 1, 0)] + [chunks[best]]
+    return top
 
 
 def as_sources(chunks: list[dict]) -> list[dict]:

@@ -226,6 +226,19 @@ def _job_whatsapp_number_health():
     _run_async("whatsapp_number_health", _run)
 
 
+def _job_inbox_missed_messages():
+    """Onebox: answer customers whose message a restart cut off before Jane looked at it."""
+    async def _run():
+        from app.database import get_db
+        from app.agents.inbox.agent import pick_up_missed
+        db = get_db()
+        await db["inbox_conversations"].create_index([("last_activity_at", -1)], name="recent_activity")
+        done = await pick_up_missed(db)
+        if done:
+            print(f"📨 Onebox: picked up {done} message(s) a restart had cut off")
+    _run_async("inbox_missed_messages", _run)
+
+
 def _job_jane_ads_growth():
     """Growth Intelligence: refresh Meta snapshots, detect, diagnose, recommend, run
     authorised changes and evaluate finished ones."""
@@ -254,8 +267,17 @@ def _job_jane_ads_billing():
 
 def _job_video_billing_reaper():
     """Give back credits for video / storyboard runs that a server restart cut short (see
-    video_generation_billing.reap_stranded). A no-op while video billing is off."""
+    video_generation_billing.reap_stranded). That part is a no-op while video billing is off.
+    Also returns the credits of failed video edits whose refund was missed."""
     async def _run():
+        from app.database import get_db
+        from app.services.VideoBillingService import refund_missed_production_failures
+        try:
+            refunded = await refund_missed_production_failures(get_db())
+            if refunded:
+                print(f"💳 Video edit refunds returned by the sweep: {refunded}")
+        except Exception as e:
+            print(f"⚠️ Video edit refund sweep failed: {type(e).__name__}: {e}")
         from app.agents.social_media_manager.services import video_generation_billing as billing
         if billing.mode() != "on":
             return
@@ -576,6 +598,14 @@ def start_notification_scheduler():
         _job_whatsapp_number_health,
         CronTrigger(hour=7, minute=0),
         id="whatsapp_number_health",
+        **_JOB_DEFAULTS,
+    )
+
+    # Onebox: a customer whose message a restart cut off is answered within minutes.
+    _scheduler.add_job(
+        _job_inbox_missed_messages,
+        CronTrigger(minute="*/2"),
+        id="inbox_missed_messages",
         **_JOB_DEFAULTS,
     )
 

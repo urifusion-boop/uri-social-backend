@@ -36,8 +36,9 @@ def _text(order: dict) -> str:
     return f"{lines}{fee}. Total {ai_tools.money(order['total'] / 100, order['currency'])}."
 
 
-def _source(text: str, label: str = "Order") -> dict:
-    return {"id": SOURCE_ID, "label": f"Catalog · {label}", "text": text, "approved": True, "price_or_stock": False}
+def _source(text: str, label: str = "Order", event: str = "") -> dict:
+    return {"id": SOURCE_ID, "label": f"Catalog · {label}", "text": text, "approved": True, "price_or_stock": False,
+            **({"event": event} if event else {})}
 
 
 async def open_order(db, workspace_id: str, conversation_id: str) -> Optional[dict]:
@@ -108,8 +109,9 @@ async def _accept(db, workspace_id: str, order: dict) -> list[dict]:
         return [_source(f"ORDER {order['order_number']} COULD NOT BE CONFIRMED: {e.detail} Nothing is reserved. "
                         "Apologise, offer alternatives, and say the team will follow up. Do not say it is booked.")]
     return [_source(f"ORDER {done['order_number']} CONFIRMED and the items are held for the customer: {_text(done)} "
-                    "Payment has NOT been received yet; say the team will send payment details shortly. "
-                    "Do not say it is paid.")]
+                    "Payment has NOT been received yet. Thank them, say the order is confirmed, then give the next step: "
+                    "if a link source is where customers sign up or pay for this, share it; either way say the team "
+                    "will send the payment details here. Do not say it is paid.", event="order_confirmed")]
 
 
 async def step(db, workspace_id: str, conv: dict, conversation_id: str, text: str, history: list[dict],

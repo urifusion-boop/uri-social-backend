@@ -153,3 +153,17 @@ def test_stock_visibility_controls_what_a_customer_can_be_told():
 
 def res_variant(variants):
     return next(v["_id"] for v in variants if v["name"] == "Black / 42")
+
+
+def test_how_much_is_it_gets_the_price_list():
+    async def go():
+        db = await fresh()
+        await shoe(db)
+        await shoe(db, name="Court Low", sku="CL", price=30000)
+        src = await ai_tools.catalog_sources(db, B, "How much is it?", [{"direction": "inbound", "text": "tell me about your service"}])
+        assert [s["id"] for s in src] == ["catalog:prices"]
+        assert src[0]["text"].startswith("PRICE LIST: Court Low ₦30,000; Air Max ₦45,000")
+        assert await ai_tools.catalog_sources(db, B, "Where are you located?") == []
+        named = await ai_tools.catalog_sources(db, B, "how much is the air max?")
+        assert len(named) == 1 and named[0]["label"] == "Catalog · Air Max"
+    run(go())

@@ -27,6 +27,7 @@ from typing import Any, Awaitable, Callable, Optional
 
 from bson import ObjectId
 
+from . import labels
 from .entities import (
     AUDIT, CONVERSATIONS, MESSAGES, OUTBOX, Delivery, Direction, Kind, now,
 )
@@ -97,6 +98,7 @@ async def send_reply(
     account: Optional[dict] = None,
     template: bool = False,
     reply_to: str = "",
+    order_update: bool = False,
 ) -> dict:
     """Send one reply. Returns the outbox record. `template`: a pre-approved WhatsApp
     template, the one kind of message allowed outside the 24-hour window.
@@ -123,6 +125,13 @@ async def send_reply(
         # Scoped by workspace, so another tenant's id is indistinguishable from a
         # wrong one. That is the point.
         raise SendRefused("not_found", "No such conversation.")
+
+    # Every automatic message goes through here, so a label that keeps Jane out (labels.py) holds
+    # whatever tried to send: a reply, a holding line, a rule, a welcome or an away message.
+    if actor_id == labels.AGENT_ACTOR:
+        why = await labels.quiet(db, workspace_id, conv)
+        if labels.blocks(why, order_update):
+            raise SendRefused("jane_off", f"Jane is off here: {why['text']}")
 
     if not template:
         check_eligibility(conv)

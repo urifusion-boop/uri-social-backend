@@ -8,7 +8,6 @@ pattern). Never touches v1's /content-calendar/* routes, collection, or
 service — see the plan this was built against for the full isolation
 rationale: /Users/macintoshhd/.claude/plans/enchanted-wiggling-treehouse.md
 """
-import asyncio
 from datetime import datetime
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from fastapi.responses import JSONResponse
@@ -171,6 +170,12 @@ async def approve_item_v2_endpoint(
 ):
     updated = await cal_v2_svc.approve_item_v2(plan_id, item_index, ctx["user_id"], db, brand_id=ctx["brand_id"])
     return UriResponse.get_single_data_response("calendar_plan_v2", updated)
+
+
+def _image_seed(item: dict) -> str:
+    """What a calendar idea's image is made from: its full brief plus its own image direction."""
+    seed = _build_draft_seed_content(item)
+    return f"{seed}\nImage direction: {item['ai_image_prompt']}" if item.get("ai_image_prompt") else seed
 
 
 def _single_image_seed_with_headline(image_seed_content: str, exact_copy: dict) -> str:
@@ -379,19 +384,9 @@ async def create_draft_from_item_v2(
                     print(f"⚠️ [CalendarV2] credit deduction of {credits_to_deduct} FAILED for draft {request_id} "
                           f"(user_id={user_id}) — draft was created but balance was not charged")
 
-            # Mirrors v1's create_draft_from_calendar_day include_images block
-            # (complete_social_manager.py) — confirmed missing here entirely:
-            # CreateDraftRequestV2.include_images was accepted by the model and
-            # sent by the frontend's "Include AI-generated image" checkbox, but
-            # never once read in this endpoint, so no image ever got generated
-            # regardless of the checkbox. V2 also has its own ai_image_prompt
-            # per item (v1 has no equivalent — an LLM-written, ready-to-use
-            # image-gen description), folded into the seed here for a stronger
-            # signal than v1's generic seed_content alone.
+            # The image is made from the idea's full brief plus its own ai_image_prompt.
             if request.include_images and drafts:
-                from app.agents.social_media_manager.routers.complete_social_manager import (
-                    _generate_image_bg, _resolve_carousel_shared_context, _BG_IMAGE_TASKS,
-                )
+                from app.agents.social_media_manager.services.draft_images import start_draft_images
                 if draft_ids:
                     await db["content_drafts"].update_many(
                         {"id": {"$in": draft_ids}},
@@ -400,103 +395,9 @@ async def create_draft_from_item_v2(
                     for d in drafts:
                         d["has_image"] = True
 
-                image_seed_content = seed_content
-                if item.get("ai_image_prompt"):
-                    image_seed_content = f"{seed_content}\nImage direction: {item['ai_image_prompt']}"
-
-                # Carousel drafts need ONE _generate_image_bg call PER SLIDE
-                # (post_type="carousel", slide_index, total_slides, carousel_id)
-                # — that's how the image lands on slides[i].image_url, which is
-                # what the frontend actually polls. Calling it once per draft the
-                # way the non-carousel branch does leaves every slide's
-                # image_url null forever (confirmed live: "Generating slide
-                # image…" never resolves) — this mirrors the main Create-tab
-                # flow's carousel loop (complete_social_manager.py) that v1's
-                # own calendar create-draft endpoint is missing too.
-                #
-                # Each slide's task used to receive the same raw brand_context
-                # and resolve its own custom-guide/library-style/CTA choice
-                # independently — the exact bug _resolve_carousel_shared_context
-                # was built to eliminate on the main Create-tab flow, but this
-                # endpoint never called it, so calendar-generated carousels kept
-                # the slide-0-writes-others-read race AND the per-slide library
-                # style drift (confirmed live via a client-reported 3-slide
-                # carousel with 3 different visual styles). Resolve once per
-                # carousel draft here too, before any slide's task is created.
-                # Structural fix, not a one-off: everything from the optimistic
-                # has_image=True write above through to the asyncio.create_task
-                # calls below has, on separate occasions, thrown for different
-                # reasons (an undefined variable; carousel style resolution)
-                # and every time the symptom was identical — the draft is
-                # stuck at has_image=True/image_failed=False forever, because
-                # the one background task that would ever flip image_failed
-                # never got created. Rather than keep patching root causes one
-                # at a time, whatever throws in this block now marks every
-                # draft this batch touched as image_failed instead of leaving
-                # it stuck — the UI can show "image failed" and let the user
-                # retry, instead of spinning forever with nothing left to ever
-                # resolve it.
-                _bg_image_tasks: list = []
-                try:
-                    if item.get("format") == "carousel":
-                        for d in drafts:
-                            draft_id = d.get("draft_id") or d.get("id")
-                            slides = d.get("slides") or []
-                            total_slides = len(slides)
-                            carousel_brand_context = await _resolve_carousel_shared_context(
-                                db=db,
-                                brand_context=brand_context,
-                                style_override=None,
-                                carousel_id=draft_id,
-                                platform=d.get("platform", "facebook"),
-                            )
-                            for slide_index, slide in enumerate(slides):
-                                slide_content = f"{slide.get('headline', '')} {slide.get('body', '')}".strip()
-                                enriched_seed = f"{image_seed_content}. This slide: {slide_content}"
-                                _bg_image_tasks.append(asyncio.create_task(_generate_image_bg(
-                                    draft_id=draft_id,
-                                    platform=d.get("platform", "facebook"),
-                                    content=slide_content or d.get("content", image_seed_content),
-                                    seed_content=enriched_seed,
-                                    brand_context=carousel_brand_context,
-                                    db=db,
-                                    reference_image=None,
-                                    post_type="carousel",
-                                    slide_index=slide_index,
-                                    total_slides=total_slides,
-                                    carousel_id=draft_id,
-                                )))
-                    else:
-                        enriched_seed = _single_image_seed_with_headline(image_seed_content, exact_copy)
-                        _bg_image_tasks = [
-                            asyncio.create_task(_generate_image_bg(
-                                draft_id=d.get("draft_id") or d.get("id"),
-                                platform=d.get("platform", "facebook"),
-                                content=d.get("content", image_seed_content),
-                                seed_content=enriched_seed,
-                                brand_context=brand_context,
-                                db=db,
-                                reference_image=None,
-                            ))
-                            for d in drafts
-                        ]
-                except Exception as image_setup_error:
-                    print(
-                        f"❌ [CalendarV2] image task setup failed before any background task "
-                        f"started for plan {plan_id} item {item_index}: {image_setup_error}"
-                    )
-                    import traceback as _tb
-                    print(_tb.format_exc())
-                    if draft_ids:
-                        await db["content_drafts"].update_many(
-                            {"id": {"$in": draft_ids}},
-                            {"$set": {"image_failed": True, "updated_at": datetime.utcnow()}},
-                        )
-                    _bg_image_tasks = []
-
-                _BG_IMAGE_TASKS.update(_bg_image_tasks)
-                for t in _bg_image_tasks:
-                    t.add_done_callback(_BG_IMAGE_TASKS.discard)
+                image_seed = _image_seed(item)
+                await start_draft_images(db, drafts, image_seed, brand_context,
+                                         single_seed=_single_image_seed_with_headline(image_seed, exact_copy))
 
         return result
     except HTTPException:

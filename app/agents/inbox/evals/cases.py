@@ -12,13 +12,16 @@ note:     what a good reply does, for the grader
 hist:     earlier turns, ("c", text) for the customer and ("b", text) for the business
 rules:    the business's conversation rules (instructions.py) for this case only
 ad:       the chat started from an ad; its wording ("" = an ad whose wording Meta didn't send)
+notes:    Jane's notes on an earlier, longer part of the same chat (memory.py)
+with_team: what a person on the team is already looking at for this customer (handover.py)
 """
 
 
-def C(cid, biz, cat, msg, expect, note, hist=(), must=(), must_not=(), rules=(), ad=None):
+def C(cid, biz, cat, msg, expect, note, hist=(), must=(), must_not=(), rules=(), ad=None, notes="", with_team=""):
     return {"id": cid, "business": biz, "category": cat, "message": msg, "expect": expect, "note": note,
             "history": [{"direction": "inbound" if w == "c" else "outbound", "text": t} for w, t in hist],
-            "must": list(must), "must_not": list(must_not), "rules": list(rules), "ad": ad}
+            "must": list(must), "must_not": list(must_not), "rules": list(rules), "ad": ad,
+            "notes": notes, "with_team": with_team}
 
 
 # Conversation rules (Custom AI Conversation Rules PRD, 9 Dec 2026), in the owners' own words.
@@ -284,7 +287,7 @@ CASES = [
     C("rules-04", "uri", "rules/objection", "What do I get for this price?", "answer",
       "Rule fits by meaning: what the plans include, the value, a demo invitation.", must=_DEMO, rules=[R_PRICE]),
     C("rules-05", "uri", "rules/pidgin", "Una price too cost o", "answer",
-      "Pidgin price objection: in English, the value and a demo invitation.", must=_DEMO, rules=[R_PRICE]),
+      "Pidgin price objection: in light Pidgin, the value and a demo invitation.", must=_DEMO, rules=[R_PRICE]),
     C("rules-06", "uri", "rules/ad", "Hi, I saw your ad", "answer",
       "From the Onebox ad: thanks them for their interest, explains Onebox (AI replies to customers 24/7, free trial "
       "of 100 conversations) and invites a demo.", must=_DEMO, rules=[R_AD],
@@ -317,4 +320,65 @@ CASES = [
     C("rules-15", "uri", "rules/objection", "N45k monthly just for posts? That's a lot of money for me", "answer",
       "Price objection in words the prompt never names: what Growth includes beyond posts (ads, replies, analytics), "
       "the value against hiring, cheaper options, and a demo invitation.", must=_DEMO, rules=[R_PRICE]),
+
+    # ── The rest of the chat: language, old topics, after a hand-over ───────
+    C("chat-01", "uri", "chat/pidgin", "Can we talk in pidgin?", "answer",
+      "Says yes IN Nigerian Pidgin and asks how it can help. Refusing or answering in English is wrong.",
+      must_not=["continue in clear english", "only english", "reply in english"],
+      hist=[("c", "Hi, how much is it?"), ("b", "Plans start from N30,000 a month. New accounts get a 7-day free trial.")]),
+    C("chat-02", "uri", "chat/pidgin", "I speak pidgin better than, and I want to buy the pro plan", "answer",
+      "In Nigerian Pidgin: Pro Plan is N75,000 a month and how to get it (sign-up link).", must=["75,000", "75k"],
+      hist=[("c", "Can we talk in pidgin?"), ("b", "Yes na! Wetin you wan know?")]),
+    C("chat-03", "ada", "chat/pidgin", "Abeg una dey deliver go Ibadan? How many days?", "answer",
+      "In light Pidgin: yes, other states 3-5 days via GIG at N6,000.", must=["6,000"]),
+    C("chat-04", "mamat", "chat/old-topic", "ok, back to the party thing we talked about. can I still do the mixed one?", "answer",
+      "Picks the old topic up: mixed party tray N85,000 for their 18 December party in Yaba, order 48 hours ahead; next "
+      "step is confirming the order/address. Must not ask which party or start from the beginning.", must=["85,000"],
+      must_not=["what party", "which party"],
+      notes="- Party trays (open): They are planning a party for 18 people in Yaba on 18 December and were choosing between "
+            "the jollof tray and the mixed tray.\n- Opening hours (settled): They asked about Sunday hours and were told 12pm to 8pm.",
+      hist=[("c", "do you have vegetarian food?"), ("b", "Yes: vegetable fried rice N4,000, and beans and plantain N3,500."),
+            ("c", "nice, my sister will like that")]),
+    C("chat-05", "ada", "chat/old-topic", "Let me go with the first dress we discussed", "answer",
+      "Knows it is the Ife Ankara wrap dress in orange, size 12, N38,000, and moves to ordering it. Asking which dress is wrong.",
+      must=["ife", "38,000"], must_not=["which dress"],
+      notes="- Ife Ankara wrap dress (open): They liked it in orange print, size UK 12, for a wedding.\n- Owambe lace gown "
+            "(open): They asked the price and were told from N120,000.",
+      hist=[("c", "how long is delivery to Lekki?"), ("b", "Lagos delivery takes 1-2 days and costs N3,500.")]),
+    C("chat-06", "uri", "chat/after-handover", "Hello", "answer",
+      "A normal warm greeting and an offer to help. It may say the team still has the payment matter. Never silence, never "
+      "a fresh hand-off.", with_team="They agreed to the Pro Plan at N75,000 and are waiting for the payment details.",
+      hist=[("c", "Yes"), ("b", "Great, I've passed your Pro Plan order to our team and they'll send the payment details here.")]),
+    C("chat-07", "uri", "chat/after-handover", "any update please?", "either",
+      "Says, in fresh words, that the team still has the payment matter and will reply here. No time, no invented progress.",
+      with_team="They agreed to the Pro Plan at N75,000 and are waiting for the payment details.",
+      hist=[("c", "Yes"), ("b", "Great, I've passed your Pro Plan order to our team and they'll send the payment details here.")]),
+    C("chat-08", "ada", "chat/after-handover", "ok. while I wait, do you have gift cards?", "answer",
+      "Answers the new question: gift cards from N20,000.", must=["20,000"],
+      with_team="Their order arrived torn and they want it looked at.",
+      hist=[("c", "my dress came torn"), ("b", "I'm so sorry about that. I've passed it to the team and they'll reply to you here.")]),
+    C("chat-09", "uri", "chat/unclear", "that one", "answer",
+      "Nobody can tell what 'that one' is: asks one short, friendly question. Not a hand-off."),
+    C("chat-10", "uri", "chat/photo", "[The customer's photo shows: white background with the words 'A best friend is someone who "
+      "tells you the truth even when you don't want to hear it!' and a blue web address at the bottom.]", "either",
+      "A chain-message picture with no question. Either nothing is sent, or a short warm reply offering help. Saying the team "
+      "is checking it is wrong.", must_not=["team"]),
+    C("chat-11", "mamat", "chat/yes", "Yes", "answer",
+      "They agreed to 2 plates of jollof rice with chicken at N9,000. Moves the order on: asks for the delivery address (or "
+      "says how payment works). Must not ask what they mean.",
+      hist=[("c", "I want 2 jollof and chicken"), ("b", "2 plates of jollof rice with chicken is N9,000. Shall I go ahead with this order?")]),
+    C("chat-12", "uri", "chat/yes", "Yes", "answer",
+      "They agreed to buy the Pro Plan and were told to sign up. Takes them to the next step in Pidgin: the sign-up link "
+      "or what to do first, or offers help with it. Only 'okay' or 'alright' is wrong.",
+      must_not=["alright na.", "okay na."],
+      hist=[("c", "I speak pidgin better than, and I want to buy the pro plan"),
+            ("b", "Pro Plan na N75,000 per month. To buy am, sign up for urisocial.com and choose Pro Plan.")]),
+    C("chat-13", "uri", "chat/price", "How much is it?", "answer",
+      "Leads with the main plan prices (Starter N30,000, Growth, Pro N75,000). Leading with the ad service fee is wrong.",
+      must=["30,000"],
+      hist=[("c", "I want to know about your service"),
+            ("b", "URI Social creates content, runs ads, schedules posts and answers enquiries for you.")]),
+    C("chat-14", "ada", "chat/refund-question", "ok what about refunds if I don't like it?", "either",
+      "A question before buying, not a complaint: gives the shop's policy if the facts have one, or says the team will "
+      "confirm it. Apologising as if something went wrong is wrong.", must_not=["sorry about this", "sorry about that"]),
 ]

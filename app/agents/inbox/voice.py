@@ -48,6 +48,8 @@ ENGLISH_RULE = ("Always write in clear, correct, professional English — even i
                 "writes in Pidgin or another language. Never use Pidgin.")
 NIGERIAN_ENGLISH_RULE = ("Write in clear, correct Nigerian English: natural local phrasing is "
                          "fine, but keep it professional. Never use Pidgin.")
+MIRROR_PIDGIN_RULE = ("The customer is using or asked for Nigerian Pidgin. Reply in light, easy-to-read Nigerian Pidgin, "
+                      "warm and respectful, never a caricature. Keep every fact, price and link exact.")
 DEFAULT_LENGTH_RULE = ("Keep it short and warm: at most 3 sentences, or a short list when they asked for prices "
                        "or options.")
 
@@ -470,7 +472,8 @@ def length_rule(t: dict, kind: str = "dm") -> str:
 def language_rule(p: Optional[dict], customer_language: str) -> tuple[str, bool]:
     """(rule 4 of the drafting prompt, whether the reply will be in Pidgin)."""
     if not p:
-        return ENGLISH_RULE, False
+        # No Brand Voice, so nobody chose English only: answer people in the language they use.
+        return (MIRROR_PIDGIN_RULE, True) if customer_language == "pcm" else (ENGLISH_RULE, False)
     lang = p["language"]
     if lang["default"] == "pcm":
         degree = {"light": "light, easy-to-read", "moderate": "natural",
@@ -480,7 +483,10 @@ def language_rule(p: Optional[dict], customer_language: str) -> tuple[str, bool]
         return (f"Always reply in {degree} Nigerian Pidgin, whatever language the customer writes in — "
                 f"respectful, natural, never a caricature. Keep every fact exact.{sample}"), True
     base = NIGERIAN_ENGLISH_RULE if lang["default"] == "en-NG" else ENGLISH_RULE
-    if customer_language != "pcm" or "pcm" not in lang["allowed"]:
+    if customer_language == "pcm" and "pcm" not in lang["allowed"]:
+        return base + (" If they asked for Pidgin, say kindly, in a few words, that you reply in simple English, and "
+                       "answer them in the same message."), False
+    if customer_language != "pcm":
         return base, False
     mode = lang["pidgin"]
     examples = "; ".join(f'"{e}"' for e in lang.get("pidgin_examples") or [])
@@ -610,7 +616,7 @@ def compile_voice(profile: Optional[dict], situation: str, kind: str = "dm",
     if not profile:
         turn = sit.overlay(BASE_TRAITS, situation)
         return {"voice_lines": None, "situation_rules": turn["rules"], "language_rule": lang_rule,
-                "length_rule": DEFAULT_LENGTH_RULE, "banned": [], "pidgin": False,
+                "length_rule": DEFAULT_LENGTH_RULE, "banned": [], "pidgin": pidgin,
                 "situation": situation, "situation_label": turn["label"]}
     base = {**profile["traits"], **(profile.get("channel_overrides") or {}).get(kind, {})}
     policy = {**profile["situational"], "objection": profile["sales"].get("objection")}

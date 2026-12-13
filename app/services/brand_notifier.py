@@ -155,8 +155,10 @@ async def _log(db, user_id: str, event: str, title: str, message: str,
 
 
 async def _send(db, channel: str, user: Dict[str, Any], profile: Dict[str, Any], user_id: str,
-                title: str, message: str, link: Optional[str]):
+                title: str, message: str, link: Optional[str], link_label: str = ""):
     if channel == "email":
+        if link_label:
+            return await channels.send_email(user.get("email", ""), title, message, link, link_label)
         return await channels.send_email(user.get("email", ""), title, message, link)
     if channel == "whatsapp":
         return await channels.send_whatsapp(user.get("whatsapp_phone") or "", title, message, link)
@@ -188,6 +190,7 @@ async def notify(
     dedupe_hours: float = 0,
     profile: Optional[Dict[str, Any]] = None,
     only_if_configured: bool = False,
+    link_label: str = "",
 ) -> Dict[str, Any]:
     """Send `event` to the brand's chosen channels and the in-app panel.
 
@@ -213,7 +216,8 @@ async def notify(
         if channel == "whatsapp" and prefs["channel"] != "whatsapp" and not user.get("whatsapp_phone"):
             continue
         try:
-            ok, error = await _send(db, channel, user, profile, user_id, title, message, link)
+            extra = {"link_label": link_label} if link_label else {}
+            ok, error = await _send(db, channel, user, profile, user_id, title, message, link, **extra)
         except Exception as exc:  # a channel must never break the caller
             ok, error = False, str(exc)
         results[channel] = {"sent": ok, "error": error}

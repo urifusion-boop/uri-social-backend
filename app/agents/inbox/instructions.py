@@ -182,11 +182,19 @@ async def preview(db, workspace_id: str, message: str, history: Any = None, llm=
                                                         "reply_window_expires_at": now() + timedelta(hours=20)},
                                         cls, draft, 0, False)
     by_id = {PREFIX + r["instruction_id"]: r for r in await list_instructions(db, workspace_id)}
+    note = None
+    if not send and cls["intent"] != "spam":       # junk is left alone, so there is no line to show
+        from . import handover
+        note = await handover.compose(agent.roles(llm)["reply"], name="The customer", text=message, raw_text=message,
+                                      attachments=None, history=earlier, notes="", reason=why,
+                                      business=ctx["business_name"], language=thought["language"],
+                                      kind=agent.holding_kind(cls, situation))
     return {
         "reply": draft["text"],
         "would_send": send,
         "held_because": "" if send else why,
-        "holding_reply": "" if send else agent.holding_reply(cls, situation),
+        "holding_reply": note["customer_line"] if note else "",
+        "team_alert": {k: note[k] for k in ("title", "summary", "next_step")} if note else None,
         "followed": [{"id": s["id"][len(PREFIX):], "text": by_id[s["id"]]["text"]}
                      for s in draft["sources"] if s["id"] in by_id],
         "sources": [{"label": s["label"], "approved": s["approved"]} for s in draft["sources"]],
