@@ -949,7 +949,8 @@ Create social media content about THIS SPECIFIC PRODUCT based on the image analy
             
             # Prepare AI metadata for tracking
             ai_metadata = {
-                'model_used': 'gpt-4o',  # Update this to match your actual model
+                # The model that actually wrote it, as OpenAI reports it on the response.
+                'model_used': getattr(ai_response, 'model', None) or getattr(ai_request, 'model', None),
                 'prompt_version': '1.0',
                 'generation_time': datetime.utcnow().isoformat(),
                 'temperature': 0.7,

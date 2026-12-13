@@ -19,7 +19,7 @@ from app.core.config import settings
 
 # The richest model first; the others are what the rest of the codebase already runs on, used
 # only if an account doesn't have the first.
-MODELS = ("gpt-5.5", "gpt-5.4", ai_models.WRITER)
+MODELS = (ai_models.DEEP, ai_models.WRITER)
 MAX_INPUT_CHARS = 36_000
 
 
@@ -102,6 +102,7 @@ async def extract(site: dict) -> dict[str, dict[str, Any]]:
         try:
             resp = await client.chat.completions.create(
                 model=model,
+                reasoning_effort=ai_models.RICH_EFFORT,
                 response_format={"type": "json_object"},
                 messages=[{"role": "user", "content": _prompt(site)}],
                 timeout=90,

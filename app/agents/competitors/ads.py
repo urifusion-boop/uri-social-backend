@@ -31,7 +31,7 @@ ADS = "competitor_ads"
 RECREATIONS = "ad_recreations"
 ANALYSIS_JOB = "competitor_ad_analysis"
 RECREATE_JOB = "ad_recreate"
-MODELS = ("gpt-5.5", "gpt-5.4", ai_models.WRITER)
+MODELS = (ai_models.DEEP, ai_models.WRITER)
 MAX_VARIATIONS = 3
 ANGLE_LABELS = {
     "problem": "Problem / solution",
@@ -143,6 +143,7 @@ async def _vision(image_url: str, prompt: str = "") -> dict:
         try:
             resp = await client.chat.completions.create(
                 model=model, response_format={"type": "json_object"}, timeout=60,
+                reasoning_effort=ai_models.RICH_EFFORT,
                 messages=[{"role": "user", "content": [
                     {"type": "text", "text": prompt or _ANALYSIS_PROMPT},
                     {"type": "image_url", "image_url": {"url": image_url}}]}])

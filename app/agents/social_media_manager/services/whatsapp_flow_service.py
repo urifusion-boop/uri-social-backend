@@ -205,7 +205,7 @@ async def _analyze_product_image(image_url: str) -> str:
 
 # ── Jane personality & conversation memory ────────────────────────────────────
 
-_CONV_MODEL = "gpt-5.5"       # Jane's conversational brain (rich context, natural replies)
+_CONV_MODEL = ai_models.DEEP  # Jane's conversational brain (rich context, natural replies); run at RICH_EFFORT
 _CLASS_MODEL = ai_models.SMALL  # Intent classifier (fast, cheap)
 _MAX_HISTORY = 20             # Sliding window kept per user
 
@@ -390,7 +390,7 @@ async def _gpt_conversational_reply(
     db: Optional[AsyncIOMotorDatabase] = None,
 ) -> str:
     """
-    Use gpt-5.5 as Jane to generate a warm, contextual WhatsApp reply for
+    Use Jane's conversational model to generate a warm, contextual WhatsApp reply for
     messages that don't match any keyword or structured intent.
     Loads live context (schedule, drafts, credits) and injects it into the system prompt.
     """
@@ -422,7 +422,7 @@ async def _gpt_conversational_reply(
         + [ChatMessage(role=h["role"], content=h["content"]) for h in history]
         + [ChatMessage(role="user", content=user_message)]
     )
-    req = ChatModel(model=_CONV_MODEL, messages=messages, temperature=1)
+    req = ChatModel(model=_CONV_MODEL, messages=messages, temperature=1, reasoning_effort=ai_models.RICH_EFFORT)
     try:
         result = await AIService.chat_completion(req)
         if isinstance(result, dict) and result.get("error"):
@@ -759,7 +759,7 @@ async def _generate_content_structured(
         + [ChatMessage(role=h["role"], content=h["content"]) for h in (history or [])]
         + [ChatMessage(role="user", content=user_prompt)]
     )
-    req = ChatModel(model=_CONV_MODEL, messages=messages, temperature=1)
+    req = ChatModel(model=_CONV_MODEL, messages=messages, temperature=1, reasoning_effort=ai_models.RICH_EFFORT)
     print(f"[WhatsApp] _generate_content_structured | model={_CONV_MODEL} topic={topic!r}", flush=True)
     try:
         result = await AIService.chat_completion(req)
@@ -804,7 +804,7 @@ async def _generate_three_ideas(
         + [ChatMessage(role=h["role"], content=h["content"]) for h in (history or [])]
         + [ChatMessage(role="user", content=user_prompt)]
     )
-    req = ChatModel(model=_CONV_MODEL, messages=messages, temperature=1)
+    req = ChatModel(model=_CONV_MODEL, messages=messages, temperature=1, reasoning_effort=ai_models.RICH_EFFORT)
     try:
         result = await AIService.chat_completion(req)
     except Exception as e:
@@ -830,7 +830,7 @@ async def _ai_rewrite_caption(
     history: Optional[List[Dict[str, str]]] = None,
 ) -> Optional[str]:
     """
-    Use Jane (gpt-5.5) to rewrite the caption based on a user instruction.
+    Use Jane's conversational model to rewrite the caption based on a user instruction.
     Handles both explicit instructions ("make it shorter") and full replacements.
     """
     from app.domain.models.chat_model import ChatMessage, ChatModel
@@ -848,7 +848,7 @@ async def _ai_rewrite_caption(
         + [ChatMessage(role=h["role"], content=h["content"]) for h in (history or [])]
         + [ChatMessage(role="user", content=user_prompt)]
     )
-    req = ChatModel(model=_CONV_MODEL, messages=messages, temperature=1)
+    req = ChatModel(model=_CONV_MODEL, messages=messages, temperature=1, reasoning_effort=ai_models.RICH_EFFORT)
     try:
         result = await AIService.chat_completion(req)
         if isinstance(result, dict) and result.get("error"):

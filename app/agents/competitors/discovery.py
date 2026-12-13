@@ -21,7 +21,7 @@ from app.agents.brand_intel.html_read import read_page
 from app.agents.brand_intel.safe_fetch import FetchError, fetch, site_key
 from app.core.config import settings
 
-MODELS = ("gpt-5.5", "gpt-5.4", ai_models.WRITER)
+MODELS = (ai_models.DEEP, ai_models.WRITER)
 SEARCH_TOOLS = ({"type": "web_search"}, {"type": "web_search_preview"})
 MAX_CANDIDATES = 10
 
@@ -92,7 +92,8 @@ async def search(brief: dict, exclude: list[str]) -> list[dict]:
         for tool in SEARCH_TOOLS:
             try:
                 resp = await client.responses.create(
-                    model=model, tools=[tool], input=_prompt(brief, exclude), timeout=120)
+                    model=model, tools=[tool], input=_prompt(brief, exclude), timeout=120,
+                    reasoning={"effort": ai_models.RICH_EFFORT})
                 data = _json_from(getattr(resp, "output_text", "") or "")
                 return [c for c in (data.get("competitors") or []) if isinstance(c, dict)][:MAX_CANDIDATES]
             except (openai.NotFoundError, openai.PermissionDeniedError) as e:

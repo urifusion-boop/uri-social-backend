@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import aiohttp
 import openai
 
+from app.core import ai_models
 from app.core.config import settings
 
 # ── Re-use helpers from video_production_service ──────────────────────────────
@@ -267,7 +268,7 @@ async def _detect_subject_position(path: str) -> str:
         frame_b64 = base64.b64encode(frame_bytes).decode()
         client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
         resp = await client.chat.completions.create(
-            model="gpt-5.6-luna",
+            model=ai_models.SMALL,
             max_completion_tokens=5,
             messages=[{
                 "role": "user",
@@ -459,7 +460,7 @@ Rules:
 
     try:
         resp = await client.chat.completions.create(
-            model="gpt-5.6-luna",
+            model=ai_models.SMALL,
             messages=[{"role": "user", "content": prompt}],
             max_completion_tokens=200,
             response_format={"type": "json_object"},
@@ -890,7 +891,7 @@ async def _refine_silence_cuts(
     try:
         client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
         resp = await client.chat.completions.create(
-            model="gpt-5.6-luna",
+            model=ai_models.SMALL,
             messages=[{"role": "user", "content": prompt}],
             max_completion_tokens=600,
         )
@@ -979,7 +980,7 @@ async def _detect_transcript_repetitions(
     client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
     try:
         resp = await client.chat.completions.create(
-            model="gpt-5.6-luna",
+            model=ai_models.SMALL,
             messages=[{"role": "user", "content": prompt}],
             max_completion_tokens=800,
         )
@@ -1161,7 +1162,7 @@ async def _run_ai_analysis(clips_ordered: List[Dict], story_type: str) -> Dict:
     try:
         client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
         resp = await client.chat.completions.create(
-            model="gpt-5.6-luna",
+            model=ai_models.SMALL,
             messages=[{"role": "user", "content": prompt}],
             max_completion_tokens=1200,
         )
@@ -1521,7 +1522,7 @@ Shot type guide:
 
     try:
         resp = await client.chat.completions.create(
-            model="gpt-5.6-luna",
+            model=ai_models.SMALL,
             messages=[{
                 "role": "user",
                 "content": [
@@ -1582,7 +1583,7 @@ Return JSON only:
 
     try:
         resp = await client.chat.completions.create(
-            model="gpt-5.6-luna",
+            model=ai_models.SMALL,
             messages=[{"role": "user", "content": prompt}],
             max_completion_tokens=300,
             response_format={"type": "json_object"},
