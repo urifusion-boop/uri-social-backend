@@ -969,7 +969,6 @@ Do NOT style it as a button or banner."""
             image_response = await ImageContentService._call_dalle_api(
                 prompt=final_prompt,
                 size=f"{image_width}x{image_height}",
-                image_model="openai/gpt-image-2",
                 **references,
             )
 

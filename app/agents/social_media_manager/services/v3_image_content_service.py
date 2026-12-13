@@ -42,7 +42,6 @@ class V3ImageContentService:
         user_id: Optional[str] = None,
         slide_index: Optional[int] = None,
         total_slides: Optional[int] = None,
-        image_model: str = "gpt-image-2",
     ) -> Dict[str, Any]:
         """
         Generate image using V3 prompt system.
@@ -55,7 +54,6 @@ class V3ImageContentService:
             user_id: User ID for tracking
             slide_index: Carousel slide number (0-indexed)
             total_slides: Total carousel slides
-            image_model: "gpt-image-2" or "dall-e-3"
 
         Returns:
             UriResponse with image_url, prompt_used, metadata
@@ -66,7 +64,6 @@ class V3ImageContentService:
             print(f"{'='*70}")
             print(f"User: {user_id}")
             print(f"Platform: {platform}")
-            print(f"Model: {image_model}")
             print(f"Seed: {seed_content[:100]}...")
 
             # ========== STEP 1: PRODUCT ANALYSIS (if reference image provided) ==========
@@ -141,17 +138,14 @@ class V3ImageContentService:
                     specs = {"width": 1024, "height": 1792, "aspect_ratio": "9:16"}
                     print(f"[V3] Art-Piece Poster Mode: 9:16 format (1024x1792)")
 
-            # ========== STEP 4: CALL GPT-IMAGE-2 API (reuse from V2) ==========
-            # Force GPT-Image-2 for V3 testing (same as production)
-            gpt_image_2_model = "openai/gpt-image-2"
-            print(f"[V3] Calling GPT-Image-2 API...")
+            # ========== STEP 4: CALL GPT-IMAGE API (reuse from V2) ==========
+            print(f"[V3] Calling GPT-Image API...")
             generation_start = datetime.utcnow()
 
             image_response = await ImageContentService._call_dalle_api(
                 prompt=final_prompt,
                 size=f"{specs['width']}x{specs['height']}",
                 reference_image=reference_image,
-                image_model=gpt_image_2_model,
             )
 
             generation_time_ms = int((datetime.utcnow() - generation_start).total_seconds() * 1000)
@@ -199,7 +193,7 @@ class V3ImageContentService:
                     "style_slug": style_slug,
                     "has_product_reference": bool(reference_image),
                     "generation_time_ms": generation_time_ms,
-                    "image_model": image_model,
+                    "image_model": image_response.get("model"),
                     "timestamp": datetime.utcnow().isoformat(),
                 },
 
@@ -235,7 +229,6 @@ class V3ImageContentService:
         platforms: list,
         user_id: str,
         reference_image: Optional[str] = None,
-        image_model: str = "gpt-image-2",
     ) -> Dict[str, Any]:
         """
         Generate images for multiple platforms using V3 system.
@@ -247,7 +240,6 @@ class V3ImageContentService:
             platforms: List of platforms to generate for
             user_id: User ID
             reference_image: Product image URL (optional)
-            image_model: Image generation model
 
         Returns:
             Dictionary with generated images per platform + comparison metadata
@@ -267,7 +259,6 @@ class V3ImageContentService:
                 platform=platform,
                 reference_image=reference_image,
                 user_id=user_id,
-                image_model=image_model,
             )
             tasks.append(task)
 

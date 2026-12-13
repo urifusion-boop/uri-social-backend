@@ -136,14 +136,15 @@ class TestAnalyzeProductImage:
 
 
 class TestImageModelSelection:
-    def test_no_reference_uses_gpt_image_2(self):
-        """Without reference_image, image_model is openai/gpt-image-2."""
+    def test_no_reference_asks_for_a_new_image(self):
+        """Without reference_image the image chain gets no reference (a new image on IMAGE_GENERATE)."""
         from app.agents.social_media_manager.services import image_content_service
 
         captured = {}
 
-        async def _fake_call_dalle(prompt, size="1024x1024", reference_image=None, image_model=None):
-            captured["model"] = image_model
+        async def _fake_call_dalle(prompt, size="1024x1024", reference_image=None, reference_images=None):
+            captured["called"] = True
+            captured["reference_image"] = reference_image
             return {"success": True, "url": "data:image/webp;base64,abc"}
 
         with patch.object(
@@ -161,16 +162,16 @@ class TestImageModelSelection:
                 )
             )
 
-        assert captured.get("model") == "openai/gpt-image-2"
+        assert captured.get("called") and captured.get("reference_image") is None
 
-    def test_with_reference_uses_gpt_image_2_with_the_reference(self):
-        """GPT-Image-2 is the only image model (also with a reference image); the reference is passed through."""
+    def test_with_reference_passes_the_reference_through(self):
+        """With a reference image, the image chain gets it (an edit on IMAGE_EDIT)."""
         from app.agents.social_media_manager.services import image_content_service
 
         captured = {}
 
-        async def _fake_call_dalle(prompt, size="1024x1024", reference_image=None, image_model=None):
-            captured["model"] = image_model
+        async def _fake_call_dalle(prompt, size="1024x1024", reference_image=None, reference_images=None):
+            captured["called"] = True
             captured["reference_image"] = reference_image
             return {"success": True, "url": "data:image/webp;base64,abc"}
 
@@ -189,7 +190,7 @@ class TestImageModelSelection:
                 )
             )
 
-        assert captured.get("model") == "openai/gpt-image-2"
+        assert captured.get("called")
         assert captured.get("reference_image") == "https://res.cloudinary.com/test/desk.jpg"
 
 
