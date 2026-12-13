@@ -22,8 +22,11 @@ def _money(minor: int, currency: str) -> str:
     return f"{symbol}{minor / 100:,.0f}" if minor % 100 == 0 else f"{symbol}{minor / 100:,.2f}"
 
 
-def message_for(kind: str, order: dict, payload: dict, actor: str) -> tuple[str, str]:
-    """(dedupe key, customer text); an empty text means nothing to send."""
+def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay: bool = True) -> tuple[str, str]:
+    """(dedupe key, customer text); an empty text means nothing to send.
+
+    asked_to_pay: whether anyone from the business asked the customer to pay. An order that ran out
+    of time without that is the business's miss, not the customer's: they are not told it was cancelled."""
     n, cur = order["order_number"], order["currency"]
     if kind == "confirmed" and actor != "jane":
         return "", f"Your order {n} is confirmed. Total {_money(order['total'], cur)}. We'll send payment details shortly."
@@ -38,6 +41,11 @@ def message_for(kind: str, order: dict, payload: dict, actor: str) -> tuple[str,
         text = {"processing": f"Your order {n} is being prepared.", "fulfilled": f"Your order {n} is complete. Thank you!",
                 "delivery_failed": f"There was a problem delivering order {n}. We'll be in touch to sort it out."}.get(status, "")
         return f"{payload.get('line_id')}:{status}", text
+    if kind == "cancelled" and payload.get("requested_by") == "system" and not order["paid_amount"]:
+        if not asked_to_pay:
+            return "", ""
+        return "", (f"Order {n} was cancelled because payment wasn't received in time, so nothing is held for you now. "
+                    "If you'd still like it, just reply here.")
     if kind == "cancelled" and payload.get("requested_by") != "customer":
         due = f" Your refund of {_money(order['paid_amount'], cur)} will be handled by the team." if order["paid_amount"] else ""
         return "", f"Order {n} has been cancelled.{due}"
@@ -64,7 +72,12 @@ async def maybe(db, order_id: str, kind: str, actor: str, payload: dict, transpo
     order = await db[ORDERS].find_one({"_id": order_id})
     if not order:
         return None
-    key, text = message_for(kind, order, payload, actor)
+    asked = True
+    if kind == "cancelled" and payload.get("requested_by") == "system" and not order["paid_amount"]:
+        asked = await _asked_to_pay(db, order)
+        if not asked:
+            await _tell_team_it_lapsed(db, order)
+    key, text = message_for(kind, order, payload, actor, asked)
     if not text:
         return None
     note = {"business_id": order["business_id"], "order_id": order_id, "kind": kind, "dedupe": f"{order_id}:{kind}:{key}",
@@ -91,6 +104,35 @@ async def maybe(db, order_id: str, kind: str, actor: str, payload: dict, transpo
         return await _finish(db, note, "sent" if record.get("delivery") == "accepted" else f"not_sent:{record.get('failure_reason') or record.get('delivery')}")
     except Exception as e:                      # a message that can't go (closed window, bad token) never breaks the order
         return await _finish(db, note, f"not_sent:{str(e)[:120]}")
+
+
+async def _asked_to_pay(db, order: dict) -> bool:
+    """A payment request on the order, or a message from the team (in Uri or from their phone) after it
+    was confirmed. Jane's own replies don't count: she never sends payment details."""
+    from .models import PAYMENTS
+    if await db[PAYMENTS].find_one({"order_id": order["_id"]}):
+        return True
+    conv, _ = await _channel(db, order)
+    if not conv:
+        return True                 # no chat to check: keep telling them, as before
+    from app.agents.inbox.entities import MESSAGES
+    from app.agents.inbox.labels import AGENT_ACTOR
+    since = order.get("confirmed_at") or order.get("created_at")
+    return bool(await db[MESSAGES].find_one({
+        "workspace_id": order["business_id"], "conversation_id": str(conv["_id"]), "direction": "outbound",
+        "actor_id": {"$nin": [AGENT_ACTOR, "", None]}, "automatic": {"$ne": True},   # not the phone app's auto-greeting
+        **({"received_at": {"$gte": since}} if since else {})}))
+
+
+async def _tell_team_it_lapsed(db, order: dict) -> None:
+    """Put the chat back in front of the team: the customer said yes and nobody asked them to pay."""
+    conv, _ = await _channel(db, order)
+    if not conv:
+        return
+    from app.agents.inbox.entities import CONVERSATIONS
+    await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {
+        "needs_human": True,
+        "handoff_reason": f"Order {order['order_number']} lapsed: the customer confirmed it but was never sent payment details"}})
 
 
 async def _finish(db, note: dict, result: str) -> dict:

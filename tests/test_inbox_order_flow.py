@@ -202,3 +202,57 @@ def test_asking_for_more_than_is_in_stock_is_reported_not_confirmed():
         assert "COULD NOT BE CONFIRMED" in out[0]["text"]
         assert (await db["catalog_stock"].find_one({"item_id": shoe["_id"]}))["reserved"] == 0
     run(go())
+
+
+# ── Items bought through a link (subscriptions, online checkout, booking pages) ──
+
+async def _plan(db):
+    return await items.create_item(db, W, {"name": "Pro Plan", "description": "Monthly plan", "item_type": "digital",
+                                           "category": "plans", "price": 75000, "billing_interval": "monthly",
+                                           "order_via": "link", "order_link": "https://example.com/signup"}, "u")
+
+
+def test_an_item_bought_through_a_link_gets_the_link_and_no_order():
+    async def go():
+        db, shoe, conv, cid = await setup()
+        await _plan(db)
+        out = await order_flow.step(db, W, conv, cid, "I want to buy the pro plan", [msg("inbound", "I want to buy the pro plan")],
+                                    "m1", llm_says("order", [{"name": "Pro Plan", "quantity": 1}]))
+        assert len(out) == 1 and "https://example.com/signup" in out[0]["text"] and "NOT IN THIS CHAT" in out[0]["text"]
+        assert "reply yes" in out[0]["text"] and "do not" in out[0]["text"].lower()
+        assert await db[ORDERS].count_documents({}) == 0, "no order, so nothing to confirm, chase or cancel later"
+        # A "yes" afterwards has no order to confirm.
+        then = [msg("inbound", "I want to buy the pro plan"), msg("outbound", "Sign up here: https://example.com/signup"),
+                msg("inbound", "yes")]
+        out = await order_flow.step(db, W, conv, cid, "yes", then, "m2", llm_says("accept"))
+        assert "NO ORDER EXISTS" in out[0]["text"] and await db[ORDERS].count_documents({}) == 0
+    run(go())
+
+
+def test_a_mixed_request_orders_the_chat_items_and_links_the_rest():
+    async def go():
+        db, shoe, conv, cid = await setup()
+        await _plan(db)
+        out = await order_flow.step(db, W, conv, cid, "air max and the pro plan", [msg("inbound", "air max and the pro plan")],
+                                    "m1", llm_says("order", [{"name": "Air Max", "quantity": 1}, {"name": "Pro Plan", "quantity": 1}]))
+        texts = " | ".join(s["text"] for s in out)
+        assert "ORDER SUMMARY" in texts and "Air Max" in texts and "https://example.com/signup" in texts
+        order = await db[ORDERS].find_one({})
+        assert [l["snapshot"]["name"] for l in order["lines"]] == ["Air Max"]
+    run(go())
+
+
+def test_the_buying_link_is_checked_when_saved():
+    import pytest
+    from app.agents.catalog.models import CatalogError, normalize_item
+    base = {"name": "Pro", "description": "d", "item_type": "digital", "category": "c", "price": 1}
+    assert normalize_item(base)["order_via"] == "chat" and normalize_item(base)["order_link"] == ""
+    with pytest.raises(CatalogError):
+        normalize_item({**base, "order_via": "link"})
+    with pytest.raises(CatalogError):
+        normalize_item({**base, "order_via": "link", "order_link": "urisocial.com/signup"})
+    with pytest.raises(CatalogError):
+        normalize_item({**base, "order_via": "website"})
+    ok = normalize_item({**base, "order_via": "link", "order_link": "https://urisocial.com/signup"})
+    assert ok["order_via"] == "link" and ok["order_link"] == "https://urisocial.com/signup"
+    assert normalize_item({"price": 2}, existing=ok)["order_link"] == "https://urisocial.com/signup", "an edit keeps the link"
