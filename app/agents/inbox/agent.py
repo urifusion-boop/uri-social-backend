@@ -470,7 +470,8 @@ Return JSON with exactly these keys:
   purchase = wants to buy, order, sign up for or use a product or service, including just saying they are interested ("I want this", "I want the service", "I'm interested", "how do I start", "count me in"); booking = wants an appointment, reservation or date; product_question = asks about a product, service, price, hours, location or delivery; support = needs help with an existing order or account; complaint = unhappy about something that already happened; praise = compliments; engagement = casual chat or greetings with no request; spam = irrelevant or promotional; other = none of these
 - urgency: one of {list(URGENCIES)} (high = a complaint about money, safety, an order that hasn't arrived, or a threat)
 - sentiment: one of {list(SENTIMENTS)}
-- language: ISO code ("en", "pcm" for Nigerian Pidgin, "yo", "ig", "ha", or "other")
+- language: the language message_to_label is written in, as a code ("en", "pcm" for Nigerian Pidgin, "yo", "ig", "ha", or another ISO 639 code). "pcm" only when the message itself uses Pidgin words or grammar; English with a Nigerian flavour, local names or a borrowed word is "en". When the message is too short or neutral to show a language ("yes", "ok", a number, an emoji), give the language of the customer's earlier messages
+- language_request: null, unless message_to_label asks the business to reply in a particular language, in any wording or any language (asking for Pidgin, for plain or normal English, for Yoruba, or to stop using a language). Then the code of the language they want, as for language; a request to stop using a language without naming another is "default". Asking which languages the business speaks is not a request
 - Label ONLY message_to_label. earlier_messages are context for what "it" or "that" refers to, never a reason to give a new message the intent of an old one. A greeting or thanks on its own is engagement, even if the customer's earlier question went unanswered.
 - exclusions: usually []. Add one only when the customer's own words show it: payment_dispute = says they were wrongly charged or a payment went wrong; refund = asks for their money back; safety = reports harm, injury, allergy or danger; legal = threatens legal action or the authorities; stock_or_price = asks about price, availability or stock. A question about how payment or pricing works is not a dispute or a refund, and asking what the return, exchange or refund POLICY is ("can I return it if it doesn't fit?") is not a refund request.
 - confidence: 0-100, how sure you are of the intent
@@ -489,18 +490,22 @@ def keyword_exclusions(text: str) -> list[str]:
     return hits
 
 
-# The model called "i'm interested" Pidgin and the reply came back in Pidgin. A reply
-# only switches to Pidgin when the customer's own words are Pidgin.
-_PIDGIN_WORDS = (r"\b(dey|wetin|abeg|una|sabi|wahala|abi|sef|oya|comot|pikin|wan|na im|"
-                 r"how far|e don|no vex|shey|wey|dem|una|ehn|biko|jare|o\s*jare|kuku|nko|"
-                 r"i fit|we fit|you fit|fit get|nawa|e go|make i|no be|abeg|how i)\b")
+# Language codes as the model gives them: "en", "pcm", "yo", "en-NG". Anything else is "other".
+_LANG_CODE = re.compile(r"^[a-z]{2,3}(-[a-z]{2})?$")
 
 
-def _language(model_said: Any, text: str) -> str:
-    said = str(model_said or "other")[:8]
-    if said == "pcm" and not re.search(_PIDGIN_WORDS, (text or "").lower()):
-        return "en"
-    return said
+def _language(model_said: Any, text: str = "") -> str:
+    said = str(model_said or "").strip().lower()
+    return said if _LANG_CODE.match(said) else "other"
+
+
+def _language_request(model_said: Any) -> str:
+    """The language the customer just asked Jane to use: a code, "default" (stop using one, back to
+    the business's usual language), or "" when they asked for nothing."""
+    said = str(model_said or "").strip().lower()
+    if said in ("", "null", "none", "other"):
+        return ""
+    return said if said == "default" or _LANG_CODE.match(said) else ""
 
 
 # A bare hello or thank-you is never a question, whatever the conversation before it
@@ -531,27 +536,13 @@ def is_greeting(text: str) -> bool:
     return 0 < len(t) <= 40 and bool(_GREETING.match(t))
 
 
-# A customer asking for Pidgin in English ("can we talk in pidgin?"), and asking to go back.
-_ASKS_PIDGIN = re.compile(r"\b(pidgin|pigin|pidjin)\b", re.I)
-_ASKS_ENGLISH = re.compile(r"\b((in|speak|use|write|reply|to) (me )?(in )?english|no (more )?pidgin|not pidgin|don'?t (speak|understand) pidgin)\b", re.I)
-
-
-def customer_language(said: str, text: str, earlier: list[dict]) -> str:
-    """The language to answer in. Asking for Pidgin holds until they ask for English, and a short
-    "Yes" after Pidgin messages is still a Pidgin chat."""
-    if _ASKS_ENGLISH.search(text or ""):
-        return "en"
-    if said == "pcm" or _ASKS_PIDGIN.search(text or ""):
-        return "pcm"
-    inbound = [m["text"] for m in earlier if m["direction"] == Direction.INBOUND.value][-12:]
-    for t in reversed(inbound):
-        if _ASKS_ENGLISH.search(t):
-            return said
-        if _ASKS_PIDGIN.search(t):
-            return "pcm"
-    if len((text or "").split()) <= 3 and inbound and re.search(_PIDGIN_WORDS, inbound[-1].lower()):
-        return "pcm"
-    return said
+def reply_language(cls: dict, preference: str = "") -> str:
+    """The language to answer in. A request in this message wins; then what they asked for earlier in
+    the conversation (kept on the conversation, so it holds past the few messages the model sees);
+    then the language they are writing in. "default" is the business's usual language, which the
+    Brand Voice decides; it is passed on as English so no Pidgin or other rule is applied."""
+    chosen = cls.get("language_request") or preference or cls.get("language") or "en"
+    return "en" if chosen in ("default", "other") else chosen
 
 
 # Below this the label is a guess, and treating a real customer as spam costs a sale.
@@ -591,6 +582,7 @@ def coerce_classification(data: dict, text: str) -> dict:
         "urgency": urgency,
         "sentiment": pick(data.get("sentiment"), SENTIMENTS, "neutral"),
         "language": _language(data.get("language"), text),
+        "language_request": _language_request(data.get("language_request")),
         "exclusions": exclusions,
         "confidence": confidence,
         "rationale": str(data.get("rationale") or "")[:300],
@@ -960,13 +952,14 @@ def _rank(draft: dict) -> tuple:
 async def think(text: str, earlier: list[dict], *, sources: list[dict], kind: str, platform: str,
                 business_name: str, profile: Optional[dict], settings: dict, llms: dict,
                 voice_for: Callable[[str], Awaitable[tuple]], examples: Optional[list[dict]] = None,
-                at: Optional[datetime] = None, notes: str = "", with_team: str = "", client: bool = False) -> dict:
+                at: Optional[datetime] = None, notes: str = "", with_team: str = "", client: bool = False,
+                language_preference: str = "") -> dict:
     """Everything between a stored message and the send/hold decision. Production (suggest) and
     the quality check (evals) both call this, so the test measures what customers get."""
     names = settings.get("assistant_names") or []
     cls = await classify(text, earlier, llms["classify"], names, business_name)
     # What Jane answers in; the label on the conversation stays the language they wrote.
-    speak = customer_language(cls["language"], text, earlier)
+    speak = reply_language(cls, language_preference)
     brand_voice, shots = await voice_for(cls["intent"])
     situation = sit.situation_of(cls, text, sit.stage_of(earlier, at or now()))
     compiled = voice.compile_voice(brand_voice, situation, kind, speak, shots)
@@ -1000,7 +993,7 @@ async def think(text: str, earlier: list[dict], *, sources: list[dict], kind: st
     draft["language_review"] = bool(compiled["pidgin"] and brand_voice
                                     and brand_voice["language"]["pidgin_review"])
     return {"classification": cls, "situation": situation, "compiled": compiled, "draft": draft,
-            "brand_voice": brand_voice, "language": "pcm" if compiled["pidgin"] else "en"}
+            "brand_voice": brand_voice, "language": "pcm" if compiled["pidgin"] else "en", "reply_language": speak}
 
 
 # ── Orchestration ────────────────────────────────────────────────────────────
@@ -1147,7 +1140,8 @@ async def suggest(db, workspace_id: str, conversation_id: str, llm: Llm = openai
                           platform=conv.get("platform", "facebook"), business_name=ctx["business_name"],
                           profile=ctx["profile"], settings=settings, llms=steps, voice_for=ctx["voice_for"],
                           examples=ctx["examples"], notes=memory.as_text(remembered),
-                          with_team=(waiting or {}).get("summary", ""), client=labels.has(conv, labels.CLIENTS))
+                          with_team=(waiting or {}).get("summary", ""), client=labels.has(conv, labels.CLIENTS),
+                          language_preference=conv.get("reply_language") or "")
     cls, situation, compiled, draft, brand_voice = (thought["classification"], thought["situation"],
                                                     thought["compiled"], thought["draft"], thought["brand_voice"])
 
@@ -1172,6 +1166,8 @@ async def suggest(db, workspace_id: str, conversation_id: str, llm: Llm = openai
     await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {
         "intent": cls["intent"], "urgency": cls["urgency"], "sentiment": cls["sentiment"],
         "language": cls["language"], "exclusions": cls["exclusions"],
+        # A language the customer asked for holds until they ask for another.
+        **({"reply_language": cls["language_request"]} if cls.get("language_request") else {}),
         "intent_confidence": cls["confidence"], "intent_rationale": cls["rationale"],
         "priority": priority_of(cls),
         "emotion": cls["emotion"], "situation": situation,

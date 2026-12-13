@@ -57,12 +57,26 @@ def _seen_summary(order: dict, history: list[dict]) -> bool:
                                for m in history)
 
 
+def bought_by_link(item: dict) -> bool:
+    """The business sells this through its own link (a sign-up page, checkout or booking page)."""
+    return item.get("order_via") == "link" and bool(item.get("order_link"))
+
+
+def _by_link(items: list[dict]) -> str:
+    named = "; ".join(f"{i['name']}: {i['order_link']}" for i in items)
+    return (f"BOUGHT THROUGH A LINK, NOT IN THIS CHAT: {named}. Share the link for what they want and say in a sentence what "
+            "to do there. No order is taken here: do not read back a total, ask them to reply yes, or say anything is ordered, "
+            "confirmed or reserved.")
+
+
 async def _resolve(db, workspace_id: str, entry: dict) -> tuple[Optional[dict], str]:
     query = f"{entry.get('name', '')} {entry.get('option', '')}".strip()
     found = await ai_tools.search(db, workspace_id, query, 1)
     if not found:
         return None, f"I couldn't match '{entry.get('name', '')}' to anything in the catalog"
     item = found[0]
+    if bought_by_link(item):
+        return {"by_link": item}, ""
     variants = [v for v in await list_variants(db, workspace_id, item["_id"]) if v["status"] == "active"]
     variant = await ai_tools._variant_named(db, workspace_id, item, query) if variants else None
     if variants and item["availability_type"] == "quantity" and not variant:
@@ -73,15 +87,22 @@ async def _resolve(db, workspace_id: str, entry: dict) -> tuple[Optional[dict], 
 
 async def _start(db, workspace_id: str, conv: dict, conversation_id: str, entries: list, message_id: str,
                  replacing: Optional[dict] = None) -> list[dict]:
-    lines, problems = [], []
+    lines, problems, linked = [], [], []
     for entry in entries[:10]:
         line, problem = await _resolve(db, workspace_id, entry)
-        (lines.append(line) if line else problems.append(problem))
+        if line and "by_link" in line:
+            linked.append(line["by_link"])
+        else:
+            (lines.append(line) if line else problems.append(problem))
+    if linked and not lines and not problems:
+        kept = (f" OPEN ORDER {replacing['order_number']} ({_text(replacing)}) is unchanged." if replacing else "")
+        return [_source(_by_link(linked) + kept, "How to buy")]
+    extra = [_source(_by_link(linked), "How to buy")] if linked else []
     if problems or not lines:
         kept = (f" OPEN ORDER {replacing['order_number']} ({_text(replacing)}) is unchanged and still not confirmed; "
                 "do not treat a yes as confirming it unless the customer means that order.") if replacing else ""
         return [_source("ORDER NOT STARTED: " + "; ".join(problems or ["nothing to order was identified"]) +
-                        ". Ask the customer for what is missing. Do not say an order was made." + kept)]
+                        ". Ask the customer for what is missing. Do not say an order was made." + kept)] + extra
     try:
         order = await service.create_order(db, workspace_id, {
             "source": "onebox", "source_ref": conversation_id, "items": lines,
@@ -89,7 +110,7 @@ async def _start(db, workspace_id: str, conv: dict, conversation_id: str, entrie
             idempotency_key=f"onebox:{message_id}")
         order = await service.send_quote(db, workspace_id, order["_id"], ACTOR)
     except OrderError as e:
-        return [_source(f"ORDER NOT STARTED: {e.detail} Do not say an order was made; offer alternatives or say the team will follow up.")]
+        return [_source(f"ORDER NOT STARTED: {e.detail} Do not say an order was made; offer alternatives or say the team will follow up.")] + extra
     await db[ORDERS].update_one({"_id": order["_id"]}, {"$set": {"awaiting_at": ai_tools.utcnow()}})
     swapped = ""
     if replacing:
@@ -99,7 +120,7 @@ async def _start(db, workspace_id: str, conv: dict, conversation_id: str, entrie
         except OrderError:
             swapped = ""
     return [_source(f"ORDER SUMMARY {order['order_number']} (not confirmed yet, nothing is held or paid): {_text(order)}{swapped} "
-                    "Read this back to the customer and ask them to reply yes to confirm. Do not say it is booked or reserved.")]
+                    "Read this back to the customer and ask them to reply yes to confirm. Do not say it is booked or reserved.")] + extra
 
 
 async def _accept(db, workspace_id: str, order: dict) -> list[dict]:

@@ -398,11 +398,12 @@ def test_a_pidgin_default_replies_in_pidgin_even_to_english():
     assert pidgin and "Always reply in natural Nigerian Pidgin" in rule
 
 
-def test_everyday_pidgin_is_recognised_as_pidgin():
-    from app.agents.inbox import agent
-    for text in ("how i fit get art for my wife", "wetin una dey sell", "we fit meet tomorrow"):
-        assert agent._language("pcm", text) == "pcm"
-    assert agent._language("pcm", "i'm interested") == "en"
+def test_the_preview_reads_language_the_way_a_real_reply_does():
+    """A custom preview message goes through the same label step as a customer's message, so
+    any Pidgin (or a request for it) is recognised without a word list."""
+    import inspect
+    src = inspect.getsource(voice.preview)
+    assert "agent.classify(" in src and "agent.reply_language(" in src and "_PIDGIN_WORDS" not in src
 
 
 def test_a_second_profile_from_the_same_template_gets_its_own_name():
