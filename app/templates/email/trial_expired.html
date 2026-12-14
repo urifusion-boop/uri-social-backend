@@ -7,10 +7,12 @@
 <div style="background:rgba(205,27,120,.04); border-radius:10px; padding:24px; margin:16px 0;">
   <p style="font-size:15px; color:#1F2937; font-weight:700; margin:0 0 12px;">Upgrade to keep creating:</p>
   <p style="font-size:14px; color:#4B5563; margin:0; line-height:1.8;">
-    <strong>Starter</strong> — ₦15,000/mo · 20 credits<br>
-    <strong>Growth</strong> — ₦25,000/mo · 35 credits<br>
-    <strong>Pro</strong> — ₦40,000/mo · 50 credits<br>
-    <strong>Agency</strong> — ₦80,000/mo · 100 credits
+    {%- for plan in plans %}
+    <strong>{{ plan.name }}</strong> — {{ plan.price_text }}/mo · {{ plan.credits }} credits{% if not loop.last %}<br>{% endif %}
+    {%- endfor %}
+    {%- if custom_plan %}<br>
+    <strong>Pay as you go</strong> — {{ custom_plan.price_text }} per credit
+    {%- endif %}
   </p>
 </div>
 <a href="{{ app_url | default('https://www.urisocial.com') }}/workspace?tab=billing" class="cta">Upgrade Now →</a>
