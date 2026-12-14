@@ -923,7 +923,9 @@ Do NOT style it as a button or banner."""
 
             # The brand's logo corner is kept plain (Guarantee logo placement never collides, 29 Sep;
             # this path lost it in the 12 Nov merge). Placed first, highest prompt weight.
-            logo_space_note = ImageContentService.build_logo_space_note(brand_context)
+            logo_space_note = ImageContentService.build_logo_space_note(
+                ImageContentService.brand_context_for_platform(brand_context, platform)
+            )
 
             product_section = ""
             if products:
@@ -939,7 +941,9 @@ Do NOT style it as a button or banner."""
 
 {cta_instruction}"""
             if products:
-                final_check = ImageContentService.build_logo_final_check(brand_context)
+                final_check = ImageContentService.build_logo_final_check(
+                    ImageContentService.brand_context_for_platform(brand_context, platform)
+                )
                 final_prompt += f"\n\n{final_check}" if final_check else ""
 
             print(f"[V2] ✅ Pure style cloning prompt generated ({len(final_prompt)} chars)")
@@ -983,7 +987,9 @@ Do NOT style it as a button or banner."""
 
             # Step 5: Overlay logo on generated image
             logo_url = brand_context.get("logo_url")
-            logo_position = brand_context.get("logo_position", "bottom_right")
+            logo_position = ImageContentService.logo_position_for_platform(
+                brand_context.get("logo_position", "bottom_right"), platform
+            )
             logo_size = brand_context.get("logo_size", "small")
             background_image_url = None
             logo_placement = None
@@ -1025,6 +1031,7 @@ Do NOT style it as a button or banner."""
                         position=logo_position,
                         logo_size=logo_size,
                         return_geometry=True,
+                        platform=platform,
                     ),
                 )
                 chosen_position = logo_position
