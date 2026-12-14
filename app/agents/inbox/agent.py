@@ -478,6 +478,8 @@ Return JSON with exactly these keys:
 - rationale: one short sentence quoting the words that decided it
 - emotion: one of {list(sit.EMOTIONS)}
 - hurry: true if they say or clearly show they need an answer fast
+- relationship: who is writing, judged from message_to_label and earlier_messages together. "customer" = anyone asking about, buying, using or complaining about what the business offers, or who could become a customer; "personal" = family, a friend or a partner writing privately to the person behind the business, about life, family, plans, favours or feelings rather than the business's products; "team" = a colleague, member of staff, freelancer or contractor of this business writing about its own internal work (tasks to do, content or designs to review or approve, reports, client lists, schedules, their pay), treating the business as their workplace; "unsure" = anything else, including a greeting, thanks, an emoji, a voice note or a short message that doesn't show who they are. When unsure, say "unsure": a customer wrongly called personal or team would never get an answer
+- relationship_sure: 0-100, how sure you are of relationship. Above 80 only when the words themselves show it (family terms or private plans for personal; internal tasks, reviews or reports for team)
 - wants_human: true ONLY if they ask to be put through to a human: a person, someone on the team, staff, a manager, the owner or customer care. Asking about, for, or how to use the business's own product or AI assistant (see product_and_assistant_names, e.g. "how can I access Jane?", "can I talk to Jane?") is NOT asking for a human, and neither is asking whether they are chatting with a bot
 Do not infer age, gender, religion, ethnicity or any other personal trait."""
 
@@ -549,6 +551,23 @@ def reply_language(cls: dict, preference: str = "") -> str:
 SPAM_SURE = 85
 
 
+RELATIONSHIPS = ("customer", "personal", "team", "unsure")
+
+
+def _relationship(data: dict, text: str, intent: str) -> dict:
+    """Who is writing. A greeting can't show it, and someone buying, booking or complaining is a customer
+    whatever the model thought, so neither can lead to a chat being labelled personal or team."""
+    said = str(data.get("relationship") or "").strip().lower()
+    rel = said if said in RELATIONSHIPS else "unsure"
+    try:
+        sure = max(0, min(100, int(data.get("relationship_sure") or 0)))
+    except (TypeError, ValueError):
+        sure = 0
+    if rel in ("personal", "team") and (is_greeting(text) or intent in ("purchase", "booking", "complaint", "support")):
+        rel, sure = "unsure", 0
+    return {"relationship": rel, "relationship_sure": sure}
+
+
 def coerce_classification(data: dict, text: str) -> dict:
     def pick(value: Any, allowed: tuple, fallback: str) -> str:
         return value if value in allowed else fallback
@@ -583,6 +602,7 @@ def coerce_classification(data: dict, text: str) -> dict:
         "sentiment": pick(data.get("sentiment"), SENTIMENTS, "neutral"),
         "language": _language(data.get("language"), text),
         "language_request": _language_request(data.get("language_request")),
+        **_relationship(data, text, intent),
         "exclusions": exclusions,
         "confidence": confidence,
         "rationale": str(data.get("rationale") or "")[:300],
@@ -1551,6 +1571,16 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
         return {"status": "skipped"}
     conv, history, cls, draft = (result["conv"], result["history"],
                                  result["classification"], result["draft"])
+    # Family, friends and colleagues write to the same number as customers. When the message check is sure
+    # this is one of them, Jane labels the chat herself and stays out of it for good (the owner can take
+    # the label off). Nothing is sent, and a private chat raises no alert.
+    own_label = labels.auto_label_for(conv, cls)
+    if own_label and await labels.apply_auto_label(db, conv, own_label, cls.get("rationale", "")):
+        print(f"[Inbox] Jane labelled {conversation_id} {own_label} ({cls.get('relationship_sure')}%)", flush=True)
+        fresh = await db[CONVERSATIONS].find_one({"_id": conv["_id"]}) or conv
+        why = await labels.quiet(db, workspace_id, fresh)
+        if why:
+            return await _stay_out(db, workspace_id, fresh, result["target"]["id"], settings, why)
     # Someone ready to buy or book is a lead: it shows in Audience and the Ad leads view.
     # A client who buys again is not a new lead.
     if cls["intent"] in ("purchase", "booking") and not conv.get("lead_stage") and not labels.has(conv, labels.CLIENTS):
