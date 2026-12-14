@@ -148,7 +148,7 @@ def test_a_label_added_while_jane_is_writing_stops_the_reply(w):
 
 def test_brands_that_saved_their_own_tags_get_the_new_labels_once(w):
     run(w.db[labels.PREFS].insert_one({"workspace_id": WS, "tag_presets": ["Wholesale"]}))
-    assert run(workdesk._prefs(w.db, WS))["tag_presets"] == [labels.CLIENTS, labels.PERSONAL, "Wholesale"]
+    assert run(workdesk._prefs(w.db, WS))["tag_presets"] == [labels.CLIENTS, labels.PERSONAL, labels.TEAM, "Wholesale"]
     assert w.prefs(tag_presets=["Wholesale"])["tag_presets"] == ["Wholesale"]
     assert run(workdesk._prefs(w.db, WS))["tag_presets"] == ["Wholesale"]       # removed on purpose stays removed
 

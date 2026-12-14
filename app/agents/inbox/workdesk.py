@@ -51,7 +51,8 @@ MAX_BUTTONS = 3
 # reply. The kind only picks the icon the team sees.
 BUTTON_KINDS = ("link", "book", "buy", "learn_more")
 DEFAULT_TAG_PRESETS = [*labels.NEW_DEFAULTS, "VIP", "Repeat customer", "Refund", "Spam review", "Urgent"]
-PRESETS_VERSION = 1            # brands that saved their own list before 11 Dec 2026 get the two new labels once
+PRESETS_VERSION = 2            # brands that saved their own list get new default labels once (v1: Clients, Personal; v2: Team)
+LABELS_ADDED = {1: (labels.CLIENTS, labels.PERSONAL), 2: (labels.TEAM,)}
 DEFAULT_CATEGORIES = ["Greetings", "Pricing", "Delivery", "Ads & promos", "Support"]
 
 
@@ -267,8 +268,10 @@ def _clean_replies(replies: Any, categories: list[str]) -> list[dict]:
 async def _prefs(db, ws: str) -> dict:
     doc = await db[PREFS].find_one({"workspace_id": ws}) or {}
     presets = doc.get("tag_presets")
-    if presets is not None and doc.get("presets_version") != PRESETS_VERSION:
-        presets = [n for n in labels.NEW_DEFAULTS if not any(labels.same(n, p) for p in presets)] + presets
+    if presets is not None and (doc.get("presets_version") or 0) < PRESETS_VERSION:
+        # Only labels added since this brand last saved its list: one it removed on purpose stays removed.
+        added = [n for v, names in sorted(LABELS_ADDED.items()) if v > (doc.get("presets_version") or 0) for n in names]
+        presets = [n for n in added if not any(labels.same(n, p) for p in presets)] + presets
     return {
         "label_rules": labels.clean_rules(doc.get("label_rules")),
         "jane_replies_to": doc.get("jane_replies_to") if doc.get("jane_replies_to") in labels.AUDIENCES else labels.EVERYONE,
