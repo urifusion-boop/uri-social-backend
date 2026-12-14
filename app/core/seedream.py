@@ -12,7 +12,9 @@ test (app/core/image_capture.py records what GPT was asked; this sends Seedream 
 """
 from __future__ import annotations
 
+import asyncio
 import base64
+import os
 import time
 from math import gcd
 from typing import Optional
@@ -68,14 +70,55 @@ def request_body(prompt: str, images: list[bytes], size: Optional[str]) -> dict:
     return body
 
 
+_KEY_CACHE: dict = {"value": "", "at": 0.0}
+_KEY_TTL = 600  # seconds; a rotated key is picked up within ten minutes
+
+
+def key_param() -> str:
+    """Which SSM parameter holds the key: OPENROUTER_API_KEY_PARAM, else staging's default."""
+    from app.core.config import settings
+    explicit = (getattr(settings, "OPENROUTER_API_KEY_PARAM", "") or "").strip()
+    if explicit:
+        return explicit
+    if os.environ.get("APP_ENV", "").lower() in ("development", "dev"):
+        return "/uri/social-backend/dev/OPENROUTER_API_KEY"
+    return ""
+
+
+def _read_param(name: str) -> str:
+    import boto3
+    region = os.environ.get("AWS_REGION") or "eu-west-1"
+    resp = boto3.client("ssm", region_name=region).get_parameter(Name=name, WithDecryption=True)
+    return (resp.get("Parameter") or {}).get("Value") or ""
+
+
+async def resolve_key() -> str:
+    """The OpenRouter key: OPENROUTER_API_KEY if set, else the SSM parameter (cached). "" when neither."""
+    from app.core.config import settings
+    direct = (getattr(settings, "OPENROUTER_API_KEY", "") or "").strip()
+    if direct:
+        return direct
+    if _KEY_CACHE["value"] and time.monotonic() - _KEY_CACHE["at"] < _KEY_TTL:
+        return _KEY_CACHE["value"]
+    name = key_param()
+    if not name:
+        return ""
+    try:
+        value = (await asyncio.get_running_loop().run_in_executor(None, _read_param, name)).strip()
+    except Exception as e:  # missing parameter, no permission, AWS down: Seedream is simply unavailable
+        print(f"[seedream] key not readable from {name}: {type(e).__name__}", flush=True)
+        value = ""
+    _KEY_CACHE.update(value=value, at=time.monotonic())
+    return value
+
+
 async def generate(prompt: str, images: Optional[list[bytes]] = None, size: Optional[str] = "1024x1536", *,
                    api_key: str = "", timeout: float = 300, client: Optional[httpx.AsyncClient] = None) -> dict:
     """{"image": PNG bytes, "cost": dollars OpenRouter charged (before its fee), "seconds"}. Raises SeedreamError."""
     if not api_key:
-        from app.core.config import settings
-        api_key = getattr(settings, "OPENROUTER_API_KEY", "") or ""
+        api_key = await resolve_key()
     if not api_key:
-        raise SeedreamError("No OpenRouter key is set (OPENROUTER_API_KEY).")
+        raise SeedreamError("No OpenRouter key is set (OPENROUTER_API_KEY or its SSM parameter).")
     body = request_body(prompt, list(images or []), size)
     start = time.monotonic()
     own = client is None
