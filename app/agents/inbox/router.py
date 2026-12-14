@@ -972,6 +972,53 @@ async def whatsapp_numbers(
     return {"numbers": await whatsapp.number_status(db, brand_ctx.get("brand_id"))}
 
 
+@router.get("/whatsapp/contacts")
+async def whatsapp_contacts(
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """For each number kept in the WhatsApp Business app: has the phone shared who the owner already
+    knows? Jane uses that to leave friends, family and old clients alone. No call to Meta."""
+    from . import phone_app
+    out = []
+    async for acc in db[CHANNEL_ACCOUNTS].find({"workspace_id": brand_ctx.get("brand_id"),
+                                                "platform": "whatsapp", "coexistence": True}):
+        out.append({"external_account_id": acc.get("external_account_id") or "",
+                    "name": acc.get("name") or "WhatsApp",
+                    "display_phone_number": acc.get("display_phone_number") or "",
+                    **await phone_app.contacts_state(db, acc)})
+    return {"numbers": out}
+
+
+@router.post("/whatsapp/contacts/{phone_number_id}/sync")
+async def whatsapp_contacts_sync(
+    phone_number_id: str,
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """Ask WhatsApp for the phone's contacts and recent chats again. Meta only agrees within a day of
+    connecting; otherwise the answer says to reconnect, which asks afresh."""
+    from . import phone_app
+    acc = await db[CHANNEL_ACCOUNTS].find_one({"workspace_id": brand_ctx.get("brand_id"), "platform": "whatsapp",
+                                               "external_account_id": phone_number_id})
+    if not acc:
+        raise HTTPException(status_code=404, detail="That WhatsApp number isn't connected.")
+    if not acc.get("coexistence"):
+        raise HTTPException(status_code=400, detail="This number is used only in Uri Social, so there's no phone to read contacts from.")
+    sync = await phone_app.ask_for_contacts(phone_number_id, acc.get("access_token") or "")
+    if sync.get("asked"):
+        await db[CHANNEL_ACCOUNTS].update_one({"_id": acc["_id"]}, {"$set": {"phone_sync": sync}})
+    ok = bool(sync.get("asked")) and all(sync.get(k) == "asked" for k in phone_app.SYNCS)
+    if ok:
+        message = "Asked WhatsApp for your contacts and recent chats. They usually arrive within a few minutes."
+    elif sync.get("why") == "not_signed_up":
+        message = "Uri can't receive contacts right now. Please try again later."
+    else:
+        message = ("WhatsApp only shares contacts in the first day after a number is connected. Reconnect "
+                   "WhatsApp once (choose \"Keep using the WhatsApp Business app\") and they'll come in.")
+    return {"ok": ok, "message": message, **await phone_app.contacts_state(db, {**acc, **({"phone_sync": sync} if sync.get("asked") else {})})}
+
+
 async def _is_platform_admin(db, user_id: str) -> bool:
     """A Uri Social platform admin (ADMIN_EMAILS or the users.is_admin flag)."""
     if not user_id:
