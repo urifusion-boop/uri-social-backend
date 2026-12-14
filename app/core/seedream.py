@@ -1,0 +1,97 @@
+"""Seedream 5.5 (ByteDance) through OpenRouter: Uri's second image model.
+
+Same job as OpenAI's images.edit / images.generate: instructions, optional reference images (product
+photos, logos), a size. Seedream has no edit endpoint and no quality setting: reference images go in
+input_references (up to 10) and the size becomes an aspect ratio at 1.5K. Watermark off, PNG back.
+
+Price (OpenRouter, Dec 2026): $0.02 a picture at 1.5K plus $0.008 per reference image, and OpenRouter
+adds 5.5% when credit is bought. Measured on 12 real jobs 2026-12-14: exactly that, 15-37 s each.
+
+Not used for customers yet: the switch to Seedream as main or backup model comes after the side-by-side
+test (app/core/image_capture.py records what GPT was asked; this sends Seedream the same request).
+"""
+from __future__ import annotations
+
+import base64
+import time
+from math import gcd
+from typing import Optional
+
+import httpx
+
+URL = "https://openrouter.ai/api/v1/images"
+MODEL = "bytedance-seed/seedream-5-5"
+RESOLUTION = "1.5K"
+MAX_REFERENCES = 10
+PRICE, PER_REFERENCE, FEE = 0.02, 0.008, 0.055
+# The aspect ratios Seedream takes; a size maps to the nearest.
+ASPECTS = ("1:1", "4:5", "5:4", "3:4", "4:3", "2:3", "3:2", "9:16", "16:9", "21:9")
+
+
+class SeedreamError(Exception):
+    pass
+
+
+def aspect_of(size: Optional[str]) -> str:
+    """"1024x1536" -> "2:3"; anything unreadable or "auto" -> "1:1"."""
+    try:
+        w, h = (int(x) for x in str(size).lower().split("x"))
+    except (TypeError, ValueError):
+        return "1:1"
+    if w <= 0 or h <= 0:
+        return "1:1"
+    g = gcd(w, h)
+    exact = f"{w // g}:{h // g}"
+    if exact in ASPECTS:
+        return exact
+    return min(ASPECTS, key=lambda a: abs(int(a.split(":")[0]) / int(a.split(":")[1]) - w / h))
+
+
+def _mime(data: bytes) -> str:
+    return "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/webp" if data[8:12] == b"WEBP" else "image/jpeg"
+
+
+def expected_cost(references: int) -> float:
+    """What a picture costs including OpenRouter's fee, in dollars."""
+    return round((PRICE + PER_REFERENCE * min(references, MAX_REFERENCES)) * (1 + FEE), 4)
+
+
+def request_body(prompt: str, images: list[bytes], size: Optional[str]) -> dict:
+    body = {"model": MODEL, "prompt": prompt, "aspect_ratio": aspect_of(size), "resolution": RESOLUTION, "n": 1,
+            "output_format": "png", "response_format": "b64_json", "watermark": False,
+            # Never let OpenRouter send our customers' photos to a provider that keeps them for training.
+            "provider": {"data_collection": "deny", "allow_fallbacks": False}}
+    if images:
+        body["input_references"] = [
+            {"type": "image_url", "image_url": {"url": f"data:{_mime(b)};base64,{base64.b64encode(b).decode()}"}}
+            for b in images[:MAX_REFERENCES]]
+    return body
+
+
+async def generate(prompt: str, images: Optional[list[bytes]] = None, size: Optional[str] = "1024x1536", *,
+                   api_key: str = "", timeout: float = 300, client: Optional[httpx.AsyncClient] = None) -> dict:
+    """{"image": PNG bytes, "cost": dollars OpenRouter charged (before its fee), "seconds"}. Raises SeedreamError."""
+    if not api_key:
+        from app.core.config import settings
+        api_key = getattr(settings, "OPENROUTER_API_KEY", "") or ""
+    if not api_key:
+        raise SeedreamError("No OpenRouter key is set (OPENROUTER_API_KEY).")
+    body = request_body(prompt, list(images or []), size)
+    start = time.monotonic()
+    own = client is None
+    client = client or httpx.AsyncClient(timeout=timeout)
+    try:
+        r = await client.post(URL, json=body, headers={"Authorization": f"Bearer {api_key}"})
+    except httpx.HTTPError as e:
+        raise SeedreamError(f"OpenRouter didn't answer: {type(e).__name__}") from e
+    finally:
+        if own:
+            await client.aclose()
+    if r.status_code != 200:
+        raise SeedreamError(f"OpenRouter said {r.status_code}: {r.text[:300]}")
+    data = r.json()
+    try:
+        image = base64.b64decode(data["data"][0]["b64_json"])
+    except (KeyError, IndexError, TypeError, ValueError) as e:
+        raise SeedreamError("OpenRouter's answer had no image.") from e
+    return {"image": image, "cost": (data.get("usage") or {}).get("cost"), "seconds": round(time.monotonic() - start, 1)}
