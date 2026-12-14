@@ -790,6 +790,8 @@ RULES FOR THIS EDIT:
                     logo_url=logo_url,
                     logo_position=logo_position,
                     logo_size=logo_size,
+                    logo_box=current_logo_placement,
+                    platform=draft.get("platform"),
                 )
 
             if not edit_result:
@@ -918,6 +920,8 @@ RULES FOR THIS EDIT:
         logo_url: Optional[str] = None,
         logo_position: Optional[str] = None,
         logo_size: Optional[str] = None,
+        logo_box: Optional[Dict[str, Any]] = None,
+        platform: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Call OpenAI images.edit API with GPT-Image-2
@@ -935,10 +939,21 @@ RULES FOR THIS EDIT:
 
             # Convert to PNG format (required by edit API)
             image = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+            source_w, source_h = image.size
 
             # Resize to target size
             target_w, target_h = map(int, size.split("x"))
             image = image.resize((target_w, target_h), Image.LANCZOS)
+
+            # The logo's saved box (logo_box) is in the source image's pixels; scale it to the
+            # resized one so clear_logo_region wipes where the logo really is.
+            scaled_logo_box = None
+            if logo_box and all(isinstance(logo_box.get(k), (int, float)) for k in ("x", "y", "width", "height")):
+                sx, sy = target_w / source_w, target_h / source_h
+                scaled_logo_box = {
+                    "x": logo_box["x"] * sx, "y": logo_box["y"] * sy,
+                    "width": logo_box["width"] * sx, "height": logo_box["height"] * sy,
+                }
 
             loop = asyncio.get_running_loop()
 
@@ -954,7 +969,8 @@ RULES FOR THIS EDIT:
                 image = await loop.run_in_executor(
                     None,
                     lambda: ImageContentService.clear_logo_region(
-                        image, logo_url, logo_position or "bottom_right", logo_size or "small"
+                        image, logo_url, logo_position or "bottom_right", logo_size or "small",
+                        box=scaled_logo_box,
                     )
                 )
 
@@ -1033,6 +1049,7 @@ RULES FOR THIS EDIT:
                     pre_logo_b64, logo_url, logo_size or "small",
                     preferred_position=logo_position or "bottom_right",
                     return_placement=True,
+                    platform=platform,
                 )
                 edited_image = Image.open(io.BytesIO(base64.b64decode(relogo_b64))).convert("RGB")
                 if chosen_geometry and background_url:

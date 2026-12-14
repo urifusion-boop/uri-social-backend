@@ -833,7 +833,9 @@ class ImageContentService:
 
             specs = ImageContentService._get_platform_image_specs(platform, image_type=image_type)
 
-            bc = brand_context or {}
+            # On TikTok a bottom logo corner moves to the top (see brand_context_for_platform), so
+            # the prompt keeps the corner the logo really lands in plain.
+            bc = ImageContentService.brand_context_for_platform(brand_context, platform)
             style_fragment = bc.get("style_prompt_fragment", "")
 
             # Inject brand variables for marketing templates (replaces [PRODUCT_NAME], [BRAND], etc.)
@@ -1548,7 +1550,9 @@ OVERALL:
                 logo_placement = None
                 if logo_url:
                     import re as _re_logo
-                    logo_position = (brand_context or {}).get('logo_position', 'bottom_right')
+                    logo_position = ImageContentService.logo_position_for_platform(
+                        (brand_context or {}).get('logo_position', 'bottom_right'), platform
+                    )
                     logo_size = (brand_context or {}).get('logo_size', 'small')
                     print(f"🖼️  OVERLAY DEBUG: logo_position={repr(logo_position)}, logo_size={repr(logo_size)}, brand_context_keys={list((brand_context or {}).keys())}")
                     data_url = image_response['url']
@@ -1567,7 +1571,8 @@ OVERALL:
                         b64_final, geometry = await loop.run_in_executor(
                             None,
                             lambda: ImageContentService._overlay_logo(
-                                _m.group(1), logo_url, logo_position, logo_size, return_geometry=True
+                                _m.group(1), logo_url, logo_position, logo_size, return_geometry=True,
+                                platform=platform,
                             ),
                         )
                         image_response['url'] = f"data:image/webp;base64,{b64_final}"
@@ -1660,7 +1665,7 @@ OVERALL:
                 return UriResponse.error_response("True compositing requires a reference_image — nothing to composite.")
 
             specs = ImageContentService._get_platform_image_specs(platform, image_type=image_type)
-            bc = brand_context or {}
+            bc = ImageContentService.brand_context_for_platform(brand_context, platform)
             brand_name = bc.get("brand_name", "")
             brand_colors = bc.get("brand_colors") or []
             color_str = ", ".join(str(c) for c in brand_colors[:4]) if brand_colors else ""
@@ -1773,7 +1778,9 @@ rich tonal range, no pure black or pure white."""
                 loop = asyncio.get_running_loop()
                 composited_b64 = await loop.run_in_executor(
                     None,
-                    lambda: ImageContentService._overlay_logo(composited_b64, logo_url, logo_position, logo_size)
+                    lambda: ImageContentService._overlay_logo(
+                        composited_b64, logo_url, logo_position, logo_size, platform=platform
+                    )
                 )
 
             return UriResponse.get_single_data_response("platform_image", {
@@ -2675,9 +2682,53 @@ rich tonal range, no pure black or pure white."""
         base_img.convert("RGB").save(buf, format="WEBP", quality=97, method=6)
         return _b64.b64encode(buf.getvalue()).decode()
 
+    # TikTok's app draws its own controls over a full-screen photo post: the status bar and the
+    # "Find related content" search bar across the top ~12%, the caption across the bottom ~25%,
+    # and the like/comment/save column down the right side from about halfway. A logo at the
+    # usual 3% edge inset sits under them on phones (seen live, Dec 2026: a top-centre logo
+    # hidden under the search bar on mobile, while desktop, which draws nothing over the photo,
+    # showed it). So on TikTok the logo goes in the top band, just below the search bar. The
+    # generation prompt already keeps the top 20% of a 9:16 image plain (_safe_zone_margins_pct),
+    # so this still lands on empty background.
+    _TIKTOK_LOGO_TOP_INSET = 0.14
+    _TIKTOK_TOP_FOR_BOTTOM = {
+        "bottom_left": "top_left",
+        "bottom_center": "top_center",
+        "bottom_right": "top_right",
+    }
+
+    @staticmethod
+    def _is_tiktok(platform: Optional[str]) -> bool:
+        return (platform or "").strip().lower() == "tiktok"
+
+    @staticmethod
+    def logo_position_for_platform(position: Optional[str], platform: Optional[str]) -> Optional[str]:
+        """The logo position to actually use on this platform. On TikTok a bottom position moves to
+        the top of the same side (the caption and the button column cover the bottom); every other
+        platform, and every non-bottom position, is unchanged."""
+        if ImageContentService._is_tiktok(platform):
+            if position in ("top_left", "top_center", "top_right", "center"):
+                return position
+            # bottom_* → top of the same side; anything else (None, unknown) gets the
+            # bottom_right default's counterpart, as _compute_logo_badge_geometry would.
+            return ImageContentService._TIKTOK_TOP_FOR_BOTTOM.get(position, "top_right")
+        return position
+
+    @staticmethod
+    def brand_context_for_platform(brand_context: Optional[Dict[str, Any]], platform: Optional[str]) -> Dict[str, Any]:
+        """brand_context with logo_position swapped for the platform's usable one (see
+        logo_position_for_platform), so the prompt's "keep this corner plain" note and the logo
+        overlay name the same corner. A copy: the caller's dict is not changed."""
+        bc = brand_context or {}
+        if not ImageContentService._is_tiktok(platform) or not bc.get("logo_url"):
+            return bc
+        position = bc.get("logo_position") or "bottom_right"
+        return {**bc, "logo_position": ImageContentService.logo_position_for_platform(position, platform)}
+
     @staticmethod
     def _compute_logo_badge_geometry(
-        bw: int, bh: int, logo_native_size: tuple, logo_size_pct: float, position: str
+        bw: int, bh: int, logo_native_size: tuple, logo_size_pct: float, position: str,
+        platform: Optional[str] = None,
     ) -> tuple:
         """
         Shared badge-rectangle math for _overlay_logo and clear_logo_region —
@@ -2686,8 +2737,13 @@ rich tonal range, no pure black or pure white."""
         rectangle _overlay_logo will paste into, rather than an approximation
         that could drift out of sync with it.
 
+        platform="tiktok" keeps the logo clear of TikTok's on-screen controls (see
+        _TIKTOK_LOGO_TOP_INSET): bottom positions move to the top, and the top inset grows to
+        sit below the search bar.
+
         Returns (bx, by, badge_w, badge_h, target_w, target_h).
         """
+        position = ImageContentService.logo_position_for_platform(position, platform)
         lw0, lh0 = logo_native_size
         target_w = max(40, int(bw * logo_size_pct))
         scale = target_w / lw0
@@ -2722,12 +2778,15 @@ rich tonal range, no pure black or pure white."""
             bx = bw - badge_w - edge_pad
             by = bh - badge_h - edge_pad
 
+        if ImageContentService._is_tiktok(platform) and position.startswith("top"):
+            by = max(by, int(bh * ImageContentService._TIKTOK_LOGO_TOP_INSET))
+
         return bx, by, badge_w, badge_h, target_w, target_h
 
     @staticmethod
     def _overlay_logo(
         b64: str, logo_url: str, position: str = "bottom_right", logo_size: str = "small",
-        return_geometry: bool = False,
+        return_geometry: bool = False, platform: Optional[str] = None,
     ):
         """
         Download the brand logo and composite it onto the generated image using Pillow.
@@ -2739,7 +2798,10 @@ rich tonal range, no pure black or pure white."""
         into — {x, y, width, height} — so a caller that needs to know WHERE
         it landed (e.g. to let a user later drag/resize it against the
         saved pre-logo background) doesn't have to re-derive it separately
-        and risk drifting out of sync with the actual paste."""
+        and risk drifting out of sync with the actual paste.
+
+        platform: the post's platform. On TikTok the logo is kept clear of the app's on-screen
+        controls (see _TIKTOK_LOGO_TOP_INSET)."""
         import base64 as _b64
         import io
         import requests as _req
@@ -2774,8 +2836,9 @@ rich tonal range, no pure black or pure white."""
             logo_size_map = {"small": 0.08, "medium": 0.12, "large": 0.16}
             logo_size_pct = logo_size_map.get(logo_size, 0.08)  # Fallback to 8%
 
+            position = ImageContentService.logo_position_for_platform(position, platform)
             bx, by, badge_w, badge_h, target_w, target_h = ImageContentService._compute_logo_badge_geometry(
-                bw, bh, logo_img.size, logo_size_pct, position
+                bw, bh, logo_img.size, logo_size_pct, position, platform=platform
             )
             logo_img = logo_img.resize((target_w, target_h), Image.LANCZOS)
             lw, lh = logo_img.size
@@ -2803,7 +2866,8 @@ rich tonal range, no pure black or pure white."""
 
     @staticmethod
     def clear_logo_region(
-        image: "Image.Image", logo_url: str, position: str = "bottom_right", logo_size: str = "small"
+        image: "Image.Image", logo_url: str, position: str = "bottom_right", logo_size: str = "small",
+        box: Optional[Dict[str, Any]] = None,
     ) -> "Image.Image":
         """
         Inpaint away whatever currently occupies the logo's badge rectangle —
@@ -2820,6 +2884,11 @@ rich tonal range, no pure black or pure white."""
 
         Uses the exact same badge geometry as _overlay_logo so the cleared
         region lines up precisely with where the fresh logo will land after.
+        box: the logo's saved pixel box ({x, y, width, height}, as _overlay_logo's
+        return_geometry gives it), when the draft has one. It wins over the position math: the
+        logo may sit where today's geometry wouldn't put it (moved by hand, or placed for
+        TikTok below the search bar).
+
         Falls back to returning the image unchanged on any failure.
         """
         import io
@@ -2830,16 +2899,19 @@ rich tonal range, no pure black or pure white."""
 
         try:
             bw, bh = image.size
-            resp = _req.get(logo_url, timeout=10)
-            resp.raise_for_status()
-            logo_img = Image.open(io.BytesIO(resp.content)).convert("RGBA")
+            if box and all(isinstance(box.get(k), (int, float)) for k in ("x", "y", "width", "height")):
+                bx, by, badge_w, badge_h = int(box["x"]), int(box["y"]), int(box["width"]), int(box["height"])
+            else:
+                resp = _req.get(logo_url, timeout=10)
+                resp.raise_for_status()
+                logo_img = Image.open(io.BytesIO(resp.content)).convert("RGBA")
 
-            logo_size_map = {"small": 0.08, "medium": 0.12, "large": 0.16}
-            logo_size_pct = logo_size_map.get(logo_size, 0.08)
+                logo_size_map = {"small": 0.08, "medium": 0.12, "large": 0.16}
+                logo_size_pct = logo_size_map.get(logo_size, 0.08)
 
-            bx, by, badge_w, badge_h, _, _ = ImageContentService._compute_logo_badge_geometry(
-                bw, bh, logo_img.size, logo_size_pct, position
-            )
+                bx, by, badge_w, badge_h, _, _ = ImageContentService._compute_logo_badge_geometry(
+                    bw, bh, logo_img.size, logo_size_pct, position
+                )
 
             # Pad the mask a little beyond the exact badge rect so the
             # inpaint blends the edge instead of leaving a hard-edged
@@ -2866,7 +2938,7 @@ rich tonal range, no pure black or pure white."""
     @staticmethod
     async def overlay_logo_smart(
         b64: str, logo_url: str, logo_size: str = "small", preferred_position: Optional[str] = None,
-        return_placement: bool = False,
+        return_placement: bool = False, platform: Optional[str] = None,
     ):
         """
         Composite the logo using the same CV-busyness-ranking + AI conflict
@@ -2886,7 +2958,10 @@ rich tonal range, no pure black or pure white."""
         unaffected): also returns (chosen_position, geometry) — the corner
         that actually won and its exact pixel box — for a caller that wants
         to let a user later drag/resize the logo against the saved
-        pre-logo background."""
+        pre-logo background.
+
+        platform: the post's platform; on TikTok only positions clear of the app's on-screen
+        controls are tried (see rank_overlay_positions_cv)."""
         import asyncio
         import base64 as _b64
 
@@ -2894,9 +2969,10 @@ rich tonal range, no pure black or pure white."""
         image_bytes = _b64.b64decode(b64)
 
         ranked = await loop.run_in_executor(
-            None, lambda: ImageContentService.rank_overlay_positions_cv(image_bytes)
+            None, lambda: ImageContentService.rank_overlay_positions_cv(image_bytes, platform=platform)
         )
         if preferred_position:
+            preferred_position = ImageContentService.logo_position_for_platform(preferred_position, platform)
             candidates = [preferred_position] + [p for p in ranked if p != preferred_position]
         else:
             candidates = ranked
@@ -2908,7 +2984,7 @@ rich tonal range, no pure black or pure white."""
             attempt_b64, attempt_geometry = await loop.run_in_executor(
                 None,
                 lambda p=attempt_position: ImageContentService._overlay_logo(
-                    b64, logo_url, p, logo_size, return_geometry=True
+                    b64, logo_url, p, logo_size, return_geometry=True, platform=platform
                 ),
             )
             conflict = await ImageContentService.composited_overlay_has_conflict(
@@ -2925,7 +3001,9 @@ rich tonal range, no pure black or pure white."""
         return result_b64
 
     @staticmethod
-    def rank_overlay_positions_cv(image_bytes: bytes, region_pct: float = 0.22) -> List[str]:
+    def rank_overlay_positions_cv(
+        image_bytes: bytes, region_pct: float = 0.22, platform: Optional[str] = None
+    ) -> List[str]:
         """
         Deterministically rank candidate logo corners by how visually "busy"
         each region actually is, using plain pixel analysis — no AI guessing.
@@ -2937,6 +3015,11 @@ rich tonal range, no pure black or pure white."""
         looks empty?" — this is what actually fixed unreliable placement,
         the earlier vision-only ranking never had real pixel data to go on.
 
+        platform="tiktok" ranks only the top positions, measured from where the logo will
+        actually sit (below the search bar, _TIKTOK_LOGO_TOP_INSET): the bottom ones are covered
+        by TikTok's caption and buttons, and the plain strip under the search bar always looked
+        emptiest, which is how a logo ended up hidden there.
+
         Returns positions ordered least-busy (safest) to most-busy (worst).
         """
         import cv2
@@ -2944,20 +3027,25 @@ rich tonal range, no pure black or pure white."""
         from PIL import Image
         import io as _io
 
+        tiktok = ImageContentService._is_tiktok(platform)
         try:
             img = Image.open(_io.BytesIO(image_bytes)).convert("L")  # grayscale
             w, h = img.size
             rw = max(1, int(w * region_pct))
             rh = max(1, int(h * region_pct))
+            ty = int(h * ImageContentService._TIKTOK_LOGO_TOP_INSET) if tiktok else 0
 
             regions = {
-                "top_left": (0, 0, rw, rh),
-                "top_right": (w - rw, 0, w, rh),
-                "top_center": ((w - rw) // 2, 0, (w - rw) // 2 + rw, rh),
-                "bottom_left": (0, h - rh, rw, h),
-                "bottom_right": (w - rw, h - rh, w, h),
-                "bottom_center": ((w - rw) // 2, h - rh, (w - rw) // 2 + rw, h),
+                "top_left": (0, ty, rw, ty + rh),
+                "top_right": (w - rw, ty, w, ty + rh),
+                "top_center": ((w - rw) // 2, ty, (w - rw) // 2 + rw, ty + rh),
             }
+            if not tiktok:
+                regions.update({
+                    "bottom_left": (0, h - rh, rw, h),
+                    "bottom_right": (w - rw, h - rh, w, h),
+                    "bottom_center": ((w - rw) // 2, h - rh, (w - rw) // 2 + rw, h),
+                })
 
             np_img = np.array(img)
             scores = {}
@@ -2971,6 +3059,8 @@ rich tonal range, no pure black or pure white."""
 
         except Exception as e:
             print(f"⚠️ CV-based position ranking failed: {e}, using fixed fallback order")
+            if tiktok:
+                return ["top_right", "top_left", "top_center"]
             return ["bottom_right", "bottom_left", "top_right", "top_left", "bottom_center", "top_center"]
 
     @staticmethod
