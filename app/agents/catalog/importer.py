@@ -25,7 +25,7 @@ TYPE_WORDS = {"product": "physical", "goods": "physical", "physical": "physical"
               "made to order": "made_to_order"}
 EXPORT_COLUMNS = ["name", "description", "item_type", "category", "sku", "price", "currency", "pricing_model",
                   "availability_type", "status", "quantity", "low_stock_threshold", "variant_name", "variant_sku",
-                  "variant_price", "variant_attributes", "variant_quantity"]
+                  "variant_price", "variant_attributes", "variant_quantity", "order_via", "order_link"]
 
 
 def _header(name: str) -> str:
@@ -77,9 +77,10 @@ def _item_fields(row: dict) -> dict:
     kind = TYPE_WORDS.get(row.get("item_type", "").lower(), row.get("item_type", "").lower() or "physical")
     fields: dict[str, Any] = {"name": row.get("name"), "description": row.get("description") or row.get("name"),
                               "item_type": kind, "category": row.get("category") or "General"}
-    for key in ("sku", "currency", "pricing_model", "status", "billing_interval", "availability_type", "sales_notes"):
+    for key in ("sku", "currency", "pricing_model", "status", "billing_interval", "availability_type", "sales_notes",
+                "order_via", "order_link"):
         if row.get(key):
-            fields[key] = row[key].lower() if key in ("pricing_model", "status", "availability_type") else row[key]
+            fields[key] = row[key].lower() if key in ("pricing_model", "status", "availability_type", "order_via") else row[key]
     price = _money(row.get("price"))
     if row.get("price") and price is None:
         raise CatalogError(f"Price '{row['price']}' isn't a number.")
@@ -175,7 +176,8 @@ async def export_csv(db, business_id: str) -> str:
                 "category": item["category"], "sku": item.get("sku", ""), "price": item.get("price") if item.get("price") is not None else "",
                 "currency": item["currency"], "pricing_model": item["pricing_model"],
                 "availability_type": item["availability_type"], "status": item["status"],
-                "low_stock_threshold": item.get("low_stock_threshold") if item.get("low_stock_threshold") is not None else ""}
+                "low_stock_threshold": item.get("low_stock_threshold") if item.get("low_stock_threshold") is not None else "",
+                "order_via": item.get("order_via") or "chat", "order_link": item.get("order_link") or ""}
         variants = await db[VARIANTS].find({"business_id": business_id, "item_id": item["_id"],
                                             "status": {"$ne": "archived"}}).to_list(2000)
         stocks = {s.get("variant_id"): s for s in await db[STOCK].find(

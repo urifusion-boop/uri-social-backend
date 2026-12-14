@@ -37,6 +37,10 @@ DEFAULT_AVAILABILITY = {
 }
 STATUSES = ("active", "inactive", "archived")
 PRICING_MODELS = ("fixed", "quote")
+# How a customer buys the item: "chat" = Jane takes the order in the conversation (summary, their
+# yes, payment details from the team); "link" = they buy, book or sign up at order_link, and Jane
+# shares that link instead of taking an order (subscriptions, online checkouts, booking pages).
+ORDER_METHODS = ("chat", "link")
 BILLING_INTERVALS = ("one_time", "weekly", "monthly", "quarterly", "yearly")
 PERIODS = ("total", "day", "week", "month")
 STALE_FALLBACKS = ("require_confirmation", "assume_unavailable", "allow")
@@ -232,6 +236,12 @@ def normalize_item(raw: dict, existing: Optional[dict] = None) -> dict:
                        else merged["reservation_minutes"], "Reservation time", 0, MAX_RESERVATION_MINUTES)
     source = _choice(merged.get("availability_source"), AVAILABILITY_SOURCES, "Availability source",
                      "manual" if availability == "manual" else "uri")
+    order_via = _choice(merged.get("order_via"), ORDER_METHODS, "How customers buy it", "chat")
+    order_link = _text(merged, "order_link", 600)
+    if order_link and not re.match(r"^https?://\S+$", order_link):
+        raise CatalogError("The buying link must be a full web address starting with https://")
+    if order_via == "link" and not order_link:
+        raise CatalogError("Add the link where customers buy this, or let Jane take the order in the chat.")
     return {
         "name": _text(merged, "name", 160, True, "Item name"),
         "description": _text(merged, "description", 4000, True, "Description"),
@@ -259,6 +269,8 @@ def normalize_item(raw: dict, existing: Optional[dict] = None) -> dict:
         "cancellation_policy": _text(merged, "cancellation_policy", 600),
         "low_stock_threshold": _opt_int(merged, "low_stock_threshold", "Low stock threshold", 0),
         "stock_visibility": _choice(merged.get("stock_visibility"), STOCK_VISIBILITY, "Stock visibility", "low_only"),
+        "order_via": order_via,
+        "order_link": order_link,
     }
 
 
@@ -266,7 +278,7 @@ _ITEM_FIELDS = {
     "name", "description", "item_type", "category", "images", "sku", "pricing_model", "price", "currency",
     "availability_type", "availability_source", "external_provider", "status", "sales_notes", "cost_price",
     "requires_confirmation", "reservation_minutes", "confirmation_hours", "billing_interval", "plan_features",
-    "stock_visibility",
+    "stock_visibility", "order_via", "order_link",
     "usage_limits", "trial_eligible", "cancellation_policy", "low_stock_threshold",
 }
 

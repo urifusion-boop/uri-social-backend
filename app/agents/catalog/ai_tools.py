@@ -135,6 +135,8 @@ def _facts(item: dict, res: dict, asked: Optional[dict], alts: list[dict]) -> st
             parts.append("Includes: " + "; ".join(item["plan_features"][:10]) + ".")
         if item.get("trial_eligible"):
             parts.append("A trial is available.")
+    if item.get("order_via") == "link" and item.get("order_link"):
+        parts.append(f"How to buy: customers buy, book or sign up for this at {item['order_link']}, not in this chat.")
     status = f"Availability (checked live just now): {customer_message(item, res)}"
     if res.get("variant_required") and res.get("variants"):
         rows = []
