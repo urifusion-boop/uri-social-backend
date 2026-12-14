@@ -190,7 +190,8 @@ def wrap_platform_images() -> None:
             collector.reset(token)
         if calls:
             brand = kwargs.get("brand_context") if "brand_context" in kwargs else (args[3] if len(args) > 3 else None)
-            _start_finished(calls[0], result, dict(brand or {}))
+            platform = kwargs.get("platform") if "platform" in kwargs else (args[0] if args else None)
+            _start_finished(calls[0], result, {**dict(brand or {}), "_twin_platform": platform})
         return result
 
     wrapped._twin_wrapped = True
@@ -239,9 +240,11 @@ def ask_size(size: Any) -> str:
     return "1024x1536"
 
 
-def finish_like_gpt(seedream_png: bytes, logo_url: str, position: str, logo_size: str) -> tuple[bytes, bool]:
+def finish_like_gpt(seedream_png: bytes, logo_url: str, position: str, logo_size: str,
+                    platform: Any = None) -> tuple[bytes, bool]:
     """Seedream's whole picture, at its own size (nothing cut off), with the brand logo put on by the
-    app's own code at the same position and size setting as the GPT picture."""
+    app's own code at the same position and size setting as the GPT picture (and the same platform,
+    so a TikTok logo stays clear of the app's search bar on both)."""
     import io
     from PIL import Image
     from app.agents.social_media_manager.services.image_content_service import ImageContentService as ICS
@@ -250,7 +253,7 @@ def finish_like_gpt(seedream_png: bytes, logo_url: str, position: str, logo_size
     b64 = base64.b64encode(buf.getvalue()).decode()
     logo = False
     if logo_url:
-        out, geometry = ICS._overlay_logo(b64, logo_url, position, logo_size, return_geometry=True)
+        out, geometry = ICS._overlay_logo(b64, logo_url, position, logo_size, return_geometry=True, platform=platform)
         logo = bool(geometry)
         b64 = out or b64
     return base64.b64decode(b64), logo
@@ -283,7 +286,7 @@ async def _finished(call: tuple, result: Any, brand: dict) -> None:
             out = await seedream.generate(snap["prompt"], snap["images"][:seedream.MAX_REFERENCES], size)
             loop = asyncio.get_running_loop()
             picture, logo = await loop.run_in_executor(
-                None, finish_like_gpt, out["image"], logo_url, position, logo_size)
+                None, finish_like_gpt, out["image"], logo_url, position, logo_size, brand.get("_twin_platform"))
             cost = out.get("cost")
             sw, sh = _dims(picture)
             results["seedream"] = {"url": await upload_bytes(picture, folder=folder),
