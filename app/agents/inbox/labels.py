@@ -22,8 +22,15 @@ PEOPLE = "inbox_people"                 # phone numbers the business already kno
 
 PERSONAL = "Personal"
 CLIENTS = "Existing Customers / Clients"
+TEAM = "Team"                           # colleagues, staff and contractors writing about the business's own work
 AD_LEAD = "Ad lead"                     # put on a chat by the system when Meta says an ad opened it
-NEW_DEFAULTS = (CLIENTS, PERSONAL)
+NEW_DEFAULTS = (CLIENTS, PERSONAL, TEAM)
+OFF_BY_DEFAULT = (CLIENTS, TEAM)        # Jane stays out unless the business turns her on for the label
+
+# Jane labels a chat herself only when she is this sure (0-100) it is personal or team, and only once:
+# if the owner takes the label off, she never puts it back.
+AUTO_SURE = 80
+AUTO_LABELS = {"personal": PERSONAL, "team": TEAM}
 
 EVERYONE, NEW_PEOPLE, ADS_ONLY = "everyone", "new_people", "ads_only"
 AUDIENCES = (EVERYONE, NEW_PEOPLE, ADS_ONLY)
@@ -53,7 +60,7 @@ def allows(label: str, rules: list[dict]) -> bool:
     for r in rules or []:
         if same(r.get("label"), label):
             return bool(r.get("jane"))
-    return not same(label, CLIENTS)
+    return not any(same(label, x) for x in OFF_BY_DEFAULT)
 
 
 def clean_rules(raw: Any) -> list[dict]:
@@ -82,9 +89,14 @@ def reason_for(conv: dict, prefs: dict, known: set[str], handled: set[str]) -> O
     """{"code", "label", "text"} when Jane must stay out of this chat, else None.
     known: numbers saved on the phone or chatted with there. handled: chats a person has replied in."""
     rules = prefs.get("label_rules") or []
+    auto = (conv.get("auto_label") or {}).get("label")
     for tag in conv.get("tags") or []:
         if not allows(tag, rules):
-            return {"code": "personal" if locked(tag) else "label", "label": tag, "text": f"this chat is labelled {tag}"}
+            text = f"this chat is labelled {tag}"
+            if auto and same(auto, tag):
+                text = (f"Jane labelled this chat {tag} because it looked like a "
+                        f"{'private' if same(tag, PERSONAL) else 'team'} chat. Change the label if they're a customer")
+            return {"code": "personal" if locked(tag) else "label", "label": tag, "text": text, "auto": bool(auto and same(auto, tag))}
     audience = prefs.get("jane_replies_to") or EVERYONE
     # A public comment isn't a private chat, and "Hand back to Jane" is the owner choosing this one chat.
     if audience == EVERYONE or (conv.get("kind") or Kind.DM.value) != Kind.DM.value or conv.get("agent_resumed_at"):
@@ -134,6 +146,40 @@ def blocks(why: Optional[dict], order_update: bool = False) -> bool:
     """Must an automatic message be stopped? An update about an order the customer placed still goes
     to a client ("your order is on its way"), never to a chat labelled Personal."""
     return bool(why) and (not order_update or why["code"] == "personal")
+
+
+# ── Jane's own judgement ─────────────────────────────────────────────────────
+
+def auto_label_for(conv: Optional[dict], cls: dict) -> str:
+    """The label Jane should put on this chat herself (Personal or Team), or "".
+    Only when the message check is sure the person is family, a friend or a colleague rather than a
+    customer, and never where the owner or an ad has already said otherwise: a labelled chat, a chat
+    from an ad, a chat handed back to Jane, a known lead, a public comment, or one she labelled before."""
+    label = AUTO_LABELS.get(str(cls.get("relationship") or ""))
+    if not label or not conv:
+        return ""
+    try:
+        sure = int(cls.get("relationship_sure") or 0)
+    except (TypeError, ValueError):
+        sure = 0
+    if sure < AUTO_SURE:
+        return ""
+    if conv.get("auto_label") or conv.get("tags") or conv.get("source_ad_id") or conv.get("agent_resumed_at"):
+        return ""
+    if (conv.get("kind") or Kind.DM.value) != Kind.DM.value or conv.get("lead_stage"):
+        return ""
+    return label
+
+
+async def apply_auto_label(db, conv: dict, label: str, why: str = "") -> bool:
+    """Put Jane's label on the chat, once. False if something changed it meanwhile (someone labelled it)."""
+    res = await db[CONVERSATIONS].update_one(
+        {"_id": conv["_id"], "auto_label": {"$exists": False},
+         "$or": [{"tags": {"$exists": False}}, {"tags": None}, {"tags": {"$size": 0}}]},
+        {"$set": {"tags": [label], "auto_label": {"label": label, "by": AGENT_ACTOR, "why": str(why or "")[:300],
+                                                  "at": now()}},
+         "$unset": {"ai_suggestion": ""}})
+    return bool(res.modified_count)
 
 
 # ── People the business already knows ────────────────────────────────────────

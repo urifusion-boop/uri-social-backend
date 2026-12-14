@@ -165,3 +165,29 @@ async def ask_for_contacts(phone_number_id: str, token: str) -> dict:
             except Exception as e:
                 out[sync] = f"failed: {str(e)[:160]}"
     return out
+
+
+# ── Has the phone shared its contacts? ───────────────────────────────────────
+
+SYNCS = ("smb_app_state_sync", "history")
+_WAIT = 24 * 3600          # Meta sends the contacts within minutes; a day of nothing means it won't
+
+
+async def contacts_state(db, account: dict) -> dict:
+    """{"state", "known", "asked_at", "problem"} for a number kept in the WhatsApp Business app.
+    shared: Uri knows people from the phone. waiting: asked, nothing yet. missing: never asked (numbers
+    connected before 11 Dec 2026), Meta refused, or nothing came - the owner must reconnect once."""
+    from .labels import PEOPLE
+    sync = account.get("phone_sync") or {}
+    known = await db[PEOPLE].count_documents({"workspace_id": account.get("workspace_id"),
+                                              "$or": [{"saved": True}, {"chatted": True}]})
+    failed = [str(sync.get(k))[len("failed: "):] for k in SYNCS if str(sync.get(k) or "").startswith("failed")]
+    asked_at = sync.get("at")
+    if known:
+        state = "shared"
+    elif sync.get("asked") and not failed and asked_at and (now() - _aware(asked_at)).total_seconds() < _WAIT:
+        state = "waiting"
+    else:
+        state = "missing"
+    return {"state": state, "known": known, "asked_at": asked_at, "problem": failed[0] if failed else ""}
+
