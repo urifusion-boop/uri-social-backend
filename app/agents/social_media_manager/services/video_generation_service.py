@@ -12,7 +12,7 @@ from app.core.config import settings
 from app.database import get_db
 from app.services import fal_errors
 from app.utils.s3_upload import upload_bytes, upload_file_path
-from app.agents.social_media_manager.services import yarngpt_tts_service
+from app.agents.social_media_manager.services import video_job_recovery, yarngpt_tts_service
 from app.agents.social_media_manager.services.people_consistency import scene_has_people, with_face_stability
 
 # Model lineup matches the "URI_AI_Video_API_Model_Selection_Engineering_Brief"
@@ -420,6 +420,14 @@ _LATE_CLIP_MAX_SECONDS = 3600
 _LATE_CLIP_POLL_SECONDS = 15
 # Late-clip watchers live in this process; keep a reference so they are not garbage-collected mid-wait.
 _late_clip_tasks: set = set()
+# For a resumed job: the fal requests it already made, by (scene, model), in the order they were sent.
+_replay: Dict[str, Dict[tuple, List[dict]]] = {}
+
+
+def _next_replay(job_id: Optional[str], scene_num: Any, model: str) -> Optional[dict]:
+    """The request already sent for this scene on this model, if the job is being resumed."""
+    queue = _replay.get(job_id or "", {}).get((scene_num, model))
+    return queue.pop(0) if queue else None
 
 
 def _jobs_collection():
@@ -427,7 +435,7 @@ def _jobs_collection():
 
 
 async def get_job(job_id: str) -> Optional[Dict[str, Any]]:
-    doc = await _jobs_collection().find_one({"job_id": job_id}, {"_id": 0})
+    doc = await _jobs_collection().find_one({"job_id": job_id}, {"_id": 0, "resume": 0, "lease_until": 0})
     return doc
 
 
@@ -460,24 +468,78 @@ class VideoGenerationService:
         brand_images: List[str],
         outcome: str,
         avatar_voice: str = DEFAULT_AVATAR_VOICE,
+        done: Optional[dict] = None,
     ) -> None:
         """run_job, then close the books on the credits charged for it. The settlement runs however the job
         ends (it finished, some scenes failed, or it crashed), so credits for work that was not delivered
-        are always returned. A no-op for jobs that were not charged."""
+        are always returned. A no-op for jobs that were not charged.
+
+        A cancelled run (the server is shutting down) is not settled: it is resumed elsewhere."""
         from app.agents.social_media_manager.services import video_generation_billing as billing
 
+        video_job_recovery.acquire(job_id)
         try:
-            await VideoGenerationService.run_job(job_id, storyboard, brand_images, outcome, avatar_voice)
-        except Exception as e:
-            print(f"[VideoGenJob {job_id}] crashed: {type(e).__name__}: {e}", flush=True)
-            await _jobs_collection().update_one(
-                {"job_id": job_id}, {"$set": {"status": "failed", "error": f"{type(e).__name__}: {str(e)[:200]}"}}
-            )
-        finally:
+            try:
+                await VideoGenerationService.run_job(
+                    job_id, storyboard, brand_images, outcome, avatar_voice, **({"done": done} if done else {}))
+            except Exception as e:
+                print(f"[VideoGenJob {job_id}] crashed: {type(e).__name__}: {e}", flush=True)
+                await _jobs_collection().update_one(
+                    {"job_id": job_id},
+                    {"$set": {"status": "failed", "error": f"{type(e).__name__}: {str(e)[:200]}"}})
             try:
                 await billing.settle(job_id)
             except Exception as e:
                 print(f"[VideoGenJob {job_id}] billing settlement failed: {type(e).__name__}: {e}", flush=True)
+        finally:
+            video_job_recovery.release(job_id)
+
+    @staticmethod
+    async def resume_job(job: dict) -> None:
+        """Carry on a job whose server process went away. Scenes already recorded are kept; requests already
+        sent to fal are reconnected to by id, never sent again."""
+        job_id, inputs = job["job_id"], job["resume"]
+        if settings.FAL_API_KEY:
+            os.environ["FAL_KEY"] = settings.FAL_API_KEY
+        clips = job.get("clips") or []
+        requests: Dict[tuple, List[dict]] = {}
+        for entry in job.get("fal_requests") or []:
+            requests.setdefault((entry.get("scene_number"), entry.get("model")), []).append(entry)
+        _replay[job_id] = requests
+        video_job_recovery.acquire(job_id)
+        try:
+            for clip in clips:
+                if clip.get("pending"):
+                    await VideoGenerationService._resume_late_clip(job_id, clip)
+            if job.get("dispatch_done"):
+                await VideoGenerationService._complete_if_done(job_id)
+                return
+            await VideoGenerationService.run_job_and_settle(
+                job_id, inputs["storyboard"], [], inputs["outcome"],   # reference images are not used to render
+                inputs.get("avatar_voice") or DEFAULT_AVATAR_VOICE,
+                done={c.get("scene_number"): c for c in clips},
+            )
+        finally:
+            _replay.pop(job_id, None)
+            video_job_recovery.release(job_id)
+
+    @staticmethod
+    async def _resume_late_clip(job_id: str, clip: dict) -> None:
+        import fal_client
+
+        model, request_id = clip.get("routed_model"), clip.get("fal_request_id")
+        handle = await fal_client.AsyncClient().get_handle(model, request_id)
+        late = ClipStillRendering(f"{model} was still rendering", request_id, handle, model)
+        late.actual_seconds = clip.get("actual_seconds")
+        VideoGenerationService._start_watcher(job_id, clip.get("scene_number"), late)
+
+    @staticmethod
+    def _start_watcher(job_id: str, scene_num: Any, late: "ClipStillRendering") -> None:
+        video_job_recovery.acquire(job_id)
+        task = asyncio.create_task(VideoGenerationService._watch_late_clip(job_id, scene_num, late))
+        _late_clip_tasks.add(task)
+        task.add_done_callback(_late_clip_tasks.discard)
+        task.add_done_callback(lambda _: video_job_recovery.release(job_id))
 
     @staticmethod
     async def run_job(
@@ -486,6 +548,7 @@ class VideoGenerationService:
         brand_images: List[str],
         outcome: str,
         avatar_voice: str = DEFAULT_AVATAR_VOICE,
+        done: Optional[dict] = None,
     ) -> None:
         col = _jobs_collection()
         scenes = storyboard.get("scenes", [])
@@ -495,6 +558,15 @@ class VideoGenerationService:
                 and yarngpt_tts_service.speaker_for(avatar_voice) is None):
             avatar_voice = DEFAULT_AVATAR_VOICE
         await col.update_one({"job_id": job_id}, {"$set": {"status": "generating"}})
+        # What another process needs to carry on if this one goes away (video_job_recovery). Saved apart, so
+        # that a problem saving it can never stop the video being made.
+        try:
+            await col.update_one({"job_id": job_id}, {"$set": {
+                "lease_until": video_job_recovery.lease_from(),
+                "resume": {"storyboard": storyboard, "outcome": outcome, "avatar_voice": avatar_voice},
+            }})
+        except Exception as e:
+            print(f"[VideoGenJob {job_id}] could not save what is needed to resume it: {type(e).__name__}: {e}", flush=True)
 
         # Set once fal refuses a call because our balance is used up. Every later scene would be refused the same
         # way (and each refusal used to cost retries and a pointless fallback), so they are not attempted.
@@ -507,6 +579,12 @@ class VideoGenerationService:
             scene = {**scene, "previous_line": previous_line}
             previous_line = (scene.get("dialogue") or "").strip()
             scene_num = scene.get("scene_number", 0)
+            made = (done or {}).get(scene_num)
+            if made is not None:
+                # Recorded before the restart: delivered, still being watched, or failed for good.
+                delivered += bool(made.get("video_url"))
+                out_of_credit = out_of_credit or made.get("error_code") == fal_errors.ERROR_CODE
+                continue
             await col.update_one({"job_id": job_id}, {"$set": {"current_scene": scene_num}})
 
             base_fields = {
@@ -767,13 +845,12 @@ class VideoGenerationService:
             "pending": True,
             "pending_since": datetime.utcnow(),
             "fal_request_id": late.request_id,
+            "actual_seconds": late.actual_seconds,
             "latency_seconds": round(time.monotonic() - started, 2),
         }}})
         print(f"[VideoGenJob {job_id}] Scene {scene_num}: {late.model} is still rendering (request {late.request_id}); "
               f"moving on, it will be delivered and the user told when it finishes", flush=True)
-        task = asyncio.create_task(VideoGenerationService._watch_late_clip(job_id, scene_num, late))
-        _late_clip_tasks.add(task)
-        task.add_done_callback(_late_clip_tasks.discard)
+        VideoGenerationService._start_watcher(job_id, scene_num, late)
 
     @staticmethod
     async def _watch_late_clip(job_id: str, scene_num: Any, late: "ClipStillRendering") -> None:
@@ -929,16 +1006,28 @@ class VideoGenerationService:
         """
         import fal_client
 
-        # A failed SUBMIT sent nothing, so retrying it cannot double-bill.
-        handle = await _retry_transient(lambda: fal_client.submit_async(model, arguments=arguments), f"{model} submit")
+        replayed = _next_replay(job_id, scene_num, model)
+        if replayed and replayed.get("cancelled"):
+            # It never started and was cancelled free of charge: go straight on to what followed it.
+            err = TimeoutError(f"{model} did not start within {timeout_seconds}s")
+            err.request_id = replayed.get("request_id")
+            raise err
+        if replayed:
+            # Already sent (and billed) before a restart: reconnect to it.
+            handle = await _retry_transient(
+                lambda: fal_client.AsyncClient().get_handle(model, replayed["request_id"]), f"{model} reconnect")
+            print(f"[VideoGen] Scene {scene_num}: reconnected to {model} request {replayed['request_id']}", flush=True)
+        else:
+            # A failed SUBMIT sent nothing, so retrying it cannot double-bill.
+            handle = await _retry_transient(lambda: fal_client.submit_async(model, arguments=arguments), f"{model} submit")
         started = time.monotonic()
         poll_failures = 0
         request_id = getattr(handle, "request_id", None)
         last_state = None
         col = _jobs_collection() if job_id else None
         model_label = MODEL_REGISTRY.get(model, {}).get("label", model)
-        if col is not None and request_id:
-            # So a clip that finishes after we stopped waiting can still be traced and fetched from fal.
+        if col is not None and request_id and not replayed:
+            # Recorded so it can be reconnected to after a restart, and traced if it finishes late.
             await col.update_one({"job_id": job_id}, {"$push": {"fal_requests": {
                 "scene_number": scene_num, "model": model, "request_id": request_id,
             }}})
@@ -996,6 +1085,9 @@ class VideoGenerationService:
                 if state != "Queued":
                     raise ClipStillRendering(
                         f"{model} is still rendering after {timeout_seconds}s", request_id, handle, model)
+                if col is not None:
+                    await col.update_one({"job_id": job_id, "fal_requests.request_id": request_id},
+                                         {"$set": {"fal_requests.$.cancelled": True}})
                 try:
                     await handle.cancel()
                 except Exception as cancel_err:
