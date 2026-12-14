@@ -38,6 +38,12 @@ MAX_WHATSAPP_PER_DAY = 2
 INACTIVITY_THRESHOLD_DAYS = 3  # PRD 4.5
 
 
+def _plan_label(name: str) -> str:
+    """"Starter Plan" -> "Starter" (the email already says these are plans)."""
+    name = str(name).strip()
+    return name[:-5].strip() if name.lower().endswith(" plan") and len(name) > 5 else name
+
+
 class NotificationService:
     """
     Centralized notification system.
@@ -62,6 +68,42 @@ class NotificationService:
     @property
     def users_collection(self):
         return self.db["users"]
+
+    async def _current_plans(self) -> tuple[list[dict], Optional[dict]]:
+        """The plans an upgrade email lists, read from the plans customers actually buy
+        (subscription_tiers, the same source as the billing page), so a price change shows up in the
+        email without anyone editing it. Active plans only, cheapest first, one per tier_id; the
+        pay-per-credit Custom plan is returned separately. Falls back to SubscriptionService.PLANS
+        if the stored plans can't be read, so the email never goes out with no prices."""
+        plans: list[dict] = []
+        custom = None
+        try:
+            seen = set()
+            cursor = self.db["subscription_tiers"].find({"is_active": True}).sort("price_ngn_monthly", 1)
+            async for t in cursor:
+                tier_id = t.get("tier_id")
+                if not tier_id or tier_id in seen:
+                    continue
+                seen.add(tier_id)
+                price = t.get("price_ngn_monthly") or t.get("price_ngn")
+                credits = t.get("credits_monthly") or t.get("credits")
+                if not price or not credits:
+                    continue
+                if tier_id == "custom":
+                    custom = {"price_per_credit": int(t.get("price_per_credit") or price)}
+                    continue
+                plans.append({"name": _plan_label(t.get("name") or tier_id),
+                              "price": int(price), "credits": int(credits)})
+        except Exception as e:
+            print(f"⚠️ Could not read plans for email, using defaults: {e}")
+            plans, custom = [], None
+        if not plans:
+            from app.services.SubscriptionService import SubscriptionService
+            plans = [{"name": _plan_label(name), "price": int(price), "credits": int(credits)}
+                     for _, name, price, credits, _ in SubscriptionService.PLANS]
+            custom = custom or {"price_per_credit": int(SubscriptionService.CUSTOM_PRICE_PER_CREDIT)}
+        return [{**p, "price_text": f"₦{p['price']:,}"} for p in plans], (
+            {"price_text": f"₦{custom['price_per_credit']:,}"} if custom else None)
 
     # ==================== PRD 11: Rate Limiting ====================
 
@@ -773,6 +815,7 @@ class NotificationService:
         user_name = user.get("first_name") or user.get("email", "").split("@")[0]
 
         subject = "Your Free Trial Has Ended"
+        plans, custom_plan = await self._current_plans()
         success = await email_service.send_email(
             to_email=user["email"],
             subject=subject,
@@ -780,6 +823,8 @@ class NotificationService:
             template_vars={
                 "user_name": user_name,
                 "app_url": app_url,
+                "plans": plans,
+                "custom_plan": custom_plan,
                 "year": str(datetime.utcnow().year),
             },
         )
@@ -790,7 +835,7 @@ class NotificationService:
             channel="email",
             subject=subject,
             status="sent" if success else "failed",
-            metadata={},
+            metadata={"plans": [f"{p['name']} {p['price_text']}" for p in plans]},
             error="Email delivery failed" if not success else None,
         )
 

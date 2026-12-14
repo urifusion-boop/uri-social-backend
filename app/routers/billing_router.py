@@ -272,10 +272,7 @@ async def get_subscription_tiers():
     """
     Get all available subscription tiers
     PRD Section 5: Plan Structure
-    - Starter: ₦15,000 / 20 credits
-    - Growth: ₦25,000 / 35 credits
-    - Pro: ₦40,000 / 50 credits
-    - Agency: ₦80,000 / 100 credits
+    Plans and prices come from SubscriptionService.PLANS (synced into subscription_tiers).
     - Custom: credits at the Starter plan's rate
     """
     try:
