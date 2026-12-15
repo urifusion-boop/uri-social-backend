@@ -9,7 +9,7 @@ mongomock_motor = pytest.importorskip("mongomock_motor")
 
 from fastapi import HTTPException, UploadFile
 
-from app.core import seedream
+from app.core import image_twin, seedream
 from app.core.config import settings
 from app.image_lab import router as lab_router
 from app.image_lab import service
@@ -52,6 +52,8 @@ def fakes(monkeypatch):
     monkeypatch.setattr(service, "_run_seedream", sd)
     monkeypatch.setattr(service, "_upload", upload)
     monkeypatch.setattr(seedream, "resolve_key", key)
+    monkeypatch.setattr(image_twin, "read_switch", lambda: {"on": False, "until": None, "max": 0})
+    monkeypatch.setattr(image_twin, "pending_runs", lambda known: [])
     return calls
 
 
@@ -213,3 +215,109 @@ def test_unreadable_parameter_means_seedream_is_off(monkeypatch):
     monkeypatch.setattr(seedream, "_read_param", boom)
     assert run(seedream.resolve_key()) == ""
     seedream._KEY_CACHE.update(value="", at=0.0)
+
+
+
+# ── Twin mode: pictures made in the app are also made by Seedream, with the very same request ──
+
+class _Img:
+    def __init__(self, b64):
+        self.b64_json = b64
+
+
+class _Resp:
+    def __init__(self, b64="R1BU"):          # "GPT"
+        self.data = [_Img(b64)]
+        self.usage = {"input_tokens": 100, "output_tokens": 1000, "input_tokens_details": {"text_tokens": 100, "image_tokens": 0}}
+
+
+@pytest.fixture
+def twin_on(monkeypatch):
+    monkeypatch.setattr(image_twin, "_switch_on", lambda: True)
+    monkeypatch.setattr(image_twin, "_state", {"at": 0, "on": True, "max": 2, "until": None})
+    monkeypatch.setattr(image_twin, "_twinned", 0)
+
+
+def test_twin_takes_the_exact_request_the_app_sent(twin_on):
+    snap = image_twin.snapshot({"model": "m", "prompt": "Brand playbook prompt", "size": "1024x1024",
+                                "quality": "medium", "image": [("a.png", b"PRODUCT", "image/png"), io.BytesIO(b"LOGO")]},
+                               "edit")
+    assert snap["prompt"] == "Brand playbook prompt" and snap["size"] == "1024x1024"
+    assert snap["images"] == [b"PRODUCT", b"LOGO"] and snap["endpoint"] == "edit"
+
+
+def test_twin_skips_masked_edits_its_own_tests_and_when_off(twin_on, monkeypatch):
+    assert image_twin.snapshot({"prompt": "erase logo", "image": b"X", "mask": b"M"}, "edit") is None
+    token = image_twin.skip.set(True)
+    try:
+        assert image_twin.snapshot({"prompt": "p"}, "generate") is None
+    finally:
+        image_twin.skip.reset(token)
+    monkeypatch.setattr(image_twin, "_switch_on", lambda: False)
+    assert image_twin.snapshot({"prompt": "p"}, "generate") is None
+
+
+def test_twin_stops_at_its_limit(twin_on, monkeypatch):
+    started = []
+    monkeypatch.setattr(image_twin.threading, "Thread", lambda target, daemon: type("T", (), {"start": lambda self: started.append(1)})())
+    for _ in range(3):
+        image_twin.save({"prompt": "p", "size": "1024x1024", "images": [], "endpoint": "generate"}, _Resp(), 1.0)
+    assert len(started) == 2
+
+
+def test_twin_saves_both_pictures_as_one_run(monkeypatch):
+    put = {}
+    uploads = []
+
+    async def upload(data, folder):
+        uploads.append(data)
+        return f"https://bucket/{folder}/{len(uploads)}.png"
+
+    async def gen(prompt, images, size):
+        assert prompt == "Brand prompt" and images == [b"PRODUCT"] and size == "1024x1536"
+        return {"image": b"SD", "cost": 0.028, "seconds": 20.0}
+
+    class S3:
+        def put_object(self, Bucket, Key, Body, ContentType):
+            put[Key] = Body
+
+    import app.utils.s3_upload as s3u
+    monkeypatch.setattr(s3u, "upload_bytes", upload)
+    monkeypatch.setattr(seedream, "generate", gen)
+    monkeypatch.setattr(image_twin, "_s3", lambda: (S3(), "bucket"))
+    run(image_twin._twin({"prompt": "Brand prompt", "size": "1024x1536", "images": [b"PRODUCT"],
+                          "endpoint": "edit", "model": "sunburst", "quality": "medium"}, _Resp(), 12.3))
+    (key, body), = put.items()
+    import json
+    doc = json.loads(body)
+    assert key.startswith(image_twin.RUNS) and doc["source"] == "app" and doc["prompt"] == "Brand prompt"
+    assert uploads[0] == b"GPT" and b"SD" in uploads and b"PRODUCT" in uploads
+    assert doc["results"]["gpt"]["seconds"] == 12.3 and doc["results"]["seedream"]["cost"] == round(0.028 * 1.055, 4)
+
+
+def test_twin_runs_join_the_list_without_using_up_the_daily_tests(fakes, monkeypatch):
+    db = fresh_db()
+    twin_doc = {"id": "app-1", "at": "2026-12-15T10:00:00+00:00", "by": "app", "source": "app", "prompt": "p",
+                "size": "1024x1024", "engines": ["gpt", "seedream"], "references": [], "verdict": None,
+                "results": {"gpt": {"url": "u1", "cost": 0.04}, "seedream": {"url": "u2", "cost": 0.02}}}
+    monkeypatch.setattr(image_twin, "pending_runs", lambda known: [] if "app-1" in known else [dict(twin_doc)])
+    out = run(lab_router.overview(admin_user=ADMIN, db=db))
+    run(lab_router.overview(admin_user=ADMIN, db=db))
+    assert [r["id"] for r in out["runs"]] == ["app-1"]
+    assert run(db[service.COLLECTION].count_documents({})) == 1
+    assert out["status"]["used_today"] == 0 and out["status"]["tally"]["both_runs"] == 1
+
+
+def test_twin_switch_needs_seedream_and_a_known_length(fakes, monkeypatch):
+    written = []
+    monkeypatch.setattr(image_twin, "write_switch", lambda on, until, most, by: written.append((on, most, by)))
+    out = run(lab_router.twin(lab_router.TwinBody(minutes=30), admin_user=ADMIN))
+    assert written == [(True, service.TWIN_MAX, "admin@urisocial.com")] and "twin" in out
+    with pytest.raises(HTTPException):
+        run(lab_router.twin(lab_router.TwinBody(minutes=7), admin_user=ADMIN))
+
+    async def nokey():
+        return ""
+    monkeypatch.setattr(seedream, "resolve_key", nokey)
+    with pytest.raises(HTTPException):
+        run(lab_router.twin(lab_router.TwinBody(minutes=30), admin_user=ADMIN))
