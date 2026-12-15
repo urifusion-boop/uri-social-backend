@@ -408,7 +408,7 @@ def test_picture_step_is_followed_once_and_its_gpt_call_not_twinned_raw(monkeypa
     monkeypatch.setattr(image_twin.threading, "Thread", lambda target, daemon: raw.append(1))
     image_twin.wrap_platform_images()
     out = run(ICS._generate_platform_image("instagram", "c", "s", {"logo_url": "L"}))
-    assert out["status"] and raw == [] and len(started) == 1 and started[0][1] == {"logo_url": "L"}
+    assert out["status"] and raw == [] and len(started) == 1 and started[0][1] == {"logo_url": "L", "_twin_platform": "instagram"}
     image_twin.wrap_platform_images()  # a second install doesn't wrap twice
     run(ICS._generate_platform_image("instagram", "c", "s", brand_context={"logo_url": "M"}))
-    assert len(started) == 2 and started[1][1] == {"logo_url": "M"}
+    assert len(started) == 2 and started[1][1] == {"logo_url": "M", "_twin_platform": "instagram"}
