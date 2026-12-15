@@ -3,6 +3,7 @@ from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import asyncio
+import contextvars
 import os
 from typing import Dict, List, Any, Optional
 from datetime import datetime
@@ -3665,6 +3666,8 @@ Answer with exactly one word: "yes" or "no"."""
                     _gpt2_resp = await asyncio.wait_for(
                         loop.run_in_executor(
                             None,
+                            # copy_context: the admin Image test (app/core/image_twin.py) follows this call
+                            contextvars.copy_context().run,
                             lambda: ImageContentService._gpt2_call(
                                 _oai_client.images.edit, _gpt2_size, _gpt2_bucket,
                                 model=ai_models.IMAGE_EDIT,
@@ -3692,6 +3695,8 @@ Answer with exactly one word: "yes" or "no"."""
                     _gpt2_resp = await asyncio.wait_for(
                         loop.run_in_executor(
                             None,
+                            # copy_context: the admin Image test (app/core/image_twin.py) follows this call
+                            contextvars.copy_context().run,
                             lambda: ImageContentService._gpt2_call(
                                 _oai_client.images.generate, _gpt2_size, _gpt2_bucket,
                                 model=ai_models.IMAGE_GENERATE,
