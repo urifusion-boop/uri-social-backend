@@ -243,3 +243,19 @@ def test_every_published_post_is_listed_so_a_platform_can_be_opened_and_checked(
     assert [p["draft_id"] for p in data["posts"]] == ["none", "old-fb", "read"]
     # the per-platform "N published" matches the list
     assert data["by_platform"]["instagram"]["published"] == len([p for p in data["posts"] if p["platform"] == "instagram"])
+
+
+def test_each_listed_post_says_which_account_row_it_is_counted_in():
+    async def scenario():
+        db = fresh_db()
+        await db["content_drafts"].insert_many([draft("read"), draft("none", ago=timedelta(hours=2))])
+        await db["content_analytics"].insert_one(stats("read", likes=4, impressions=50))
+        return await performance(db)
+
+    data = run(scenario())
+    posts = {p["draft_id"]: p for p in data["posts"]}
+    row = data["by_account"][0]
+    assert posts["read"]["account_key"] == f"{row['platform']}:{row['account_id']}"
+    assert row["posts"] == 1
+    # a post nobody could read has no account to be counted under
+    assert posts["none"].get("account_key") is None
