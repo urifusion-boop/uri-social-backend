@@ -54,7 +54,7 @@ class TestV2GuideReturnsLogoPlacement:
         # _overlay_logo(return_geometry=True) returns (b64, geometry).
         fake_geometry = {"x": 820, "y": 15, "width": 200, "height": 200}
 
-        def fake_overlay_logo(b64, logo_url, position, logo_size, return_geometry=False):
+        def fake_overlay_logo(b64, logo_url, position, logo_size, return_geometry=False, platform=None):
             assert return_geometry is True and position == "top_right"
             return "ZmFrZQ==", fake_geometry
 
