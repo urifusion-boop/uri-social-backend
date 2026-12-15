@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel
 
+from app.core import seedream
 from app.database import get_db
 from app.image_lab import service
 from app.routers.admin_router import verify_admin
@@ -19,6 +20,10 @@ def _who(admin_user: dict) -> str:
 @router.get("")
 async def overview(admin_user: dict = Depends(verify_admin), db: AsyncIOMotorDatabase = Depends(get_db)):
     """Is Seedream set up, today's runs against the limit, the tally, and the recent tests."""
+    try:
+        await service.import_twin_runs(db)
+    except Exception as e:      # the page still works without the app's twinned pictures
+        print(f"[image-lab] twin import failed: {type(e).__name__}: {str(e)[:160]}", flush=True)
     return {"status": await service.status(db), "runs": await service.recent(db, 20)}
 
 
@@ -64,3 +69,18 @@ async def judge(run_id: str, body: VerdictBody, admin_user: dict = Depends(verif
     if run is None:
         raise HTTPException(status_code=404, detail="Test not found.")
     return {"run": run, "tally": await service.tally(db)}
+
+
+class TwinBody(BaseModel):
+    minutes: int = 30  # 15, 30, 60 or 120; 0 turns it off
+
+
+@router.post("/twin")
+async def twin(body: TwinBody, admin_user: dict = Depends(verify_admin)):
+    """Turn twin mode on or off: pictures made anywhere in the app on this server are also made by Seedream."""
+    if body.minutes and not await seedream.resolve_key():
+        raise HTTPException(status_code=400, detail="Seedream isn't set up on this server yet (no OpenRouter key).")
+    try:
+        return {"twin": service.set_twin(body.minutes, _who(admin_user))}
+    except service.LabError as e:
+        raise HTTPException(status_code=400, detail=str(e))
