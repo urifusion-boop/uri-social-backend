@@ -429,6 +429,8 @@ from app.agents.inbox.voice_router import router as inbox_voice_router
 app.include_router(inbox_router)
 app.include_router(model_watch_router)
 app.include_router(image_lab_router)
+from app.core import image_twin as _image_twin  # noqa: E402
+_image_twin.wrap_platform_images()  # Image test: compare finished pictures (only acts while its switch is on)
 app.include_router(inbox_voice_router)
 from app.agents.inbox.onebox_router import router as inbox_onebox_router
 app.include_router(inbox_onebox_router)
