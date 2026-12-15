@@ -321,3 +321,85 @@ def test_twin_switch_needs_seedream_and_a_known_length(fakes, monkeypatch):
     monkeypatch.setattr(seedream, "resolve_key", nokey)
     with pytest.raises(HTTPException):
         run(lab_router.twin(lab_router.TwinBody(minutes=30), admin_user=ADMIN))
+
+
+# ── Finished look: GPT's final picture (logo on) against Seedream's, given the same logo the same way ──
+
+def _png(w, h, colour=(200, 30, 90)):
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), colour).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_seedream_gets_gpts_size_and_the_apps_own_logo_step(monkeypatch):
+    from app.agents.social_media_manager.services.image_content_service import ImageContentService as ICS
+    seen = {}
+
+    def overlay(b64, logo_url, position, logo_size, return_geometry=False):
+        seen.update(logo=logo_url, position=position, size=logo_size)
+        return b64, {"x": 1, "y": 1, "width": 10, "height": 10}
+
+    monkeypatch.setattr(ICS, "_overlay_logo", staticmethod(overlay))
+    out, logo = image_twin.finish_like_gpt(_png(1024, 1024), 1080, 1350, "https://logo.png", "top_left", "medium")
+    assert logo and seen == {"logo": "https://logo.png", "position": "top_left", "size": "medium"}
+    assert image_twin._dims(out) == (1080, 1350)
+    out, logo = image_twin.finish_like_gpt(_png(1024, 1536), 1024, 1536, "", "bottom_right", "small")
+    assert not logo and image_twin._dims(out) == (1024, 1536)
+
+
+def test_finished_run_compares_the_final_pictures(monkeypatch):
+    import base64
+    import json
+    from app.agents.social_media_manager.services.image_content_service import ImageContentService as ICS
+    final = _png(1080, 1350, (10, 10, 10))
+    written, uploads = [], []
+
+    async def upload(data, folder):
+        uploads.append(data)
+        return f"https://bucket/{folder}/{len(uploads)}.png"
+
+    async def gen(prompt, images, size):
+        assert prompt == "Playbook prompt" and images == [b"PRODUCT"]
+        return {"image": _png(1024, 1536), "cost": 0.028, "seconds": 20.0}
+
+    monkeypatch.setattr(ICS, "_overlay_logo", staticmethod(lambda b64, *a, **k: (b64, {"x": 0, "y": 0, "width": 5, "height": 5})))
+    import app.utils.s3_upload as s3u
+    monkeypatch.setattr(s3u, "upload_bytes", upload)
+    monkeypatch.setattr(seedream, "generate", gen)
+    monkeypatch.setattr(image_twin, "_write_run", written.append)
+    result = {"status": True, "responseData": {
+        "image_url": "data:image/png;base64," + base64.b64encode(final).decode(),
+        "logo_placement": {"x": 0, "y": 0, "width": 5, "height": 5, "position": "top_right", "logo_size": "large"}}}
+    snap = {"prompt": "Playbook prompt", "size": "1024x1536", "images": [b"PRODUCT"], "endpoint": "edit",
+            "model": "sunburst", "quality": "medium"}
+    run(image_twin._finished((snap, _Resp(), 15.0), result, {"logo_url": "https://logo.png"}))
+    (doc,) = written
+    assert doc["stage"] == "finished" and uploads[0] == final
+    assert doc["results"]["gpt"]["logo"] and doc["results"]["seedream"]["logo"]
+    assert doc["logo"] == {"url": "https://logo.png", "position": "top_right", "size": "large"}
+    assert image_twin._dims(uploads[1]) == (1080, 1350)
+    json.dumps(doc)
+
+
+def test_picture_step_is_followed_once_and_its_gpt_call_not_twinned_raw(monkeypatch):
+    from app.agents.social_media_manager.services.image_content_service import ImageContentService as ICS
+    started, raw = [], []
+
+    async def fake_platform(platform, content, seed_content, brand_context=None, **kw):
+        # what the GPT wrapper does inside the real step
+        image_twin.save({"prompt": "p", "size": "1024x1536", "images": [], "endpoint": "generate"}, _Resp(), 3.0)
+        return {"status": True, "responseData": {"image_url": "x"}}
+
+    monkeypatch.setattr(ICS, "_generate_platform_image", staticmethod(fake_platform))
+    monkeypatch.setattr(image_twin, "_switch_on", lambda: True)
+    monkeypatch.setattr(image_twin, "_state", {"at": 0, "on": True, "max": 5, "until": None})
+    monkeypatch.setattr(image_twin, "_twinned", 0)
+    monkeypatch.setattr(image_twin, "_start_finished", lambda call, result, brand: started.append((call, brand)))
+    monkeypatch.setattr(image_twin.threading, "Thread", lambda target, daemon: raw.append(1))
+    image_twin.wrap_platform_images()
+    out = run(ICS._generate_platform_image("instagram", "c", "s", {"logo_url": "L"}))
+    assert out["status"] and raw == [] and len(started) == 1 and started[0][1] == {"logo_url": "L"}
+    image_twin.wrap_platform_images()  # a second install doesn't wrap twice
+    run(ICS._generate_platform_image("instagram", "c", "s", brand_context={"logo_url": "M"}))
+    assert len(started) == 2 and started[1][1] == {"logo_url": "M"}
