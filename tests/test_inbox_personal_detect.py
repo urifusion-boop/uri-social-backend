@@ -1,4 +1,4 @@
-"""Jane spots personal and team chats herself, labels them once, and stays out; the owner can undo it.
+"""Jane spots personal and team chats and SUGGESTS the label, holding her reply; the owner decides.
 Plus: has the phone shared its contacts, and asking for them again. Fake AI only (no OpenAI credit)."""
 import pytest
 
@@ -42,39 +42,85 @@ def test_who_is_writing_is_cleaned(said, text, intent, want):
     assert (cls["relationship"], cls["relationship_sure"]) == want
 
 
-def test_when_jane_may_label_a_chat_herself():
+def test_when_jane_may_suggest_a_label():
     cls = {"relationship": "personal", "relationship_sure": 90}
     base = {"_id": 1, "kind": "dm", "tags": []}
-    assert labels.auto_label_for(base, cls) == labels.PERSONAL
-    assert labels.auto_label_for(base, {"relationship": "team", "relationship_sure": 85}) == labels.TEAM
-    assert labels.auto_label_for(base, {"relationship": "personal", "relationship_sure": 79}) == ""
-    assert labels.auto_label_for(base, {"relationship": "customer", "relationship_sure": 99}) == ""
+    assert labels.suggestion_for(base, cls) == labels.PERSONAL
+    assert labels.suggestion_for(base, {"relationship": "team", "relationship_sure": 85}) == labels.TEAM
+    assert labels.suggestion_for(base, {"relationship": "personal", "relationship_sure": 79}) == ""
+    assert labels.suggestion_for(base, {"relationship": "customer", "relationship_sure": 99}) == ""
+    # A chat Uri marked as a possible buyer can still be a colleague (Patience, 15 Dec): no longer a blocker.
+    assert labels.suggestion_for({**base, "lead_stage": "new"}, cls) == labels.PERSONAL
     for blocker in ({"tags": ["VIP"]}, {"source_ad_id": "ad1"}, {"agent_resumed_at": now()}, {"kind": "comment"},
-                    {"lead_stage": "new"}, {"auto_label": {"label": "Personal"}}):
-        assert labels.auto_label_for({**base, **blocker}, cls) == "", blocker
+                    {"label_suggestion_dismissed": True}):
+        assert labels.suggestion_for({**base, **blocker}, cls) == "", blocker
+
+
+def _answer(w, conv, accept):
+    return run(inbox_router.answer_label_suggestion(str(conv["_id"]), inbox_router.LabelAnswer(accept=accept),
+                                                    db=w.db, brand_ctx=CTX))
+
+
+def _conv(w, conv):
+    return run(w.db[CONVERSATIONS].find_one({"_id": conv["_id"]}))
 
 
 # ── End to end ───────────────────────────────────────────────────────────────
 
-def test_a_friend_is_labelled_personal_and_gets_nothing(w):
+def test_jane_only_suggests_personal_and_holds_her_reply(w):
     _says(w, "personal")
     out, conv = w.message(GLORIA, "Are you coming to mum's for lunch on Sunday?")
-    assert out["status"] == "left_to_people" and out["code"] == "personal"
-    assert w.sent == [] and w.alerts == [] and not conv.get("needs_human")
-    assert conv["tags"] == [labels.PERSONAL] and conv["auto_label"]["label"] == labels.PERSONAL
-    assert "ai_suggestion" not in conv                       # no customer reply left waiting in the box
-    why = run(labels.quiet(w.db, WS, conv))
-    assert why["auto"] and "Jane labelled this chat Personal" in why["text"]
+    assert w.sent == []                                         # nothing to the friend, not even a holding line
+    assert not conv.get("tags") and "auto_label" not in conv    # Jane never labels a chat herself
+    assert conv["label_suggestion"]["label"] == labels.PERSONAL
+    assert conv.get("ai_suggestion")                            # her draft waits for the owner
+    assert "Jane thinks this is a private chat" in conv["handoff_reason"]
+    view = inbox_router._agent_view(conv)
+    assert view["label_suggestion"]["label"] == labels.PERSONAL
+
+
+def test_later_messages_stay_held_until_the_owner_answers(w):
+    _says(w, "personal")
+    w.message(GLORIA, "Are you coming to mum's for lunch on Sunday?")
+    _says(w, "unsure", sure=0)
+    out, conv = w.message(GLORIA, "ok")
+    assert w.sent == [] and conv["label_suggestion"]["label"] == labels.PERSONAL
+
+
+def test_yes_labels_the_chat_and_jane_stays_out(w):
+    _says(w, "personal")
+    _, conv = w.message(GLORIA, "Are you coming to mum's for lunch on Sunday?")
+    assert _answer(w, conv, True)["tags"] == [labels.PERSONAL]
+    conv = _conv(w, conv)
+    assert "label_suggestion" not in conv and conv["needs_human"] is False
+    assert conv["label_suggestion_answer"]["accepted"] is True
     w.asked.clear()
     out, _ = w.message(GLORIA, "ok see you")
-    assert out["status"] == "left_to_people" and not w.asked   # later messages aren't even read by the AI
+    assert out["status"] == "left_to_people" and w.sent == [] and not w.asked
 
 
-def test_a_colleague_is_labelled_team_and_the_owner_is_told(w):
+def test_no_means_a_customer_and_jane_never_asks_again(w):
+    _says(w, "personal")
+    _, conv = w.message(GLORIA, "Are you coming to mum's for lunch on Sunday?")
+    assert _answer(w, conv, False)["tags"] == []
+    conv = _conv(w, conv)
+    assert conv["label_suggestion_dismissed"] is True and "label_suggestion" not in conv
+    assert conv.get("ai_suggestion") and "send it" in conv["handoff_reason"]   # her draft is there to send
+    out, conv = w.message(GLORIA, "Also, my sister wants to see your price list")
+    assert out["status"] == "auto_sent" and not conv.get("tags") and len(w.sent) == 1
+
+
+def test_a_colleague_gets_a_team_suggestion(w):
     _says(w, "team", intent="other")
-    out, conv = w.message(GLORIA, "Good morning ma, kindly review the Vchain video content")
-    assert out["status"] == "left_to_people" and conv["tags"] == [labels.TEAM] and w.sent == []
-    assert conv["needs_human"] is True and len(w.alerts) == 1      # work for the owner: they hear about it
+    _, conv = w.message(GLORIA, "Good morning ma, kindly add Anythingsolar to the Uri Excel sheet")
+    assert w.sent == [] and conv["label_suggestion"]["label"] == labels.TEAM and not conv.get("tags")
+
+
+def test_nothing_to_answer_is_a_404(w):
+    from fastapi import HTTPException
+    _, conv = w.message(STRANGER, "hello")
+    with pytest.raises(HTTPException):
+        _answer(w, conv, True)
 
 
 def test_jane_can_be_turned_on_for_team_chats(w):
@@ -83,39 +129,30 @@ def test_jane_can_be_turned_on_for_team_chats(w):
     assert not labels.allows(labels.TEAM, [])                       # off unless turned on
 
 
-def test_taking_janes_label_off_gives_the_chat_back_for_good(w):
-    _says(w, "personal")
-    _, conv = w.message(GLORIA, "Are you coming to mum's for lunch on Sunday?")
-    w.tag(conv)                                                     # the owner: "they're a customer"
-    out, conv = w.message(GLORIA, "Also, my sister wants to see your price list")
-    assert out["status"] == "auto_sent" and conv["tags"] == []      # never labelled again
-    assert len(w.sent) == 1
-
-
 def test_not_sure_means_jane_answers_as_before(w):
     _says(w, "personal", sure=60)
     out, conv = w.message(STRANGER, "hello, who is this?")
-    assert out["status"] == "auto_sent" and not conv.get("tags") and "auto_label" not in conv
+    assert out["status"] == "auto_sent" and not conv.get("tags") and not conv.get("label_suggestion")
 
 
-def test_a_customer_is_never_labelled(w):
+def test_a_customer_gets_no_suggestion(w):
     _says(w, "customer", intent="purchase")
     out, conv = w.message(STRANGER, "I want the starter plan")
-    assert out["status"] == "auto_sent" and not conv.get("tags")
+    assert out["status"] == "auto_sent" and not conv.get("label_suggestion")
 
 
-def test_an_owner_label_is_never_replaced(w):
+def test_an_owner_label_is_never_second_guessed(w):
     _, conv = w.message(GLORIA)
     w.tag(conv, "VIP")
     _says(w, "personal")
     _, conv = w.message(GLORIA, "Are you coming to mum's on Sunday?")
-    assert conv["tags"] == ["VIP"] and "auto_label" not in conv
+    assert conv["tags"] == ["VIP"] and not conv.get("label_suggestion")
 
 
-def test_a_chat_from_an_ad_is_never_labelled(w):
+def test_a_chat_from_an_ad_gets_no_suggestion(w):
     _says(w, "personal")
     out, conv = w.message(STRANGER, "my mum told me about you", ad="ad_7")
-    assert labels.PERSONAL not in (conv.get("tags") or []) and out["status"] == "auto_sent"
+    assert not conv.get("label_suggestion") and out["status"] == "auto_sent"
 
 
 def test_team_is_offered_as_a_label(w):
