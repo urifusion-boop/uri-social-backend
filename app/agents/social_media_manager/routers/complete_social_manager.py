@@ -543,6 +543,7 @@ class ExpandVideoPromptRequest(BaseModel):
     idea: str
     platform: str = ""
     duration_seconds: Optional[int] = None
+    reference_images: Optional[List[str]] = None  # the attached photos (data URLs): read so the brief describes the product
 
 
 @router.post("/expand-video-prompt")
@@ -564,6 +565,7 @@ async def expand_video_prompt(
     brand_context = BrandProfileService.to_brand_context(profile_data)
     result = await prompt_expander.expand_video(
         idea[:5000], brand_context, request.platform, request.duration_seconds,
+        photos=request.reference_images or None,
     )
     if not result:
         raise HTTPException(status_code=502, detail="Jane couldn't expand that right now — try again in a moment.")
