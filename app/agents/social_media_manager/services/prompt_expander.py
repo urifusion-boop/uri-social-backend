@@ -26,6 +26,7 @@ occasion and the product.
 from __future__ import annotations
 from app.core import ai_models
 
+import asyncio
 import re
 from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
@@ -104,6 +105,10 @@ excellent video director would hand to a crew. Fill every field below; the app l
   hair (style, length, colour), facial hair, build, and ONE fixed outfit with its colours, fitting the brand's market.
   Every scene is drawn separately, so a person described once here must look identical in every scene: never
   change their outfit or look between scenes. Empty if no one is on screen.
+- product: ONLY when ATTACHED PHOTOS notes are given below. ONE fixed description of the product (or item) the
+  photos show, copied from those notes and never invented: its name and the exact words on its label, its shape and
+  material, the colour of each part (body, cap or lid, label), any size marking. Every scene is drawn separately,
+  so this must stay identical in every scene. Empty when there are no photo notes or the photos show only people.
 - setting: where and when (one place, or a clear progression), time of day, key props, how it is lit. Realistic and
   culturally accurate for the brand's market. Packaging, uniforms, signs and screens are plain and unbranded, except
   the brand's own name.
@@ -148,6 +153,9 @@ Hard rules:
 - Vague ideas ("tips video", "engagement video"): choose ONE specific, useful angle from the customers' pain points,
   desires or common questions, and name it concretely.
 - Occasions: culturally accurate and respectful; never state a date unless the owner gave it.
+- When photo notes are given, the product in every scene is that product exactly as the notes describe it: call it
+  "the same bottle / box / jar" after the first mention, and never change its shape, colours or label wording. Show it
+  whole in frame, not cropped, and give each scene a different setting or angle without redesigning it.
 - Plain text only: no markdown, no headings, no bullet symbols inside the fields.
 - Don't write the final script, write the brief for it."""
 
@@ -286,6 +294,9 @@ class _ExpandedVideo(BaseModel):
     concept: str = Field(description="ONE sentence: the core story and the opening picture.")
     style: str = Field(default="", description="The slug of the ONE video style that fits the idea.")
     people: list[str] = Field(default_factory=list, description="One fixed description per person on screen (max 2).")
+    product: str = Field(default="", description="ONE fixed description of the product in the owner's photos, copied from "
+                         "the photo notes: name and label words, shape and material, colour of each part, size marking. "
+                         "Empty when no photos are described.")
     setting: str = Field(default="", description="Where, when, key props, how it is lit.")
     look: str = Field(default="", description="Framing, gentle movement, and where brand colours go.")
     scenes: list[_VideoScene] = Field(default_factory=list, description="Exactly the number of scenes asked for.")
@@ -295,7 +306,11 @@ class _ExpandedVideo(BaseModel):
     used: list[str] = Field(default_factory=list, description="Which brand facts shaped it, 2-4 words each.")
 
 
-VIDEO_PROMPT_VERSION = "video-prompt-expander-v5"
+VIDEO_PROMPT_VERSION = "video-prompt-expander-v6"
+# Said after the product description in the brief. Every frame is drawn from the owner's real photo; this keeps the writer
+# and the picture model from redrawing, renaming or cropping the product between scenes.
+PRODUCT_LOCK = ("Shown exactly like the attached photo in every scene: the same shape, colours and label wording, "
+                "the whole product in frame.")
 VIDEO_MAX_CHARS = 1900            # the brief box holds 2000
 SECONDS_PER_SCENE = 5             # the pipeline cuts a script into scenes of about this length
 CAPTION_MAX_WORDS = 8
@@ -384,6 +399,9 @@ def compose_video(parsed: Any, duration_seconds: Optional[int] = None) -> str:
     if concept:
         concept = concept[:1].upper() + concept[1:]
     people = [_sentence(p) for p in (getattr(parsed, "people", None) or []) if _line(p)][:2]
+    product = _sentence(getattr(parsed, "product", ""))
+    if product:
+        product += " " + PRODUCT_LOCK
     style_name = (VIDEO_STYLES.get(_line(getattr(parsed, "style", "")).lower()) or ("",))[0]   # an unknown slug is dropped
 
     def build(drop: tuple = (), action_max: Optional[int] = None) -> str:
@@ -392,6 +410,8 @@ def compose_video(parsed: Any, duration_seconds: Optional[int] = None) -> str:
             lines.append(f"CONCEPT: {concept}")
         if style_name:
             lines.append(f"STYLE: {style_name}.")
+        if product:   # never dropped to make room: it is what keeps the real product the same in every scene
+            lines.append(f"PRODUCT: {product}")
         for i, person in enumerate(people):
             lines.append(f"PERSON {i + 1}: {person}" if len(people) > 1 else f"PERSON: {person}")
         for key, label in (("setting", "SETTING"), ("look", "LOOK")):
@@ -447,8 +467,51 @@ def video_brand_facts(bc: dict) -> dict:
     return facts
 
 
+MAX_PHOTOS = 3                      # photos read for the brief (the video pipeline itself uses the same few)
+MAX_PHOTO_CHARS = 12_000_000        # a data URL longer than this is skipped, not sent to the reader
+PHOTO_NOTES_PROMPT = (
+    "This is one of the owner's own photos, to be used in a video. Write ONE plain-text paragraph of at most 90 words "
+    "naming what has to look the same every time it appears on screen: what the item is; its brand or product name and "
+    "the words printed on it, copied exactly as written; its shape and material; the colour of each part (body, cap or "
+    "lid, label); any size or quantity marking; anything distinctive (ridges, handle, window). Describe only what you "
+    "can actually see. If the photo shows a person, write only: A person (the owner's own photo). Do not describe their "
+    "face. If it shows a place, describe its layout and colours instead.")
+
+
+async def describe_photos(images: Optional[list]) -> list[str]:
+    """One short note per photo (at most MAX_PHOTOS) of how the product in it looks, so the brief can pin the product
+    down in words. A photo that cannot be read is skipped; [] when none can, and the brief is then written without them."""
+    usable = [i for i in (images or []) if isinstance(i, str) and i.startswith(("data:image/", "http"))
+              and len(i) <= MAX_PHOTO_CHARS][:MAX_PHOTOS]
+    if not usable:
+        return []
+    from .product_references import vision_models
+    from app.services.AIService import client
+
+    reader, _checker, effort = vision_models()
+    loop = asyncio.get_running_loop()
+
+    async def one(image: str) -> str:
+        try:
+            resp = await loop.run_in_executor(None, lambda: client.chat.completions.create(
+                model=reader,
+                messages=[{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": image, "detail": "high"}},
+                    {"type": "text", "text": PHOTO_NOTES_PROMPT},
+                ]}],
+                reasoning_effort=effort,
+                max_completion_tokens=2000,
+            ))
+            return _line(resp.choices[0].message.content or "")[:700]
+        except Exception as e:
+            print(f"[PromptExpander] a photo could not be described and was skipped: {e}")
+            return ""
+
+    return [note for note in await asyncio.gather(*[one(i) for i in usable]) if note]
+
+
 def build_video_messages(idea: str, bc: dict, platform: str, duration_seconds: Optional[int],
-                         today: datetime) -> list[dict]:
+                         today: datetime, photo_notes: Optional[list] = None) -> list[dict]:
     facts = video_brand_facts(bc)
     facts_text = "\n".join(f"- {k}: {', '.join(v) if isinstance(v, list) else v}" for k, v in facts.items())
     total = scene_count(duration_seconds)
@@ -456,20 +519,24 @@ def build_video_messages(idea: str, bc: dict, platform: str, duration_seconds: O
              f"Target length: about {duration_seconds or 15} seconds",
              f"Scenes: EXACTLY {total} (one per {SECONDS_PER_SCENE} seconds)",
              f"Today: {today.strftime('%A %d %B %Y')}"]
+    photos = ("\n\nATTACHED PHOTOS (how the owner's real product looks; the video is drawn from these photos)\n"
+              + "\n".join(f"- Photo {i + 1}: {n}" for i, n in enumerate(photo_notes))) if photo_notes else ""
     return [
         {"role": "system", "content": VIDEO_SYSTEM},
         {"role": "user", "content": f"BRAND FACTS\n{facts_text or '- (the Playbook is mostly empty)'}\n\n"
-                                    f"VIDEO SETTINGS\n" + "\n".join(lines) +
+                                    f"VIDEO SETTINGS\n" + "\n".join(lines) + photos +
                                     f"\n\nOWNER'S IDEA\n{idea.strip()}\n\nWrite the brief."},
     ]
 
 
-async def expand_video(idea: str, bc: dict, platform: str = "", duration_seconds: Optional[int] = None) -> Optional[dict]:
+async def expand_video(idea: str, bc: dict, platform: str = "", duration_seconds: Optional[int] = None,
+                       photos: Optional[list] = None) -> Optional[dict]:
     """The "Describe it" video flow's brief box: a short video idea in, a structured production brief out (see
     compose_video for the layout). {"expanded_prompt", "used", "prompt_version"} or None if the AI call failed."""
     today = datetime.now(timezone(timedelta(hours=1)))  # Lagos time
+    notes = await describe_photos(photos) if photos else []
     req = AIService.build_ai_model(model=MODEL, temperature=0.6,
-                                   messages=build_video_messages(idea, bc, platform, duration_seconds, today))
+                                   messages=build_video_messages(idea, bc, platform, duration_seconds, today, notes))
     try:
         completion = await AIService.structured_chat_completion(req, response_model=_ExpandedVideo)
         if isinstance(completion, dict) and "error" in completion:
@@ -481,5 +548,7 @@ async def expand_video(idea: str, bc: dict, platform: str = "", duration_seconds
         return None
     if not parsed or not (parsed.concept.strip() or parsed.scenes):
         return None
+    if not notes:
+        parsed.product = ""   # nothing was read from a photo, so nothing may be claimed about one
     return {"expanded_prompt": compose_video(parsed, duration_seconds), "used": parsed.used[:6],
             "prompt_version": VIDEO_PROMPT_VERSION}
