@@ -4790,7 +4790,7 @@ async def get_performance(
         async def _list_instagram(client, conn):
             return await _da.graph_listing(
                 client, f"{_graph_base}/{conn.get('ig_user_id')}/media",
-                {"fields": "id,timestamp,like_count,comments_count,media_type,media_product_type",
+                {"fields": "id,timestamp,like_count,comments_count,media_type,media_product_type,media_url,thumbnail_url,permalink",
                  "limit": 100, "access_token": conn.get("page_access_token")},
                 "timestamp", range_start - 3600,
             )
@@ -4816,7 +4816,9 @@ async def get_performance(
                 "platform": "instagram",
                 "content_preview": (draft.get("content") or "")[:120],
                 "published_at": draft.get("published_date", ""),
-                "image_url": draft.get("image_url"),
+                # the picture saved with the draft, else the one Instagram itself shows for the post
+                "image_url": draft.get("image_url") or media.get("thumbnail_url") or media.get("media_url"),
+                "post_url": media.get("permalink"),
                 "likes": likes,
                 "comments": comments,
                 "shares": ins["shares"],
@@ -4859,7 +4861,7 @@ async def get_performance(
                 async with _httpx.AsyncClient(timeout=20) as _c:
                     media_resp = await _c.get(
                         f"{_graph_base}/{media_id}",
-                        params={"fields": "like_count,comments_count,timestamp,media_type,media_product_type", "access_token": token},
+                        params={"fields": "like_count,comments_count,timestamp,media_type,media_product_type,media_url,thumbnail_url,permalink", "access_token": token},
                     )
                     media_data = media_resp.json()
                     if "error" in media_data:
@@ -4887,7 +4889,8 @@ async def get_performance(
                     "platform": "instagram",
                     "content_preview": (draft.get("content") or "")[:120],
                     "published_at": draft.get("published_date", ""),
-                    "image_url": draft.get("image_url"),
+                    "image_url": draft.get("image_url") or media_data.get("thumbnail_url") or media_data.get("media_url"),
+                    "post_url": media_data.get("permalink"),
                     "likes": likes,
                     "comments": comments,
                     "shares": shares,
