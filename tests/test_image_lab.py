@@ -332,7 +332,7 @@ def _png(w, h, colour=(200, 30, 90)):
     return buf.getvalue()
 
 
-def test_seedream_gets_gpts_size_and_the_apps_own_logo_step(monkeypatch):
+def test_seedream_keeps_its_whole_picture_and_gets_the_apps_own_logo_step(monkeypatch):
     from app.agents.social_media_manager.services.image_content_service import ImageContentService as ICS
     seen = {}
 
@@ -341,11 +341,17 @@ def test_seedream_gets_gpts_size_and_the_apps_own_logo_step(monkeypatch):
         return b64, {"x": 1, "y": 1, "width": 10, "height": 10}
 
     monkeypatch.setattr(ICS, "_overlay_logo", staticmethod(overlay))
-    out, logo = image_twin.finish_like_gpt(_png(1024, 1024), 1080, 1350, "https://logo.png", "top_left", "medium")
+    out, logo = image_twin.finish_like_gpt(_png(1344, 1680), "https://logo.png", "top_left", "medium")
     assert logo and seen == {"logo": "https://logo.png", "position": "top_left", "size": "medium"}
-    assert image_twin._dims(out) == (1080, 1350)
-    out, logo = image_twin.finish_like_gpt(_png(1024, 1536), 1024, 1536, "", "bottom_right", "small")
+    assert image_twin._dims(out) == (1344, 1680)       # nothing cut off or squeezed
+    out, logo = image_twin.finish_like_gpt(_png(1024, 1536), "", "bottom_right", "small")
     assert not logo and image_twin._dims(out) == (1024, 1536)
+
+
+def test_seedream_is_asked_for_the_same_shape_gpt_was():
+    assert image_twin.ask_size("1088x1360") == "1088x1360"          # Instagram 4:5, not portrait 2:3
+    assert seedream.aspect_of(image_twin.ask_size("1088x1360")) == "4:5"
+    assert image_twin.ask_size(None) == "1024x1536" and image_twin.ask_size("auto") == "1024x1536"
 
 
 def test_finished_run_compares_the_final_pictures(monkeypatch):
@@ -378,7 +384,8 @@ def test_finished_run_compares_the_final_pictures(monkeypatch):
     assert doc["stage"] == "finished" and uploads[0] == final
     assert doc["results"]["gpt"]["logo"] and doc["results"]["seedream"]["logo"]
     assert doc["logo"] == {"url": "https://logo.png", "position": "top_right", "size": "large"}
-    assert image_twin._dims(uploads[1]) == (1080, 1350)
+    assert image_twin._dims(uploads[1]) == (1024, 1536)    # Seedream's own size, uncut
+    assert doc["results"]["gpt"]["dimensions"] == "1080x1350" and doc["results"]["seedream"]["dimensions"] == "1024x1536"
     json.dumps(doc)
 
 

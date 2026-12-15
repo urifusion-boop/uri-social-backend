@@ -138,7 +138,7 @@ async def _twin(snap: dict, response: Any, gpt_seconds: float) -> None:
             return
         run_id = "app-" + uuid.uuid4().hex[:12]
         folder = f"image-lab/{run_id}"
-        size = snap["size"] if snap["size"] in service.SIZES else "1024x1536"
+        size = ask_size(snap.get("size"))
         results: dict[str, Any] = {"gpt": {
             "url": await upload_bytes(base64.b64decode(b64), folder=folder),
             "cost": service.gpt_cost(_usage(response)), "seconds": round(gpt_seconds, 1),
@@ -227,21 +227,27 @@ def _dims(data: bytes) -> tuple[int, int]:
         return im.size
 
 
-def finish_like_gpt(seedream_png: bytes, width: int, height: int, logo_url: str, position: str,
-                    logo_size: str) -> tuple[bytes, bool]:
-    """Seedream's picture cut to GPT's final size, with the brand logo put on by the app's own code."""
+def ask_size(size: Any) -> str:
+    """The exact shape GPT was asked for (Uri asks for the post's own shape, e.g. 1088x1360 for 4:5), so
+    Seedream is asked for the same shape; seedream.aspect_of picks its nearest supported ratio."""
+    try:
+        w, h = (int(x) for x in str(size).lower().split("x"))
+        if w > 0 and h > 0:
+            return f"{w}x{h}"
+    except (TypeError, ValueError):
+        pass
+    return "1024x1536"
+
+
+def finish_like_gpt(seedream_png: bytes, logo_url: str, position: str, logo_size: str) -> tuple[bytes, bool]:
+    """Seedream's whole picture, at its own size (nothing cut off), with the brand logo put on by the
+    app's own code at the same position and size setting as the GPT picture."""
     import io
     from PIL import Image
     from app.agents.social_media_manager.services.image_content_service import ImageContentService as ICS
     buf = io.BytesIO()
     Image.open(io.BytesIO(seedream_png)).convert("RGB").save(buf, format="WEBP", quality=97)
-    b64 = ICS._crop_to_ratio(base64.b64encode(buf.getvalue()).decode(), width, height)
-    img = Image.open(io.BytesIO(base64.b64decode(b64)))
-    if img.size != (width, height):
-        img = img.convert("RGB").resize((width, height), Image.LANCZOS)
-        buf = io.BytesIO()
-        img.save(buf, format="WEBP", quality=97)
-        b64 = base64.b64encode(buf.getvalue()).decode()
+    b64 = base64.b64encode(buf.getvalue()).decode()
     logo = False
     if logo_url:
         out, geometry = ICS._overlay_logo(b64, logo_url, position, logo_size, return_geometry=True)
@@ -267,21 +273,23 @@ async def _finished(call: tuple, result: Any, brand: dict) -> None:
         width, height = _dims(final)
         run_id = "app-" + uuid.uuid4().hex[:12]
         folder = f"image-lab/{run_id}"
-        size = snap["size"] if snap["size"] in service.SIZES else "1024x1536"
+        size = ask_size(snap.get("size"))
         results: dict[str, Any] = {"gpt": {
             "url": await upload_bytes(final, folder=folder),
             "cost": service.gpt_cost(_usage(response)), "seconds": round(gpt_seconds, 1),
             "model": snap.get("model") or "", "quality": snap.get("quality") or "",
-            "logo": bool(data.get("logo_placement"))}}
+            "logo": bool(data.get("logo_placement")), "dimensions": f"{width}x{height}"}}
         try:
             out = await seedream.generate(snap["prompt"], snap["images"][:seedream.MAX_REFERENCES], size)
             loop = asyncio.get_running_loop()
             picture, logo = await loop.run_in_executor(
-                None, finish_like_gpt, out["image"], width, height, logo_url, position, logo_size)
+                None, finish_like_gpt, out["image"], logo_url, position, logo_size)
             cost = out.get("cost")
+            sw, sh = _dims(picture)
             results["seedream"] = {"url": await upload_bytes(picture, folder=folder),
                                    "cost": round(cost * (1 + seedream.FEE), 4) if cost is not None else None,
-                                   "seconds": out["seconds"], "model": seedream.MODEL, "logo": logo}
+                                   "seconds": out["seconds"], "model": seedream.MODEL, "logo": logo,
+                                   "dimensions": f"{sw}x{sh}"}
         except Exception as e:
             results["seedream"] = {"error": (str(e) or type(e).__name__)[:300]}
         doc = {"id": run_id, "at": datetime.now(timezone.utc).isoformat(), "by": "app", "source": "app",
