@@ -336,13 +336,15 @@ def test_seedream_keeps_its_whole_picture_and_gets_the_apps_own_logo_step(monkey
     from app.agents.social_media_manager.services.image_content_service import ImageContentService as ICS
     seen = {}
 
-    def overlay(b64, logo_url, position, logo_size, return_geometry=False):
-        seen.update(logo=logo_url, position=position, size=logo_size)
+    def overlay(b64, logo_url, position, logo_size, return_geometry=False, platform=None):
+        seen.update(logo=logo_url, position=position, size=logo_size, platform=platform)
         return b64, {"x": 1, "y": 1, "width": 10, "height": 10}
 
     monkeypatch.setattr(ICS, "_overlay_logo", staticmethod(overlay))
     out, logo = image_twin.finish_like_gpt(_png(1344, 1680), "https://logo.png", "top_left", "medium")
-    assert logo and seen == {"logo": "https://logo.png", "position": "top_left", "size": "medium"}
+    assert logo and seen == {"logo": "https://logo.png", "position": "top_left", "size": "medium", "platform": None}
+    image_twin.finish_like_gpt(_png(1080, 1920), "https://logo.png", "top_left", "medium", "tiktok")
+    assert seen["platform"] == "tiktok"                 # same TikTok spot as the GPT picture
     assert image_twin._dims(out) == (1344, 1680)       # nothing cut off or squeezed
     out, logo = image_twin.finish_like_gpt(_png(1024, 1536), "", "bottom_right", "small")
     assert not logo and image_twin._dims(out) == (1024, 1536)
@@ -406,7 +408,7 @@ def test_picture_step_is_followed_once_and_its_gpt_call_not_twinned_raw(monkeypa
     monkeypatch.setattr(image_twin.threading, "Thread", lambda target, daemon: raw.append(1))
     image_twin.wrap_platform_images()
     out = run(ICS._generate_platform_image("instagram", "c", "s", {"logo_url": "L"}))
-    assert out["status"] and raw == [] and len(started) == 1 and started[0][1] == {"logo_url": "L"}
+    assert out["status"] and raw == [] and len(started) == 1 and started[0][1] == {"logo_url": "L", "_twin_platform": "instagram"}
     image_twin.wrap_platform_images()  # a second install doesn't wrap twice
     run(ICS._generate_platform_image("instagram", "c", "s", brand_context={"logo_url": "M"}))
-    assert len(started) == 2 and started[1][1] == {"logo_url": "M"}
+    assert len(started) == 2 and started[1][1] == {"logo_url": "M", "_twin_platform": "instagram"}
