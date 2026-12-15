@@ -269,3 +269,34 @@ def test_a_link_is_sent_as_an_address_people_can_tap():
     assert plain_links("Start at [urisocial.com](https://www.urisocial.com/).") == "Start at https://www.urisocial.com/."
     assert plain_links("[See our plans](https://a.com/p) today") == "See our plans: https://a.com/p today"
     assert plain_links("Sizes [S, M] (ask us) https://a.com") == "Sizes [S, M] (ask us) https://a.com"
+
+
+# ── Picking people instead of typing numbers ─────────────────────────────────
+
+def test_people_to_pick_are_chats_and_phone_contacts_newest_first(w):
+    w.message(STRANGER, "Hello")
+    w.message(GLORIA, "Hi dear")
+    w.from_phone("smb_app_state_sync", {"state_sync": [{"type": "contact", "action": "add",
+        "contact": {"phone_number": "2348055555555", "full_name": "Mum"}}]})
+    out = run(workdesk.people_to_pick(q="", limit=300, db=w.db, brand_ctx=CTX))
+    phones = [p["phone"] for p in out["people"]]
+    assert phones[:2] == [GLORIA, STRANGER] and "2348055555555" in phones and out["total"] == 3
+    mum = next(p for p in out["people"] if p["phone"] == "2348055555555")
+    assert mum["name"] == "Mum" and mum["in_phone"] and not mum["chatted_here"]
+    assert [p["phone"] for p in run(workdesk.people_to_pick(q="mum", limit=300, db=w.db, brand_ctx=CTX))["people"]] \
+        == ["2348055555555"]
+    assert [p["phone"] for p in run(workdesk.people_to_pick(q="0803 123", limit=300, db=w.db, brand_ctx=CTX))["people"]] \
+        == [GLORIA]
+
+
+def test_picked_people_are_labelled_with_their_chats(w):
+    _, conv = w.message(GLORIA, "Hi dear")
+    res = run(workdesk.add_people(people="", label="Personal", picked=[{"phone": GLORIA, "name": "Gloria"},
+                                  {"phone": "2348055555555"}, {"phone": "nope"}], db=w.db, brand_ctx=CTX))
+    assert res["added"] == 2
+    assert run(w.db[CONVERSATIONS].find_one({"_id": conv["_id"]}))["tags"] == ["Personal"]
+    row = next(p for p in run(workdesk.people_to_pick(q="", limit=300, db=w.db, brand_ctx=CTX))["people"]
+               if p["phone"] == GLORIA)
+    assert row["label"] == "Personal"
+    with pytest.raises(HTTPException):
+        run(workdesk.add_people(people="", label="Personal", picked=[], db=w.db, brand_ctx=CTX))
