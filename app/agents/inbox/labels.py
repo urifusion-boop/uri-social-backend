@@ -150,11 +150,12 @@ def blocks(why: Optional[dict], order_update: bool = False) -> bool:
 
 # ── Jane's own judgement ─────────────────────────────────────────────────────
 
-def auto_label_for(conv: Optional[dict], cls: dict) -> str:
-    """The label Jane should put on this chat herself (Personal or Team), or "".
-    Only when the message check is sure the person is family, a friend or a colleague rather than a
-    customer, and never where the owner or an ad has already said otherwise: a labelled chat, a chat
-    from an ad, a chat handed back to Jane, a known lead, a public comment, or one she labelled before."""
+def suggestion_for(conv: Optional[dict], cls: dict) -> str:
+    """The label Jane should SUGGEST for this chat (Personal or Team), or "". She never puts it on herself:
+    the owner decides (decision of 15 Dec 2026). Only when the message check is sure the person is family,
+    a friend or a colleague rather than a customer, and never where the owner or an ad has already said
+    otherwise: a labelled chat, a chat from an ad, one handed back to Jane, a public comment, or one where
+    the owner already said "No, it's a customer"."""
     label = AUTO_LABELS.get(str(cls.get("relationship") or ""))
     if not label or not conv:
         return ""
@@ -164,22 +165,55 @@ def auto_label_for(conv: Optional[dict], cls: dict) -> str:
         sure = 0
     if sure < AUTO_SURE:
         return ""
-    if conv.get("auto_label") or conv.get("tags") or conv.get("source_ad_id") or conv.get("agent_resumed_at"):
+    if conv.get("tags") or conv.get("source_ad_id") or conv.get("agent_resumed_at") or conv.get("label_suggestion_dismissed"):
         return ""
-    if (conv.get("kind") or Kind.DM.value) != Kind.DM.value or conv.get("lead_stage"):
+    if (conv.get("kind") or Kind.DM.value) != Kind.DM.value:
         return ""
     return label
 
 
-async def apply_auto_label(db, conv: dict, label: str, why: str = "") -> bool:
-    """Put Jane's label on the chat, once. False if something changed it meanwhile (someone labelled it)."""
+def pending_suggestion(conv: Optional[dict]) -> Optional[dict]:
+    """The suggestion still waiting for the owner's answer, or None (answered, or the chat got a label)."""
+    sug = (conv or {}).get("label_suggestion") or None
+    if not sug or not sug.get("label") or (conv or {}).get("tags"):
+        return None
+    return sug
+
+
+def suggestion_text(sug: dict) -> str:
+    kind = "private" if same(sug["label"], PERSONAL) else "team"
+    return (f"Jane thinks this is a {kind} chat, so she held her reply. Mark it {sug['label']}, "
+            f"or tap \"No, it's a customer\" and send her draft")
+
+
+async def suggest(db, conv: dict, label: str, why: str = "") -> bool:
+    """Record Jane's suggestion once. False if the chat was labelled or answered meanwhile."""
     res = await db[CONVERSATIONS].update_one(
-        {"_id": conv["_id"], "auto_label": {"$exists": False},
+        {"_id": conv["_id"], "label_suggestion": {"$in": [None, {}]}, "label_suggestion_dismissed": {"$ne": True},
          "$or": [{"tags": {"$exists": False}}, {"tags": None}, {"tags": {"$size": 0}}]},
-        {"$set": {"tags": [label], "auto_label": {"label": label, "by": AGENT_ACTOR, "why": str(why or "")[:300],
-                                                  "at": now()}},
-         "$unset": {"ai_suggestion": ""}})
+        {"$set": {"label_suggestion": {"label": label, "why": str(why or "")[:300], "at": now()}}})
     return bool(res.modified_count)
+
+
+async def answer_suggestion(db, workspace_id: str, conv_id: Any, accept: bool, actor: str) -> Optional[dict]:
+    """The owner's answer. Yes: the chat gets the label and Jane stays out for good. No: no label, Jane
+    never suggests one for this chat again, and her held draft waits for the owner to send.
+    Returns the updated chat, or None when there is no such chat or nothing to answer."""
+    conv = await db[CONVERSATIONS].find_one({"_id": conv_id, "workspace_id": workspace_id})
+    sug = pending_suggestion(conv)
+    if not sug:
+        return None
+    answer = {"label": sug["label"], "accepted": bool(accept), "by": actor, "at": now()}
+    if accept:
+        update = {"$set": {"tags": [sug["label"]], "label_suggestion_answer": answer,
+                           "needs_human": False, "handoff_reason": ""},
+                  "$unset": {"label_suggestion": "", "ai_suggestion": ""}}
+    else:
+        update = {"$set": {"label_suggestion_dismissed": True, "label_suggestion_answer": answer,
+                           "handoff_reason": "You said they're a customer: check Jane's draft below and send it"},
+                  "$unset": {"label_suggestion": ""}}
+    await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, update)
+    return await db[CONVERSATIONS].find_one({"_id": conv["_id"]})
 
 
 # ── People the business already knows ────────────────────────────────────────
