@@ -159,7 +159,7 @@ def test_expand_video_returns_the_structured_brief_and_its_version(ai):
     seen = ai(parsed=brief())
     out = _run(pe.expand_video("A testimonial for our jollof", {"brand_name": "Bukka Express"}, "instagram_reels", 10))
     assert out["expanded_prompt"].startswith("CONCEPT: ") and "SCENE 2 (5-10s)" in out["expanded_prompt"]
-    assert out["prompt_version"] == "video-prompt-expander-v5" and out["used"] == ["brand voice"]
+    assert out["prompt_version"] == "video-prompt-expander-v6" and out["used"] == ["brand voice"]
     assert seen["response_model"] is pe._ExpandedVideo
 
 
@@ -228,3 +228,79 @@ def test_the_same_caption_is_matched_regardless_of_case_and_punctuation():
 def test_different_captions_are_all_kept():
     text = pe.compose_video(brief(people=[], scenes=[scene("a", caption="Hot. Fresh."), scene("b", caption="Order today")]), 10)
     assert 'Caption: "Hot. Fresh."' in text and 'Caption: "Order today"' in text
+
+
+# ── the attached photos ──────────────────────────────────────────────────────
+
+BOTTLE = ("A 50cl squeeze bottle of MacariusVille Date Syrup: dark brown ridged plastic body, yellow flip cap, "
+          "deep red oval label reading 'MacariusVille Dates and Foods Limited' and 'Date Syrup 50cl'.")
+
+
+def test_a_described_product_gets_its_own_line_pinned_to_the_photo_in_every_scene():
+    lines = pe.compose_video(brief(product=BOTTLE, people=[]), 10).split("\n")
+    product = next(l for l in lines if l.startswith("PRODUCT: "))
+    assert "yellow flip cap" in product and "MacariusVille" in product
+    assert product.endswith(pe.PRODUCT_LOCK)
+    # right after the concept and style, ahead of the setting
+    assert lines.index(product) < next(i for i, l in enumerate(lines) if l.startswith("SETTING:"))
+
+
+def test_no_photos_means_no_product_line():
+    assert "PRODUCT:" not in pe.compose_video(brief(), 10)
+    assert "PRODUCT:" not in pe.compose_video(brief(product="  "), 10)
+
+
+def test_the_product_line_survives_when_a_long_brief_has_to_be_trimmed():
+    long_scenes = [scene("The bottle moves across a busy kitchen counter " * 6) for _ in range(12)]
+    text = pe.compose_video(brief(product=BOTTLE, people=[], scenes=long_scenes), 60)
+    assert len(text) <= pe.VIDEO_MAX_CHARS and "PRODUCT: " in text and "yellow flip cap" in text
+
+
+def test_the_writer_is_given_the_photo_notes_only_when_there_are_photos():
+    now = datetime(2026, 12, 15)
+    with_photos = pe.build_video_messages("A product video", {}, "instagram_reels", 15, now, [BOTTLE])
+    assert "ATTACHED PHOTOS" in with_photos[1]["content"] and "Photo 1: A 50cl squeeze bottle" in with_photos[1]["content"]
+    assert "ATTACHED PHOTOS" not in pe.build_video_messages("A product video", {}, "instagram_reels", 15, now)[1]["content"]
+    assert "ATTACHED PHOTOS" not in pe.build_video_messages("A product video", {}, "instagram_reels", 15, now, [])[1]["content"]
+
+
+def test_expand_video_reads_the_photos_and_puts_the_product_in_the_brief(ai, monkeypatch):
+    seen = ai(parsed=brief(product=BOTTLE, people=[]))
+    asked = {}
+
+    async def fake_describe(images):
+        asked["images"] = images
+        return [BOTTLE]
+
+    monkeypatch.setattr(pe, "describe_photos", fake_describe)
+    out = _run(pe.expand_video("A syrup video", {}, "instagram_reels", 10, photos=["data:image/png;base64,AAAA"]))
+    assert asked["images"] == ["data:image/png;base64,AAAA"]
+    assert "PRODUCT: " in out["expanded_prompt"] and "yellow flip cap" in out["expanded_prompt"]
+    assert "Photo 1:" in seen["req"]["messages"][1]["content"]
+
+
+def test_a_product_the_model_made_up_without_any_photo_read_is_dropped(ai, monkeypatch):
+    ai(parsed=brief(product="A glass jar of honey with a gold lid.", people=[]))
+
+    async def nothing_readable(images):
+        return []
+
+    monkeypatch.setattr(pe, "describe_photos", nothing_readable)
+    with_photos = _run(pe.expand_video("A video", {}, "instagram_reels", 10, photos=["data:image/png;base64,AAAA"]))
+    without_photos = _run(pe.expand_video("A video", {}, "instagram_reels", 10))
+    assert "PRODUCT:" not in with_photos["expanded_prompt"] and "PRODUCT:" not in without_photos["expanded_prompt"]
+
+
+def test_photos_that_are_not_images_or_are_too_big_are_not_sent_to_the_reader(monkeypatch):
+    sent = []
+
+    class Completions:
+        def create(self, **kw):
+            sent.append(kw)
+            raise AssertionError("nothing usable should have been sent")
+
+    import app.services.AIService as ai_service
+    monkeypatch.setattr(ai_service, "client", NS(chat=NS(completions=Completions())), raising=False)
+    bad = ["", "javascript:alert(1)", "data:text/html;base64,AAAA", "data:image/png;base64," + "A" * (pe.MAX_PHOTO_CHARS + 1)]
+    assert _run(pe.describe_photos(bad)) == [] and sent == []
+    assert _run(pe.describe_photos(None)) == []
