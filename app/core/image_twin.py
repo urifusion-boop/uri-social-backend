@@ -13,6 +13,12 @@ the switch (app/image_lab/router.py). Work happens in a background thread after 
 it never slows or changes the picture the app is making; any failure is only logged.
 Runs are written to image-lab/twin-runs/<id>.json and the page copies them into its list when opened.
 Masked edits (Uri erasing an old logo before re-drawing it) are skipped: Seedream has no masks.
+
+Finished look: for the main picture step (ImageContentService._generate_platform_image, used by Create,
+regenerate, edit and ads) the comparison is of FINISHED pictures. GPT's side is the final picture the
+app produced, logo included. Seedream's picture is cut to the same size and gets the brand logo from
+the same code (_overlay_logo) with the same position and size. Other picture steps (custom visual
+guides, pasted product photos) are compared as they come from the models, marked "before logo".
 """
 from __future__ import annotations
 
@@ -37,6 +43,9 @@ _twinned = 0
 _lock = threading.Lock()
 # Set while the Image test page itself calls GPT, so its own tests are not twinned a second time.
 skip: ContextVar[bool] = ContextVar("image_twin_skip", default=False)
+# Set while one finished picture is being made, so its GPT calls are collected instead of twinned raw.
+collector: ContextVar[Optional[list]] = ContextVar("image_twin_collector", default=None)
+_tasks: set = set()
 
 
 def _s3():
@@ -98,6 +107,10 @@ def save(snap: Optional[dict], response: Any, seconds: float) -> None:
     """Send the same request to Seedream and store both pictures, in the background."""
     if not snap:
         return
+    calls = collector.get()
+    if calls is not None:       # part of a finished picture: compared once that picture is done
+        calls.append((snap, response, seconds))
+        return
     global _twinned
     with _lock:
         if _state["max"] and _twinned >= _state["max"]:
@@ -129,17 +142,17 @@ async def _twin(snap: dict, response: Any, gpt_seconds: float) -> None:
         results: dict[str, Any] = {"gpt": {
             "url": await upload_bytes(base64.b64decode(b64), folder=folder),
             "cost": service.gpt_cost(_usage(response)), "seconds": round(gpt_seconds, 1),
-            "model": snap.get("model") or "", "quality": snap.get("quality") or ""}}
+            "model": snap.get("model") or "", "quality": snap.get("quality") or "", "logo": False}}
         try:
             out = await seedream.generate(snap["prompt"], snap["images"][:seedream.MAX_REFERENCES], size)
             cost = out.get("cost")
             results["seedream"] = {"url": await upload_bytes(out["image"], folder=folder),
                                    "cost": round(cost * (1 + seedream.FEE), 4) if cost is not None else None,
-                                   "seconds": out["seconds"], "model": seedream.MODEL}
+                                   "seconds": out["seconds"], "model": seedream.MODEL, "logo": False}
         except Exception as e:
             results["seedream"] = {"error": (str(e) or type(e).__name__)[:300]}
         doc = {"id": run_id, "at": datetime.now(timezone.utc).isoformat(), "by": "app", "source": "app",
-               "endpoint": snap["endpoint"], "prompt": snap["prompt"][:20000], "size": size,
+               "stage": "raw", "endpoint": snap["endpoint"], "prompt": snap["prompt"][:20000], "size": size,
                "engines": ["gpt", "seedream"],
                "references": [await upload_bytes(i, folder=folder) for i in snap["images"]],
                "results": results, "verdict": None}
@@ -148,6 +161,139 @@ async def _twin(snap: dict, response: Any, gpt_seconds: float) -> None:
                       ContentType="application/json")
     except Exception as e:      # a test aid must never disturb the app
         print(f"[image-twin] not saved: {type(e).__name__}: {str(e)[:200]}", flush=True)
+
+
+def _write_run(doc: dict) -> None:
+    s3, bucket = _s3()
+    s3.put_object(Bucket=bucket, Key=f"{RUNS}{doc['id']}.json", Body=json.dumps(doc).encode(),
+                  ContentType="application/json")
+
+
+def wrap_platform_images() -> None:
+    """Follow ImageContentService._generate_platform_image so twin runs compare finished pictures."""
+    from app.agents.social_media_manager.services.image_content_service import ImageContentService as ICS
+    orig = ICS.__dict__["_generate_platform_image"].__func__
+    if getattr(orig, "_twin_wrapped", False):
+        return
+
+    async def wrapped(*args: Any, **kwargs: Any):
+        if skip.get() or collector.get() is not None or not _switch_on():
+            return await orig(*args, **kwargs)
+        with _lock:
+            if _state["max"] and _twinned >= _state["max"]:
+                return await orig(*args, **kwargs)
+        calls: list = []
+        token = collector.set(calls)
+        try:
+            result = await orig(*args, **kwargs)
+        finally:
+            collector.reset(token)
+        if calls:
+            brand = kwargs.get("brand_context") if "brand_context" in kwargs else (args[3] if len(args) > 3 else None)
+            _start_finished(calls[0], result, dict(brand or {}))
+        return result
+
+    wrapped._twin_wrapped = True
+    ICS._generate_platform_image = staticmethod(wrapped)
+
+
+def _start_finished(call: tuple, result: Any, brand: dict) -> None:
+    global _twinned
+    with _lock:
+        if _state["max"] and _twinned >= _state["max"]:
+            return
+        _twinned += 1
+    task = asyncio.get_running_loop().create_task(_finished(call, result, brand))
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+
+
+async def _image_bytes(url: str) -> Optional[bytes]:
+    if not url:
+        return None
+    if url.startswith("data:"):
+        return base64.b64decode(url.split(",", 1)[1])
+    import httpx
+    async with httpx.AsyncClient(timeout=30) as client:
+        r = await client.get(url)
+        r.raise_for_status()
+        return r.content
+
+
+def _dims(data: bytes) -> tuple[int, int]:
+    import io
+    from PIL import Image
+    with Image.open(io.BytesIO(data)) as im:
+        return im.size
+
+
+def finish_like_gpt(seedream_png: bytes, width: int, height: int, logo_url: str, position: str,
+                    logo_size: str) -> tuple[bytes, bool]:
+    """Seedream's picture cut to GPT's final size, with the brand logo put on by the app's own code."""
+    import io
+    from PIL import Image
+    from app.agents.social_media_manager.services.image_content_service import ImageContentService as ICS
+    buf = io.BytesIO()
+    Image.open(io.BytesIO(seedream_png)).convert("RGB").save(buf, format="WEBP", quality=97)
+    b64 = ICS._crop_to_ratio(base64.b64encode(buf.getvalue()).decode(), width, height)
+    img = Image.open(io.BytesIO(base64.b64decode(b64)))
+    if img.size != (width, height):
+        img = img.convert("RGB").resize((width, height), Image.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="WEBP", quality=97)
+        b64 = base64.b64encode(buf.getvalue()).decode()
+    logo = False
+    if logo_url:
+        out, geometry = ICS._overlay_logo(b64, logo_url, position, logo_size, return_geometry=True)
+        logo = bool(geometry)
+        b64 = out or b64
+    return base64.b64decode(b64), logo
+
+
+async def _finished(call: tuple, result: Any, brand: dict) -> None:
+    from app.core import seedream
+    from app.image_lab import service
+    from app.utils.s3_upload import upload_bytes
+    snap, response, gpt_seconds = call
+    try:
+        data = (result or {}).get("responseData") or {} if (result or {}).get("status") else {}
+        final = await _image_bytes(data.get("image_url") or "")
+        if not final:
+            return
+        placement = data.get("logo_placement") or {}
+        logo_url = str(brand.get("logo_url") or "")
+        position = placement.get("position") or brand.get("logo_position") or "bottom_right"
+        logo_size = placement.get("logo_size") or brand.get("logo_size") or "small"
+        width, height = _dims(final)
+        run_id = "app-" + uuid.uuid4().hex[:12]
+        folder = f"image-lab/{run_id}"
+        size = snap["size"] if snap["size"] in service.SIZES else "1024x1536"
+        results: dict[str, Any] = {"gpt": {
+            "url": await upload_bytes(final, folder=folder),
+            "cost": service.gpt_cost(_usage(response)), "seconds": round(gpt_seconds, 1),
+            "model": snap.get("model") or "", "quality": snap.get("quality") or "",
+            "logo": bool(data.get("logo_placement"))}}
+        try:
+            out = await seedream.generate(snap["prompt"], snap["images"][:seedream.MAX_REFERENCES], size)
+            loop = asyncio.get_running_loop()
+            picture, logo = await loop.run_in_executor(
+                None, finish_like_gpt, out["image"], width, height, logo_url, position, logo_size)
+            cost = out.get("cost")
+            results["seedream"] = {"url": await upload_bytes(picture, folder=folder),
+                                   "cost": round(cost * (1 + seedream.FEE), 4) if cost is not None else None,
+                                   "seconds": out["seconds"], "model": seedream.MODEL, "logo": logo}
+        except Exception as e:
+            results["seedream"] = {"error": (str(e) or type(e).__name__)[:300]}
+        doc = {"id": run_id, "at": datetime.now(timezone.utc).isoformat(), "by": "app", "source": "app",
+               "stage": "finished", "endpoint": snap["endpoint"], "prompt": snap["prompt"][:20000],
+               "size": f"{width}x{height}" if f"{width}x{height}" in service.SIZES else size,
+               "engines": ["gpt", "seedream"],
+               "references": [await upload_bytes(i, folder=folder) for i in snap["images"]],
+               "results": results, "verdict": None,
+               "logo": {"url": logo_url, "position": position, "size": logo_size} if logo_url else None}
+        await asyncio.get_running_loop().run_in_executor(None, _write_run, doc)
+    except Exception as e:      # a test aid must never disturb the app
+        print(f"[image-twin] finished run not saved: {type(e).__name__}: {str(e)[:200]}", flush=True)
 
 
 def pending_runs(known: set[str]) -> list[dict]:
