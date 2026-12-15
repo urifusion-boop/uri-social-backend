@@ -4740,6 +4740,7 @@ async def get_performance(
                 "summary": {},
                 "by_platform": {},
                 "top_posts": [],
+                "posts": [],
             })
 
         # Load direct connections — for platform routing
@@ -5312,6 +5313,25 @@ async def get_performance(
         # Top posts by impressions
         top_posts = sorted(posts, key=lambda x: x.get("impressions", 0), reverse=True)[:10]
 
+        # Every post published through URI in the range, newest first (`published` is already in
+        # that order), so a platform can be opened and checked against the app itself. Posts whose
+        # numbers could not be read are listed too, without stats, so the list matches "N published".
+        read_by_draft = {p["draft_id"]: p for p in posts}
+        all_posts = []
+        for d in published:
+            read = read_by_draft.get(d.get("id"))
+            if read:
+                all_posts.append({**read, "has_stats": True})
+            else:
+                all_posts.append({
+                    "draft_id": d.get("id"),
+                    "platform": d.get("platform") or "unknown",
+                    "content_preview": (d.get("content") or "")[:120],
+                    "published_at": d.get("published_date", ""),
+                    "image_url": d.get("image_url"),
+                    "has_stats": False,
+                })
+
         # Formats, topics and best hour from the very posts counted above: same range, same brand.
         insights = PerformanceAnalyticsService.summarise(
             published,
@@ -5327,6 +5347,7 @@ async def get_performance(
             "by_platform": by_platform,
             "by_account": by_account_list,
             "top_posts": top_posts,
+            "posts": all_posts,
             "insights": insights,
             "notices": notices,
         })
