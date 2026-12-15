@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
-from .entities import CONVERSATIONS, MESSAGES, Direction, Kind, Platform, now
+from .entities import CONVERSATIONS, IDENTITIES, MESSAGES, Direction, Kind, Platform, now
 
 PREFS = "inbox_desk_prefs"
 PEOPLE = "inbox_people"                 # phone numbers the business already knows
@@ -258,6 +258,54 @@ async def add_people(db, workspace_id: str, entries: list[dict], label: str) -> 
         await db[CONVERSATIONS].update_many(chat, {"$addToSet": {"tags": label}})
         n += 1
     return n
+
+
+MAX_PICK = 300
+
+
+async def candidates(db, workspace_id: str, q: str = "", limit: int = MAX_PICK) -> dict:
+    """Everyone the business could label without typing a number: people who chatted with this
+    WhatsApp number in Onebox, plus the phone's own contacts and chats once WhatsApp shared them.
+    Newest chat first; q matches a name or part of a number."""
+    found: dict[str, dict] = {}
+    chats = await db[CONVERSATIONS].find(
+        {"workspace_id": workspace_id, "platform": Platform.WHATSAPP.value},
+        {"external_thread_id": 1, "contact_identity_id": 1, "last_activity_at": 1, "tags": 1}) \
+        .sort("last_activity_at", -1).to_list(2000)
+    from bson import ObjectId
+    oids = [ObjectId(c["contact_identity_id"]) for c in chats
+            if c.get("contact_identity_id") and ObjectId.is_valid(c["contact_identity_id"])]
+    names: dict[str, str] = {}
+    if oids:
+        async for ident in db[IDENTITIES].find({"_id": {"$in": oids}}, {"display_name": 1}):
+            names[str(ident["_id"])] = ident.get("display_name") or ""
+    for c in chats:
+        number = phone(c.get("external_thread_id"))
+        if not number or number in found:
+            continue
+        found[number] = {"phone": number, "name": names.get(str(c.get("contact_identity_id") or ""), ""),
+                         "label": "", "tags": list(c.get("tags") or []), "chatted_here": True,
+                         "in_phone": False, "last_at": c.get("last_activity_at")}
+    async for r in db[PEOPLE].find({"workspace_id": workspace_id}):
+        number = r.get("phone")
+        if not number:
+            continue
+        row = found.setdefault(number, {"phone": number, "name": "", "label": "", "tags": [],
+                                        "chatted_here": False, "in_phone": False, "last_at": None})
+        row["name"] = row["name"] or r.get("name") or ""
+        row["label"] = r.get("label") or ""
+        row["in_phone"] = bool(r.get("saved") or r.get("chatted"))
+    rows = [r for r in found.values() if r["chatted_here"] or r["in_phone"] or r["label"]]
+    q = str(q or "").strip().lower()
+    if q:
+        digits = re.sub(r"\D", "", q).lstrip("0")    # 0803… is written without the 0 after the country code
+        rows = [r for r in rows if q in r["name"].lower() or (len(digits) >= 3 and digits in r["phone"])]
+    rows.sort(key=lambda r: (r["last_at"] is None, -(r["last_at"].timestamp() if r["last_at"] else 0),
+                             r["name"].lower() or "~", r["phone"]))
+    limit = max(1, min(int(limit or MAX_PICK), MAX_PICK))
+    for r in rows:
+        r["last_at"] = r["last_at"].isoformat() if r["last_at"] else None
+    return {"people": rows[:limit], "total": len(rows)}
 
 
 async def remove_person(db, workspace_id: str, number: str) -> bool:
