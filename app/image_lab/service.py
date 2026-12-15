@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from app.core import seedream
+from app.core import image_twin, seedream
 from app.core.config import settings
 
 COLLECTION = "image_lab_runs"
@@ -92,7 +92,7 @@ async def _upload(data: bytes, folder: str) -> str:
 
 async def used_today(db) -> int:
     since = _now().replace(hour=0, minute=0, second=0, microsecond=0)
-    return await db[COLLECTION].count_documents({"at": {"$gte": since}})
+    return await db[COLLECTION].count_documents({"at": {"$gte": since}, "source": {"$ne": "app"}})
 
 
 async def status(db) -> dict:
@@ -105,7 +105,40 @@ async def status(db) -> dict:
         "sizes": list(SIZES),
         "max_references": MAX_REFERENCES,
         "tally": await tally(db),
+        "twin": twin_status(),
     }
+
+
+TWIN_MINUTES = (15, 30, 60, 120)
+TWIN_MAX = 30
+
+
+def twin_status() -> dict:
+    sw = image_twin.read_switch()
+    return {"on": sw["on"], "until": sw["until"], "max": sw["max"] or TWIN_MAX}
+
+
+def set_twin(minutes: int, by: str) -> dict:
+    """Turn twin mode on for this many minutes (0 turns it off)."""
+    if minutes and minutes not in TWIN_MINUTES:
+        raise LabError("Pick 15, 30, 60 or 120 minutes.")
+    until = _now() + timedelta(minutes=minutes) if minutes else None
+    image_twin.write_switch(bool(minutes), until, TWIN_MAX, by)
+    return twin_status()
+
+
+async def import_twin_runs(db) -> int:
+    """Copy pictures twinned from the app (saved in S3 by app/core/image_twin.py) into the list."""
+    known = {d["id"] async for d in db[COLLECTION].find({"source": "app"}, {"id": 1})}
+    loop = asyncio.get_running_loop()
+    new = await loop.run_in_executor(None, image_twin.pending_runs, known)
+    for doc in new:
+        try:
+            doc["at"] = datetime.fromisoformat(str(doc["at"]).replace("Z", "+00:00"))
+            await db[COLLECTION].update_one({"id": doc["id"]}, {"$setOnInsert": doc}, upsert=True)
+        except Exception as e:
+            print(f"[image-lab] twin run not imported: {type(e).__name__}: {str(e)[:160]}", flush=True)
+    return len(new)
 
 
 def check_request(prompt: str, size: str, engines: list[str], images: list[bytes]) -> None:
@@ -133,6 +166,7 @@ async def run(db, *, prompt: str, size: str, engines: list[str], images: list[by
         raise LabError("Seedream isn't set up on this server yet (no OpenRouter key).")
 
     runners = {"gpt": _run_gpt, "seedream": _run_seedream}
+    image_twin.skip.set(True)   # this test already runs both models; don't twin its GPT call again
     outcomes = await asyncio.gather(*(runners[e](prompt, images, size) for e in engines), return_exceptions=True)
 
     run_id = uuid.uuid4().hex[:16]

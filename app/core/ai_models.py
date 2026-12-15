@@ -26,7 +26,7 @@ import inspect
 import time
 from typing import Any
 
-from app.core import image_capture
+from app.core import image_capture, image_twin
 from app.core.config import settings
 
 SMALL: str = settings.AI_MODEL_SMALL
@@ -161,18 +161,22 @@ def _wrap(fn, adapt, capture: str = ""):
         async def wrapper(self, *args: Any, **kwargs: Any):
             kwargs = adapt(kwargs)
             snap = image_capture.snapshot(kwargs, capture) if capture else None
+            twin = image_twin.snapshot(kwargs, capture) if capture else None
             start = time.monotonic()
             out = await fn(self, *args, **kwargs)
             image_capture.save(snap, out, time.monotonic() - start)
+            image_twin.save(twin, out, time.monotonic() - start)
             return out
     else:
         @functools.wraps(fn)
         def wrapper(self, *args: Any, **kwargs: Any):
             kwargs = adapt(kwargs)
             snap = image_capture.snapshot(kwargs, capture) if capture else None
+            twin = image_twin.snapshot(kwargs, capture) if capture else None
             start = time.monotonic()
             out = fn(self, *args, **kwargs)
             image_capture.save(snap, out, time.monotonic() - start)
+            image_twin.save(twin, out, time.monotonic() - start)
             return out
     wrapper._uri_adapted = True
     return wrapper
