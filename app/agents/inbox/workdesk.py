@@ -342,21 +342,37 @@ async def get_people(
                 {"workspace_id": ws, "$or": [{"saved": True}, {"chatted": True}]})}
 
 
-@router.post("/desk/people")
-async def add_people(
-    people: str = Body(..., embed=True),
-    label: str = Body(..., embed=True),
+@router.get("/desk/people/candidates")
+async def people_to_pick(
+    q: str = Query(""),
+    limit: int = Query(labels.MAX_PICK),
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
     brand_ctx: dict = Depends(get_active_brand_context),
 ) -> dict:
-    """Label people by WhatsApp number before they write: one per line, a name is optional."""
+    """People to pick from instead of typing numbers: WhatsApp chats in Onebox and the phone's contacts."""
+    return await labels.candidates(db, _workspace(brand_ctx), q, limit)
+
+
+@router.post("/desk/people")
+async def add_people(
+    people: str = Body("", embed=True),
+    label: str = Body(..., embed=True),
+    picked: list = Body(default=[], embed=True),
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """Label people by WhatsApp number: typed one per line (a name is optional), or picked from the list."""
     ws = _workspace(brand_ctx)
     tag = (_clean_tags([label]) or [""])[0]
     found = labels.read_people(people)
+    for p in picked if isinstance(picked, list) else []:
+        number = labels.phone((p or {}).get("phone") if isinstance(p, dict) else p)
+        if number and all(f["phone"] != number for f in found):
+            found.append({"phone": number, "name": str((p or {}).get("name") or "") if isinstance(p, dict) else ""})
     if not tag:
         raise HTTPException(status_code=400, detail="Choose a label.")
     if not found:
-        raise HTTPException(status_code=400, detail="Add at least one full phone number, e.g. 0803 123 4567.")
+        raise HTTPException(status_code=400, detail="Pick someone from the list, or type a full phone number, e.g. 0803 123 4567.")
     added = await labels.add_people(db, ws, found, tag)
     await _audit(db, ws, brand_ctx.get("user_id", ""), "inbox.people", "", {"added": added, "label": tag})
     return {"added": added, "people": await labels.list_people(db, ws)}
