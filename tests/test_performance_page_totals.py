@@ -220,3 +220,26 @@ def test_tiktok_videos_are_listed_back_to_the_start_of_the_range_not_just_the_la
         videos = run(tiktok_direct_service.list_videos("t", since=now - 150 * 3600))
 
     assert 151 <= len(videos) <= 180
+
+
+def test_every_published_post_is_listed_so_a_platform_can_be_opened_and_checked():
+    async def scenario():
+        db = fresh_db()
+        await db["content_drafts"].insert_many([
+            draft("read", ago=timedelta(days=3)),
+            draft("none", ago=timedelta(days=1)),
+            draft("old-fb", platform="facebook", ago=timedelta(days=2)),
+        ])
+        await db["content_analytics"].insert_one(stats("read", likes=10, impressions=100))
+        return await performance(db, connected=("instagram", "facebook"))
+
+    data = run(scenario())
+    posts = {p["draft_id"]: p for p in data["posts"]}
+    assert set(posts) == {"read", "none", "old-fb"}
+    assert posts["read"]["has_stats"] is True and posts["read"]["likes"] == 10
+    assert posts["none"]["has_stats"] is False and posts["none"]["platform"] == "instagram"
+    assert posts["old-fb"]["has_stats"] is False and posts["old-fb"]["platform"] == "facebook"
+    # newest first, so the list reads like the platform's own feed
+    assert [p["draft_id"] for p in data["posts"]] == ["none", "old-fb", "read"]
+    # the per-platform "N published" matches the list
+    assert data["by_platform"]["instagram"]["published"] == len([p for p in data["posts"] if p["platform"] == "instagram"])
