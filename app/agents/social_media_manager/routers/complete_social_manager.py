@@ -5287,6 +5287,7 @@ async def get_performance(
                     alias_to_account.setdefault(pl, {})[k] = keys[0]
 
         by_account: dict = {}
+        account_of_draft: dict = {}   # draft id -> the by_account row its numbers are counted in
 
         def _bucket(platform, account_id, account_name):
             key = f"{platform}:{account_id or 'unattributed'}"
@@ -5317,6 +5318,7 @@ async def get_performance(
             else:
                 continue   # nothing connected on this platform — not shown
             b = _bucket(pl, aid, name)
+            account_of_draft[p["draft_id"]] = f"{pl}:{aid or 'unattributed'}"
             b["posts"] += 1
             for k in ("impressions", "reach", "views", "likes", "comments", "shares", "saves"):
                 b[k] += p.get(k, 0) or 0
@@ -5342,7 +5344,8 @@ async def get_performance(
         for d in published:
             read = read_by_draft.get(d.get("id"))
             if read:
-                all_posts.append({**read, "has_stats": True})
+                all_posts.append({**read, "has_stats": True,
+                                  "account_key": account_of_draft.get(read["draft_id"])})
             else:
                 all_posts.append({
                     "draft_id": d.get("id"),
