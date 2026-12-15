@@ -1572,15 +1572,11 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
     conv, history, cls, draft = (result["conv"], result["history"],
                                  result["classification"], result["draft"])
     # Family, friends and colleagues write to the same number as customers. When the message check is sure
-    # this is one of them, Jane labels the chat herself and stays out of it for good (the owner can take
-    # the label off). Nothing is sent, and a private chat raises no alert.
-    own_label = labels.auto_label_for(conv, cls)
-    if own_label and await labels.apply_auto_label(db, conv, own_label, cls.get("rationale", "")):
-        print(f"[Inbox] Jane labelled {conversation_id} {own_label} ({cls.get('relationship_sure')}%)", flush=True)
-        fresh = await db[CONVERSATIONS].find_one({"_id": conv["_id"]}) or conv
-        why = await labels.quiet(db, workspace_id, fresh)
-        if why:
-            return await _stay_out(db, workspace_id, fresh, result["target"]["id"], settings, why)
+    # this is one of them, Jane SUGGESTS the Personal or Team label and holds her reply; the owner decides
+    # (she never labels a chat herself). Nothing is sent to the person while the suggestion waits.
+    suggested = labels.suggestion_for(conv, cls)
+    if suggested and await labels.suggest(db, conv, suggested, cls.get("rationale", "")):
+        print(f"[Inbox] Jane suggests {suggested} for {conversation_id} ({cls.get('relationship_sure')}%)", flush=True)
     # Someone ready to buy or book is a lead: it shows in Audience and the Ad leads view.
     # A client who buys again is not a new lead.
     if cls["intent"] in ("purchase", "booking") and not conv.get("lead_stage") and not labels.has(conv, labels.CLIENTS):
@@ -1604,6 +1600,11 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
 
     result["llm"] = roles(llm)["reply"]
     send, reason = verdict(settings, conv, history, cls, draft)
+    # A Personal/Team suggestion waiting for the owner holds every reply, quietly: no holding line to
+    # the person (it may be a friend), just the draft for the owner.
+    waiting = labels.pending_suggestion(fresh)
+    if waiting:
+        send, reason = False, labels.suggestion_text(waiting)
 
     if cls["intent"] == "spam" and settings["auto_reply_enabled"] and not (set(cls["exclusions"]) & _SERIOUS):
         # Nobody is waiting for an answer to junk: it stays in the inbox, labelled, and that is all.
@@ -1623,7 +1624,7 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
         held = False
         if not settings["auto_reply_enabled"]:
             return {"status": "drafted", "reason": reason}
-        hold = should_hold(settings, conv, history)
+        hold = should_hold(settings, conv, history) and not waiting
         note = await _hand_over(db, workspace_id, result, reason)
         line = note["customer_line"]
         if hold:
