@@ -259,3 +259,28 @@ def test_each_listed_post_says_which_account_row_it_is_counted_in():
     assert row["posts"] == 1
     # a post nobody could read has no account to be counted under
     assert posts["none"].get("account_key") is None
+
+
+def test_an_instagram_post_with_no_saved_picture_shows_the_one_instagram_has_and_links_to_it():
+    async def scenario():
+        db = fresh_db()
+        posted = datetime.utcnow() - timedelta(days=1)
+        await db["social_connections"].insert_one(ig_connection())
+        await db["content_drafts"].insert_many([
+            draft("bare", at=posted),
+            draft("saved", at=posted - timedelta(hours=5), image_url="https://uri.example/own.png"),
+        ])
+        media = {"data": [
+            {"id": "111111111111111", "timestamp": posted.isoformat() + "+0000", "like_count": 1,
+             "comments_count": 0, "thumbnail_url": "https://ig.example/thumb.jpg",
+             "media_url": "https://ig.example/full.mp4", "permalink": "https://instagram.com/p/abc/"},
+            {"id": "222222222222222", "timestamp": (posted - timedelta(hours=5)).isoformat() + "+0000",
+             "like_count": 2, "comments_count": 0, "media_url": "https://ig.example/other.jpg",
+             "permalink": "https://instagram.com/p/def/"},
+        ]}
+        return await performance(db, graph={"/ig1/media": media})
+
+    posts = {p["draft_id"]: p for p in run(scenario())["posts"]}
+    assert posts["bare"]["image_url"] == "https://ig.example/thumb.jpg"
+    assert posts["bare"]["post_url"] == "https://instagram.com/p/abc/"
+    assert posts["saved"]["image_url"] == "https://uri.example/own.png"
