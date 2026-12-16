@@ -317,6 +317,7 @@ async def list_messages(
     """One thread. The workspace filter is on the QUERY, not checked afterwards —
     a wrong id must return nothing rather than reveal that it exists."""
     from . import media
+    from .whatsapp import shown_text
     rows = await db[MESSAGES].find({
         "workspace_id": brand_ctx.get("brand_id"),
         "conversation_id": conversation_id,
@@ -325,7 +326,8 @@ async def list_messages(
     return {"messages": [{
         "id": str(r["_id"]),
         "direction": r.get("direction"),
-        "text": r.get("text", ""),
+        "text": shown_text(r.get("text", "")),
+        "edited": bool(r.get("edited")),
         "attachments": [media.for_display(a, recent=_is_recent(r.get("received_at")),
                                           message_id=str(r["_id"]), index=i)
                         for i, a in enumerate(r.get("attachments") or []) if isinstance(a, dict)],
