@@ -1,13 +1,13 @@
 """Which model makes Uri's pictures: Seedream 5.5 first, GPT as the automatic backup.
 
 Every picture Uri asks OpenAI for (Create, regenerate, edit, Jane's ads, the visual engine) passes through
-app/core/ai_models.py. When Seedream is the main image model, that wrapper asks here first. If Seedream
+app/core/ai_models.py, and that wrapper asks here first: Seedream is always the main model. If Seedream
 makes the picture, the caller gets an OpenAI-shaped answer (data[0].b64_json, at the exact size it asked
 for), so nothing after it changes: logo, labels and cropping all run as before. If not, the same request
 goes to GPT, unchanged (Sunburst for edits, Flare for new pictures).
 
 GPT makes the picture, without trying Seedream, when:
-- Seedream isn't the main model (the switch below), or there is no OpenRouter key on this server;
+- there is no OpenRouter key on this server (Seedream starts by itself once the key is stored);
 - the caller said GPT only (video frames: frames of one video must match each other);
 - the request is something Seedream can't do: a mask ("paint only here"), a transparent background,
   more than one picture at a time, or more than 10 reference pictures;
@@ -17,10 +17,6 @@ GPT makes the picture, without trying Seedream, when:
 Seedream failing on one request (an error, no answer within 45 s, or its safety filter refusing it, e.g.
 a model smoking) sends that request to GPT.
 
-The switch is a file in this environment's media bucket, flipped from the admin Image test page:
-
-    s3://$S3_MEDIA_BUCKET/image-lab/engine-switch.json   {"main": "seedream" | "gpt"}
-
 Every picture is recorded (which model made it, how long it took, its cost, why GPT was used) under
 image-lab/engine-log/<day>/ for the page's panel.
 """
@@ -29,36 +25,54 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
+import sys
 import threading
 import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any
 
-SWITCH_KEY = "image-lab/engine-switch.json"
 LOG = "image-lab/engine-log/"
-CHECK_EVERY = 30              # seconds between reads of the switch file
 TIMEOUT = 45                  # seconds Seedream gets before GPT takes over
 FAILS_TO_PAUSE = 3
 PAUSE = 5 * 60
 NO_CREDIT_PAUSE = 60 * 60
 
-# Set by callers whose pictures must come from GPT (video frames). The header form survives the
-# worker threads those calls run in: pass extra_headers=image_engine.GPT_ONLY to images.edit/generate.
+# Video stays on GPT for now: frames of one video must match each other, and video hasn't been tested
+# with Seedream. Any picture asked for from the video code (a file named video_*.py, e.g.
+# video_creative_service.py, video_storyboard_service.py, video_production_service.py) goes straight to
+# GPT. Read from the call stack, so the video code itself needs no change; when video is ready for
+# Seedream, set VIDEO_ON_SEEDREAM = True.
+VIDEO_ON_SEEDREAM = False
+_VIDEO_CODE = re.compile(r"(^|/)video_[^/]*\.py$")
 _gpt_only: ContextVar[bool] = ContextVar("image_engine_gpt_only", default=False)
-GPT_ONLY_HEADER = "X-Uri-Image-Engine"
-GPT_ONLY = {GPT_ONLY_HEADER: "gpt"}
 
-_state: dict[str, Any] = {"at": -1e9, "main": "gpt", "fails": 0, "paused_until": 0.0, "pause_reason": "",
+
+def from_video(frame=None) -> bool:
+    """True when this picture is being made by the video code (anywhere up the call stack)."""
+    f = frame or sys._getframe(1)
+    while f is not None:
+        if _VIDEO_CODE.search(f.f_code.co_filename.replace("\\", "/")):
+            return True
+        f = f.f_back
+    return False
+
+
+def _video(frame=None) -> bool:
+    return not VIDEO_ON_SEEDREAM and (_gpt_only.get() or from_video(frame))
+
+
+_state: dict[str, Any] = {"fails": 0, "paused_until": 0.0, "pause_reason": "",
                           "alerted_at": None}
 _lock = threading.Lock()
 
 
 @contextmanager
 def gpt_only():
-    """Pictures made inside this block come from GPT whatever the switch says."""
+    """Pictures made inside this block come from GPT."""
     token = _gpt_only.set(True)
     try:
         yield
@@ -71,38 +85,12 @@ def _s3():
     return s3_upload._s3_client, s3_upload._S3_BUCKET
 
 
-def read_switch() -> dict:
-    try:
-        s3, bucket = _s3()
-        doc = json.loads(s3.get_object(Bucket=bucket, Key=SWITCH_KEY)["Body"].read()) if bucket else {}
-        return {"main": "seedream" if doc.get("main") == "seedream" else "gpt", "by": doc.get("by", ""),
-                "set_at": doc.get("set_at")}
-    except Exception:
-        return {"main": "gpt", "by": "", "set_at": None}
-
-
-def write_switch(main: str, by: str) -> dict:
-    s3, bucket = _s3()
-    doc = {"main": "seedream" if main == "seedream" else "gpt", "by": by,
-           "set_at": datetime.now(timezone.utc).isoformat()}
-    s3.put_object(Bucket=bucket, Key=SWITCH_KEY, Body=json.dumps(doc).encode(), ContentType="application/json")
-    _state["at"] = -1e9         # this process sees the change at once
-    with _lock:
-        _state.update(fails=0, paused_until=0.0, pause_reason="")
-    return doc
-
-
-def main_model() -> str:
-    """"seedream" or "gpt", as the switch says (re-read every 30 s)."""
-    now = time.monotonic()
-    if now - _state["at"] >= CHECK_EVERY:
-        _state.update(at=now, main=read_switch()["main"])
-    return _state["main"]
-
-
 def seedream_is_main() -> bool:
+    """True wherever Seedream can be used, i.e. this server has the OpenRouter key. Blocking at most
+    once every ten minutes (the key is cached), so call it from a worker thread."""
     try:
-        return main_model() == "seedream"
+        from app.core import seedream
+        return bool(seedream.key_now())
     except Exception:
         return False
 
@@ -117,13 +105,13 @@ def paused() -> str:
 
 def why_gpt(kwargs: dict) -> str:
     """Why this request goes straight to GPT; "" when Seedream should try it."""
-    if _gpt_only.get() or (kwargs.get("extra_headers") or {}).get(GPT_ONLY_HEADER) == "gpt":
+    if _video(sys._getframe(1)):
         return "video"
     from app.core import image_twin
     if image_twin.skip.get():
         return "image_test"           # the Image test page's own GPT side must be GPT
     if not seedream_is_main():
-        return "switched_off"
+        return "no_key"
     if kwargs.get("mask") is not None:
         return "mask"
     if str(kwargs.get("background") or "").lower() == "transparent":
@@ -248,19 +236,18 @@ def try_seedream(kwargs: dict, endpoint: str):
 
 
 async def try_seedream_async(kwargs: dict, endpoint: str):
-    """try_seedream() for OpenAI's async client, without blocking the event loop."""
-    reason = why_gpt(kwargs)
-    if reason:
-        gpt_used(endpoint, reason)
-        return None, reason
+    """try_seedream() for OpenAI's async client, run in a worker thread so the event loop never waits."""
     import asyncio
     import contextvars
+    # Checked here, where the video code's own coroutine is still on the call stack.
+    if _video(sys._getframe(1)):
+        return None, "video"
     ctx = contextvars.copy_context()
     return await asyncio.get_running_loop().run_in_executor(None, ctx.run, try_seedream, kwargs, endpoint)
 
 
-# Reasons that are just "the switch is off": not worth a log line each.
-_QUIET = {"switched_off", "video", "image_test"}
+# Reasons that aren't news (no key on this server, video, the Image test page): not worth a log line each.
+_QUIET = {"no_key", "video", "image_test"}
 
 
 def record(row: dict) -> None:
@@ -321,6 +308,4 @@ def summary(days: int = 1) -> dict:
 
 
 def status() -> dict:
-    sw = read_switch()
-    return {"main": sw["main"], "set_by": sw["by"], "set_at": sw["set_at"], "paused": paused(),
-            "timeout_seconds": TIMEOUT}
+    return {"main": "seedream" if seedream_is_main() else "gpt", "paused": paused(), "timeout_seconds": TIMEOUT}

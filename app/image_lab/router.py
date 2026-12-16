@@ -86,25 +86,11 @@ async def twin(body: TwinBody, admin_user: dict = Depends(verify_admin)):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-class EngineBody(BaseModel):
-    main: str  # "seedream" or "gpt"
-
-
 @router.get("/engine")
 async def engine(admin_user: dict = Depends(verify_admin)):
-    """Which model makes the app's pictures, and what happened to today's pictures."""
+    """Seedream makes the app's pictures (GPT as backup): what happened to today's pictures."""
     import asyncio
     loop = asyncio.get_running_loop()
     summary = await loop.run_in_executor(None, image_engine.summary)
-    return {"engine": image_engine.status(), "seedream_ready": bool(await seedream.resolve_key()), "today": summary}
-
-
-@router.post("/engine")
-async def set_engine(body: EngineBody, admin_user: dict = Depends(verify_admin)):
-    """Make Seedream the main image model (GPT steps in when it fails), or go back to GPT only."""
-    if body.main not in ("seedream", "gpt"):
-        raise HTTPException(status_code=400, detail="Choose seedream or gpt.")
-    if body.main == "seedream" and not await seedream.resolve_key():
-        raise HTTPException(status_code=400, detail="Seedream isn't set up on this server yet (no OpenRouter key).")
-    image_engine.write_switch(body.main, _who(admin_user))
-    return {"engine": image_engine.status()}
+    engine = await loop.run_in_executor(None, image_engine.status)
+    return {"engine": engine, "seedream_ready": bool(await seedream.resolve_key()), "today": summary}

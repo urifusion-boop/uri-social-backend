@@ -33,7 +33,7 @@ def world(monkeypatch):
         return {"image": _png(), "cost": 0.02, "seconds": 12.0}
 
     monkeypatch.setattr(seedream, "generate_sync", fake_seedream)
-    monkeypatch.setattr(image_engine, "main_model", lambda: state["main"])
+    monkeypatch.setattr(image_engine, "seedream_is_main", lambda: state["main"] == "seedream")
     monkeypatch.setattr(image_engine, "record", lambda row: calls["records"].append(row))
     monkeypatch.setattr(image_engine, "_alert_out_of_credit", lambda: calls.__setitem__("alerts", calls["alerts"] + 1))
     monkeypatch.setattr(image_capture, "snapshot", lambda *a, **k: None)
@@ -109,7 +109,6 @@ def test_out_of_credit_pauses_seedream_and_tells_the_team_once(world):
     ({"mask": b"m"}, "mask"),
     ({"background": "transparent"}, "transparent"),
     ({"n": 2}, "several_pictures"),
-    ({"extra_headers": image_engine.GPT_ONLY}, "video"),
 ])
 def test_requests_seedream_cannot_do_go_straight_to_gpt(world, extra, reason):
     calls, _ = world
@@ -124,7 +123,7 @@ def test_more_than_ten_references_go_to_gpt(world):
     assert calls["seedream"] == [] and len(calls["gpt"]) == 1
 
 
-def test_switched_off_means_gpt_only_and_nothing_is_recorded(world):
+def test_a_server_without_the_openrouter_key_just_uses_gpt(world):
     calls, state = world
     state["main"] = "gpt"
     calls["generate"](None, model="gpt-image-2", prompt="x", size="1024x1024")
@@ -161,8 +160,68 @@ def test_auto_size_keeps_seedreams_own_size():
     assert Image.open(io.BytesIO(image_engine._fit(_png(), "auto", "png"))).size == (1344, 1680)
 
 
-def test_video_calls_are_marked_gpt_only():
+def _run_as(filename: str, source: str, names: dict):
+    """Run `source` as if it were code in `filename` (the call stack then shows that file)."""
+    exec(compile(source, filename, "exec"), names)
+    return names
+
+
+def test_pictures_asked_for_by_the_video_code_go_to_gpt(world):
+    calls, _ = world
+    names = _run_as("/app/app/agents/social_media_manager/services/video_storyboard_service.py",
+                    "def make(edit):\n    return edit(None, model='gpt-image-1', prompt='frame', size='1024x1536')\n",
+                    {})
+    names["make"](calls["edit"])
+    assert calls["seedream"] == [] and len(calls["gpt"]) == 1
+
+
+def test_video_code_on_a_worker_thread_still_goes_to_gpt(world):
+    """The video code makes its pictures in run_in_executor, as in video_creative_service.py."""
+    calls, _ = world
+    names = _run_as("/app/app/agents/social_media_manager/services/video_creative_service.py",
+                    "import asyncio\n"
+                    "async def make(gen):\n"
+                    "    loop = asyncio.get_running_loop()\n"
+                    "    return await loop.run_in_executor(None, lambda: gen(None, model='gpt-image-2', prompt='p', size='1024x1536'))\n",
+                    {})
+    asyncio.run(names["make"](calls["generate"]))
+    assert calls["seedream"] == [] and len(calls["gpt"]) == 1
+
+
+def test_the_async_video_client_goes_to_gpt(world):
+    """video_production_service.py awaits AsyncOpenAI().images.generate directly."""
+    calls, _ = world
+
+    async def gpt(self, *args, **kwargs):
+        calls["gpt"].append(kwargs)
+        return _GptResp()
+    wrapped = ai_models._wrap(gpt, ai_models.adapt_image_generate, "generate")
+    names = _run_as("/app/app/agents/social_media_manager/services/video_production_service.py",
+                    "async def make(gen):\n    return await gen(None, model='gpt-image-2', prompt='p', size='1024x1536')\n",
+                    {})
+    asyncio.run(names["make"](wrapped))
+    assert calls["seedream"] == [] and len(calls["gpt"]) == 1
+
+
+def test_ordinary_post_pictures_are_not_mistaken_for_video(world):
+    calls, _ = world
+    names = _run_as("/app/app/agents/social_media_manager/services/image_content_service.py",
+                    "def make(gen):\n    return gen(None, model='gpt-image-2', prompt='post', size='1024x1024')\n",
+                    {})
+    names["make"](calls["generate"])
+    assert len(calls["seedream"]) == 1 and calls["gpt"] == []
+
+
+def test_the_video_files_are_untouched():
     import pathlib
     root = pathlib.Path(__file__).resolve().parents[1] / "app/agents/social_media_manager/services"
-    for name, n in (("video_creative_service.py", 2), ("video_storyboard_service.py", 1), ("video_production_service.py", 1)):
-        assert (root / name).read_text().count("extra_headers=image_engine.GPT_ONLY") == n, name
+    for name in ("video_creative_service.py", "video_storyboard_service.py", "video_production_service.py"):
+        assert "image_engine" not in (root / name).read_text(), name
+
+
+def test_seedream_is_main_by_itself_wherever_the_key_is(monkeypatch):
+    """No switch: having the OpenRouter key is what makes Seedream the main model."""
+    monkeypatch.setattr(seedream, "key_now", lambda: "sk-or-test")
+    assert image_engine.seedream_is_main() is True and image_engine.status()["main"] == "seedream"
+    monkeypatch.setattr(seedream, "key_now", lambda: "")
+    assert image_engine.seedream_is_main() is False and image_engine.why_gpt({"prompt": "x"}) == "no_key"
