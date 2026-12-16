@@ -126,7 +126,7 @@ def test_the_request_names_the_exact_scene_count_and_carries_the_pipeline_rules(
     assert "Bukka Express" in user and "A testimonial for our jollof" in user
     system = " ".join(msgs[0]["content"].split())      # the prompt wraps lines; compare the words
     for rule in ("ONE fixed outfit", "WORD FOR WORD", "8 words or fewer", "Brand colours go on the logo",
-                 "ONLY when the idea calls for someone speaking to camera", "about 12 words at most"):
+                 "ONLY when the idea calls for someone speaking to camera", "10 words at most"):
         assert rule in system, rule
 
 

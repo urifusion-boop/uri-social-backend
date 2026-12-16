@@ -121,7 +121,8 @@ excellent video director would hand to a crew. Fill every field below; the app l
     says: the exact words a person speaks to camera in this scene, or empty. Use this ONLY when the idea calls for
       someone speaking to camera (a testimonial, a founder, a how-to). Then write ONE continuous spoken script
       split across the scenes like one take cut into pieces, in natural spoken language (a Lagos customer sounds
-      like one), short enough to say in 5 seconds (about 12 words at most). No spoken lines if nobody speaks.
+      like one), short enough to say slowly and calmly in 5 seconds (10 words at most; a rushed voiceover is the
+      most common complaint). No spoken lines if nobody speaks.
     caption: the on-screen text for this scene, 8 words or fewer, or empty. It is drawn onto the video afterwards.
 - sound: the voice (tone, and accent if the market implies one), the music style or none, the key sound effects.
   Never name a copyrighted song.
