@@ -1,4 +1,4 @@
-from app.core import ai_models
+from app.core import ai_models, image_engine
 import asyncio
 import base64
 import json
@@ -319,6 +319,7 @@ class VideoStoryboardService:
             resp = await loop.run_in_executor(
                 None,
                 lambda: openai_client.images.edit(
+                    extra_headers=image_engine.GPT_ONLY,  # video frames must match each other: always GPT
                     image=img_file,
                     model=ai_models.IMAGE_EDIT,
                     prompt=prompt,

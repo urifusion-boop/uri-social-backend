@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
-from app.core import ai_models
+from app.core import ai_models, image_engine
 from app.database import get_db
 from app.services.AIService import client as openai_client
 from app.utils.s3_upload import upload_bytes
@@ -581,6 +581,7 @@ class VideoCreativeService:
                 return await loop.run_in_executor(
                     None,
                     lambda: openai_client.images.edit(
+                        extra_headers=image_engine.GPT_ONLY,  # video frames must match each other: always GPT
                         image=files if len(files) > 1 else files[0],
                         model=ai_models.IMAGE_EDIT,
                         prompt=text,
@@ -644,6 +645,7 @@ class VideoCreativeService:
                 resp = await loop.run_in_executor(
                     None,
                     lambda: openai_client.images.generate(
+                        extra_headers=image_engine.GPT_ONLY,  # video frames must match each other: always GPT
                         model=ai_models.IMAGE_GENERATE,
                         prompt=prompt,
                         n=1,
