@@ -17,6 +17,12 @@ GPT makes the picture, without trying Seedream, when:
 Seedream failing on one request (an error, no answer within 45 s, or its safety filter refusing it, e.g.
 a model smoking) sends that request to GPT.
 
+The logo corner: the app tells the model to keep the Brand Playbook's logo corner plain, because the real
+logo is pasted there afterwards (ImageContentService.build_logo_space_note). Seedream sometimes puts the
+headline there anyway, and the logo then lands on the text. So when the prompt names a logo corner and
+Seedream's picture has something in it, Seedream makes the picture once more; if the corner is still
+not plain, GPT makes it. The logo itself never moves from where the brand put it.
+
 Every picture is recorded (which model made it, how long it took, its cost, why GPT was used) under
 image-lab/engine-log/<day>/ for the page's panel.
 """
@@ -208,6 +214,40 @@ def _alert_out_of_credit() -> None:
         pass
 
 
+# The app's logo-corner instruction, as both of its prompt writers word it
+# (ImageContentService.build_logo_space_note and the default path in _generate_platform_image):
+# "KEEP THE TOP-LEFT CORNER PLAIN: ... (about 18% width × 18% height)".
+_LOGO_NOTE = re.compile(
+    r"KEEP THE (TOP|BOTTOM)-(LEFT|RIGHT|CENTER)(?: CORNER)? PLAIN.*?about (\d+)% width \S (\d+)% height", re.S)
+# How busy that area may be (variance of the Laplacian: sharp detail such as letters scores high). Plain
+# corners measured 1 to 70 on staging posts; a headline under the logo measured 250 to 465.
+LOGO_BUSY = 150.0
+LOGO_TRIES = 2
+
+
+def logo_spot(prompt: Any):
+    """(position, width share, height share) of the corner the prompt keeps plain for the logo, or None."""
+    m = _LOGO_NOTE.search(prompt if isinstance(prompt, str) else "")
+    if not m:
+        return None
+    return f"{m.group(1).lower()}_{m.group(2).lower()}", int(m.group(3)) / 100, int(m.group(4)) / 100
+
+
+def logo_spot_busyness(picture: bytes, spot) -> float:
+    """How much detail is in the logo corner of the picture: about 0 for plain background."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    position, share_w, share_h = spot
+    grey = np.array(Image.open(io.BytesIO(picture)).convert("L"))
+    h, w = grey.shape
+    rw, rh = max(1, int(w * share_w)), max(1, int(h * share_h))
+    x = 0 if position.endswith("left") else (w - rw if position.endswith("right") else (w - rw) // 2)
+    y = 0 if position.startswith("top") else h - rh
+    return float(cv2.Laplacian(grey[y:y + rh, x:x + rw], cv2.CV_64F).var())
+
+
 def try_seedream(kwargs: dict, endpoint: str):
     """The picture from Seedream, as OpenAI would have returned it, or (None, reason) for GPT to make it.
     Blocking: called where OpenAI's own call would block. Never raises."""
@@ -217,21 +257,40 @@ def try_seedream(kwargs: dict, endpoint: str):
         return None, reason
     from app.core import image_capture, seedream
     start = time.monotonic()
+    spot = logo_spot(kwargs.get("prompt"))
+    spent, tries, busy = 0.0, 0, None
     try:
         images = [b for b in (image_capture._bytes_of(i) for i in _images(kwargs)) if b]
-        out = seedream.generate_sync(kwargs["prompt"], images, kwargs.get("size"), timeout=TIMEOUT)
-        picture = _fit(out["image"], kwargs.get("size"), str(kwargs.get("output_format") or "png"))
+        while True:
+            tries += 1
+            out = seedream.generate_sync(kwargs["prompt"], images, kwargs.get("size"), timeout=TIMEOUT)
+            spent += seedream.expected_cost(len(images)) if out.get("cost") is None else round(out["cost"] * (1 + seedream.FEE), 4)
+            picture = _fit(out["image"], kwargs.get("size"), str(kwargs.get("output_format") or "png"))
+            if not spot:
+                break
+            busy = round(logo_spot_busyness(picture, spot), 1)
+            if busy <= LOGO_BUSY:
+                break
+            print(f"[image-engine] Seedream put something in the {spot[0]} logo corner (busyness {busy}), "
+                  f"try {tries} of {LOGO_TRIES}", flush=True)
+            if tries >= LOGO_TRIES:
+                _worked()  # Seedream answered; this isn't a failure for the pause count
+                record({"engine": "gpt", "endpoint": endpoint, "reason": "logo_corner", "tries": tries,
+                        "logo_busyness": busy, "seedream_cost": round(spent, 4),
+                        "seedream_seconds": round(time.monotonic() - start, 1), "references": len(images)})
+                return None, "logo_corner"
     except Exception as e:
         reason = _failed(e)
         print(f"[image-engine] Seedream failed ({reason}), GPT makes this picture: {type(e).__name__}: "
               f"{str(e)[:160]}", flush=True)
         record({"engine": "gpt", "endpoint": endpoint, "reason": reason, "seedream_seconds":
-                round(time.monotonic() - start, 1), "references": len(_images(kwargs))})
+                round(time.monotonic() - start, 1), "references": len(_images(kwargs)),
+                **({"seedream_cost": round(spent, 4)} if spent else {})})
         return None, reason
     _worked()
-    record({"engine": "seedream", "endpoint": endpoint, "seconds": out.get("seconds"),
-            "cost": seedream.expected_cost(len(images)) if out.get("cost") is None else round(out["cost"] * (1 + seedream.FEE), 4),
-            "references": len(images), "size": kwargs.get("size")})
+    record({"engine": "seedream", "endpoint": endpoint, "seconds": round(time.monotonic() - start, 1),
+            "cost": round(spent, 4), "references": len(images), "size": kwargs.get("size"),
+            **({"tries": tries} if tries > 1 else {}), **({"logo_busyness": busy} if busy is not None else {})})
     return _response(picture), ""
 
 
@@ -301,7 +360,10 @@ def summary(days: int = 1) -> dict:
     secs = sorted(float(r["seconds"]) for r in made if r.get("seconds") is not None)
     return {
         "pictures": len(rows), "seedream": len(made), "gpt": len(fell), "gpt_reasons": reasons,
-        "seedream_cost": round(sum(float(r.get("cost") or 0) for r in made), 4),
+        # Includes Seedream pictures that were made and then not used (logo corner not plain, two tries).
+        "seedream_cost": round(sum(float(r.get("cost") or 0) for r in made)
+                               + sum(float(r.get("seedream_cost") or 0) for r in fell), 4),
+        "seedream_retries": sum(1 for r in rows if (r.get("tries") or 1) > 1),
         "seedream_median_seconds": secs[len(secs) // 2] if secs else None,
         "recent": sorted(rows, key=lambda r: r.get("at", ""), reverse=True)[:20],
     }
