@@ -38,7 +38,7 @@ def world(monkeypatch):
     monkeypatch.setattr(image_engine, "_alert_out_of_credit", lambda: calls.__setitem__("alerts", calls["alerts"] + 1))
     monkeypatch.setattr(image_capture, "snapshot", lambda *a, **k: None)
     monkeypatch.setattr(image_twin, "snapshot", lambda *a, **k: None)
-    image_engine._state.update(fails=0, paused_until=0.0, pause_reason="", alerted_at=0.0)
+    image_engine._state.update(fails=0, paused_until=0.0, pause_reason="", alerted_at=None)
 
     def gpt(self, *args, **kwargs):
         calls["gpt"].append(kwargs)
