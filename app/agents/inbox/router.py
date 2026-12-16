@@ -390,10 +390,12 @@ async def reply_to_conversation(
     text: str = Body(..., embed=True),
     idempotency_key: str = Body("", embed=True),
     suggestion_id: str = Body("", embed=True),
+    pictures: list = Body([], embed=True),
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
     brand_ctx: dict = Depends(get_active_brand_context),
 ) -> dict:
-    """Send an agent's reply.
+    """Send an agent's reply. pictures: photos to send after it, [{item_id, index}] from the catalog or
+    [{upload_id}] uploaded by the team (POST .../photo); only this business's own are sent.
 
     A refusal (closed window, unknown thread) is a 4xx with a reason the composer can
     show. A provider failure is NOT an error here — it is a recorded delivery state,
@@ -405,7 +407,9 @@ async def reply_to_conversation(
         {"_id": ObjectId(conversation_id), "workspace_id": workspace_id}
     ) if ObjectId.is_valid(conversation_id) else None
     from .accounts import account_for
+    from . import pictures as photos
     account = await account_for(db, conv)
+    chosen = await photos.resolve(db, workspace_id, pictures)
 
     try:
         record = await send_reply(
@@ -414,6 +418,7 @@ async def reply_to_conversation(
             actor_id=brand_ctx.get("user_id", ""),
             transport=meta_transport,
             account=account or {},
+            pictures=chosen,
         )
     except SendRefused as e:
         raise HTTPException(status_code=409 if e.reason == "window_closed" else 400,
@@ -431,7 +436,56 @@ async def reply_to_conversation(
         "delivery": record.get("delivery"),
         "provider_message_id": record.get("provider_message_id", ""),
         "failure_reason": record.get("failure_reason", ""),
+        "pictures": [{"name": p["name"], "delivery": p["delivery"], "failure_reason": p["failure_reason"]}
+                     for p in record.get("pictures") or []],
     }
+
+
+@router.post("/conversations/{conversation_id}/photo", status_code=201)
+async def upload_team_photo(
+    conversation_id: str,
+    data_url: str = Body(..., embed=True),
+    name: str = Body("", embed=True),
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """A photo from the team member's own device, to send in this chat: {data_url} of a PNG, JPG or
+    WEBP up to 10 MB. Returns {upload_id, url, name}; send it with the reply as pictures=[{upload_id}]."""
+    workspace_id = brand_ctx.get("brand_id")
+    conv = await db[CONVERSATIONS].find_one(
+        {"_id": ObjectId(conversation_id), "workspace_id": workspace_id}
+    ) if ObjectId.is_valid(conversation_id) else None
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    from . import pictures as photos
+    if not photos.can_send_pictures(conv):
+        raise HTTPException(status_code=400, detail="Photos can only be sent in private chats, not comments.")
+    head, _, b64 = data_url.partition(",")
+    if not head.startswith(("data:image/png;", "data:image/jpeg;", "data:image/jpg;", "data:image/webp;")) or not b64:
+        raise HTTPException(status_code=400, detail="Use a PNG, JPG or WEBP photo.")
+    import base64 as _b64
+    try:
+        raw = _b64.b64decode(b64, validate=False)
+    except Exception:
+        raise HTTPException(status_code=400, detail="That photo couldn't be read.")
+    try:
+        return await photos.save_team_photo(db, workspace_id, conversation_id, raw, name,
+                                            brand_ctx.get("user_id", ""))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/catalog-pictures")
+async def catalog_pictures(
+    q: str = "",
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """Catalog items with photos, for the reply box's Product photo picker: matching `q` first."""
+    from . import pictures as photos
+    items = await photos.items_with_pictures(db, brand_ctx.get("brand_id"), q[:100])
+    return {"items": [{"item_id": str(i["_id"]), "name": i["name"], "caption": photos.caption_for(i),
+                       "pictures": photos.item_pictures(i)[:10]} for i in items]}
 
 
 @router.post("/channels/replace/begin")

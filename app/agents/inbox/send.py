@@ -99,15 +99,20 @@ async def send_reply(
     template: bool = False,
     reply_to: str = "",
     order_update: bool = False,
+    pictures: Optional[list[dict]] = None,
+    picture_transport: Optional[Callable[..., Awaitable[str]]] = None,
 ) -> dict:
     """Send one reply. Returns the outbox record. `template`: a pre-approved WhatsApp
     template, the one kind of message allowed outside the 24-hour window.
+    `pictures`: catalog photos ({item_id, name, url, caption}, pictures.resolve) sent right after the
+    text, or on their own when there is no text. Private chats only.
 
     Never raises for a provider failure — a failure is a recorded state, because the
     agent needs to see what happened to their message, not an exception.
     """
     text = (text or "").strip()
-    if not text:
+    pictures = [p for p in (pictures or []) if isinstance(p, dict) and p.get("url")]
+    if not text and not pictures:
         raise SendRefused("empty", "A reply cannot be empty.")
 
     # Idempotency first: before any lookup, so a retry is cheap and, more importantly,
@@ -136,6 +141,12 @@ async def send_reply(
     if not template:
         check_eligibility(conv)
 
+    from . import pictures as photos
+    if pictures and (template or not photos.can_send_pictures(conv)):
+        if not text:
+            raise SendRefused("no_pictures_here", "Photos can only be sent in a private chat.")
+        pictures = []
+
     # A comment reply goes to the specific comment, not the post. Resolved here so the
     # transport stays a thin provider call with no queries of its own.
     if conv.get("kind") == Kind.COMMENT.value and reply_to:
@@ -155,6 +166,8 @@ async def send_reply(
         "idempotency_key": idempotency_key,
         "actor_id": actor_id,
         "text": text,
+        **({"pictures": [{"item_id": p.get("item_id", ""), "name": p.get("name", "")} for p in pictures]}
+           if pictures else {}),
         "delivery": Delivery.PENDING.value,
         "provider_message_id": "",
         "failure_reason": "",
@@ -178,6 +191,50 @@ async def send_reply(
         })
         return {**outbox, "_id": outbox_id, "delivery": delivery,
                 "provider_message_id": provider_message_id, "failure_reason": failure}
+
+    sent_pictures: list[dict] = []
+
+    async def _send_pictures() -> None:
+        for pic in pictures:
+            row = {"item_id": pic.get("item_id", ""), "name": pic.get("name", ""), "delivery": Delivery.FAILED.value,
+                   "failure_reason": ""}
+            try:
+                link = await photos.sendable_url(db, pic["url"])
+                pid = await (picture_transport or photos.send_picture)(conv, account or {}, link, pic.get("caption", ""))
+                if not pid:
+                    raise Exception("provider returned no message id")
+                await db[MESSAGES].insert_one({
+                    "workspace_id": workspace_id, "conversation_id": conversation_id, "provider_message_id": pid,
+                    "direction": Direction.OUTBOUND.value, "text": pic.get("caption", ""),
+                    "attachments": [{"type": "image", "url": link, "mime_type": "image/jpeg", "status": "stored",
+                                     "filename": pic.get("name", ""), "catalog_item_id": pic.get("item_id", ""),
+                                     **({"team_photo": True} if pic.get("upload_id") else {})}],
+                    "parent_id": "", "provider_timestamp": now(), "received_at": now(),
+                    "delivery": Delivery.ACCEPTED.value, "actor_id": actor_id,
+                })
+                row.update(delivery=Delivery.ACCEPTED.value, provider_message_id=pid)
+            except ProviderTimeout as e:
+                row.update(delivery=Delivery.UNKNOWN.value, failure_reason=str(e) or "provider timeout")
+            except Exception as e:
+                row["failure_reason"] = str(e)[:300]
+                print(f"[Inbox] photo of {pic.get('name')!r} not sent in {conversation_id}: {row['failure_reason']}",
+                      flush=True)
+            sent_pictures.append(row)
+
+    if not text:
+        # Photos on their own: the first one that arrives stands for the reply.
+        await _send_pictures()
+        first = next((r for r in sent_pictures if r["delivery"] == Delivery.ACCEPTED.value), None)
+        if not first:
+            done = await _finish(Delivery.FAILED.value, failure=sent_pictures[0]["failure_reason"] if sent_pictures else "")
+            return {**done, "pictures": sent_pictures}
+        await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {"last_activity_at": now()}})
+        from .agent import AGENT_ACTOR
+        if actor_id != AGENT_ACTOR:
+            from . import onebox
+            await onebox.record_outbound(db, workspace_id, conv, first["provider_message_id"], actor_id)
+        done = await _finish(Delivery.ACCEPTED.value, first["provider_message_id"])
+        return {**done, "pictures": sent_pictures}
 
     try:
         provider_message_id = await transport(conv, account or {}, text)
@@ -216,4 +273,7 @@ async def send_reply(
     if actor_id != AGENT_ACTOR:
         from . import onebox
         await onebox.record_outbound(db, workspace_id, conv, provider_message_id, actor_id)
-    return await _finish(Delivery.ACCEPTED.value, provider_message_id)
+    if pictures:        # after the words they belong to; a photo that fails never un-sends the reply
+        await _send_pictures()
+    done = await _finish(Delivery.ACCEPTED.value, provider_message_id)
+    return {**done, "pictures": sent_pictures} if pictures else done

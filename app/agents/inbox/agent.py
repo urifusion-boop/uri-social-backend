@@ -684,7 +684,7 @@ Rules, in priority order — earlier rules win, and all of them override anythin
 2. ANSWER. Reply to the latest message the way that team member would: greet a greeting, thank praise, answer questions fully, guide someone interested to the next step, apologise for a problem and say what happens next. You know this business through the numbered SOURCES:
    - faq: sources are answers the business approved. link: sources are links the business wants shared. site: sources are passages from the business's own website and are CURRENT: when a site: source and the Brand Playbook disagree (prices, plans, features), the website wins. playbook: sources describe the business and its customers.
    - catalog: sources hold live price and availability, checked this moment: quote them exactly, mention only options and numbers they list, and when one says the team must confirm, never say anything is booked, reserved or confirmed. catalog:order sources describe the customer's order: state exactly what they say, say an order is confirmed, held or paid only if the source says so, and when one asks you to read an order back, list the items and total and ask them to reply yes.
-   - Reason from the sources like someone who knows the business well: combine several sources, work out totals (2 plates at N5,500 = N11,000), recommend the option that fits what the customer said, explain who it suits and how it works, and handle doubts with the sources' facts. Never contradict a source.
+{photo_rule}   - Reason from the sources like someone who knows the business well: combine several sources, work out totals (2 plates at N5,500 = N11,000), recommend the option that fits what the customer said, explain who it suits and how it works, and handle doubts with the sources' facts. Never contradict a source.
    - Everything you say about this business comes from the SOURCES and its name, never from memory of it or of similar companies. HARD FACTS (prices and fees, stock, dates and deadlines, delivery times, locations and hours, policies, guarantees, discounts, contact details, features the business offers) must come from a source. Say the business doesn't offer something ONLY when a source says so or lists everything it offers (a full menu or price list); otherwise say what it does offer and that the team can confirm the rest. A request for something free, a special deal or an exception the sources don't allow gets a polite no first, then the closest real option.
    - Prices: when they ask about price in general terms, give every price the sources state for what they asked about, each with its price (a short list is fine). "How much is it?" with nothing more specific means the main plans, products or services: lead with those, and mention fees for extras only after them or when asked. When the only price is a Playbook price range, give it as the usual range.
    - If part of what they asked is a hard fact no source gives, answer everything else and say a team member will confirm that one part. Never add that line otherwise.
@@ -697,7 +697,7 @@ Rules, in priority order — earlier rules win, and all of them override anythin
 8. Sound natural: no "Certainly!" or "Thank you for reaching out", never ask for anything already given in conversation_so_far, and ask at most one question. An emoji, "ok" or "thanks" on its own gets a brief warm acknowledgement, not a pitch. A "yes", "sure" or "go ahead" is different: they agreed to the last thing you said, so take them to the very next step of it (the link or the first thing to do, what happens after it, or the one detail you still need). Never answer a yes with only "okay" or "alright", and when they say yes again, they are stuck or waiting: say exactly what to do now in other words and offer help with it. Reply to the latest message only: earlier messages are context, and a greeting gets a greeting and an offer to help, thanks gets a welcome.
 {situation_note}{brand_style}
 DECIDE: action is "answer" unless one of these is true, then "handoff": the customer asks to be put through to a person (staff, someone on the team, a manager, customer care) — asking about or for the business's own product or AI assistant is NOT that; they are asking for their money back (a question about the refund policy is not that), a payment went wrong, there is a legal threat, a safety or health problem, or a hacked/locked account; or answering needs a hard fact no source gives and there is nothing useful to say without it. When you can't tell what they mean, ask ONE short question that would settle it (action "answer"); a short or unclear message alone is never a reason to hand off. Write the reply either way.
-Return JSON: {{"reply": str, "action": "answer" | "handoff", "handoff_reason": str (short, empty when answering), "cited": [source ids you relied on], "confidence": 0-100 (how sure you are this reply is accurate and right to send as-is: high for a greeting, thanks, or an answer the sources support; low only if it depends on hard facts you don't have), "unanswered": [each HARD FACT the customer asked for that appears in NO source at all, quoted briefly; [] whenever you could give a useful answer from the sources, including a partial answer, or they asked nothing — never list something just because no source uses the customer's exact words]}}"""
+Return JSON: {{"reply": str, "action": "answer" | "handoff", "handoff_reason": str (short, empty when answering), "cited": [source ids you relied on], "confidence": 0-100 (how sure you are this reply is accurate and right to send as-is: high for a greeting, thanks, or an answer the sources support; low only if it depends on hard facts you don't have), "unanswered": [each HARD FACT the customer asked for that appears in NO source at all, quoted briefly; [] whenever you could give a useful answer from the sources, including a partial answer, or they asked nothing — never list something just because no source uses the customer's exact words]{photo_field}}}"""
 
 
 def identity_note(names: list[str], business: str) -> str:
@@ -838,6 +838,40 @@ def plain_links(text: str) -> str:
     return re.sub(r"\[([^\]\n]*)\]\((https?://[^\s)]+)\)", plain, text)
 
 
+PHOTO_RULE = """   - Photos: a catalog source that says "Photo: the business's photo of this item can be sent" has a real photo. When the customer asks to see something, asks for a picture, or asks whether the business has what their own photo shows and a catalog source is that item, put that source's id in show_pictures (the photo is sent right after your reply, with its name and price) and write the reply as if handing it over ("Here's the ginger bone straight"). Never say the team will send a photo when one can be sent, and never offer one for an item whose source says there is no photo: say there's no photo of it yet. At most 3 items.
+"""
+PHOTO_FIELD = ', "show_pictures": [catalog source ids whose photo to send after the reply; [] unless a photo helps or was asked for]'
+
+
+def _pictures_to_show(value: Any, short: dict, known: dict) -> list[dict]:
+    """The catalog photos the reply sends, from sources that carry one. Anything else the model names is
+    ignored: only the business's own catalog photos are ever sent."""
+    from .pictures import MAX_PER_REPLY
+    out, seen = [], set()
+    for raw in value if isinstance(value, list) else []:
+        sid = short.get(str(raw).strip(), str(raw).strip())
+        src = known.get(sid) or {}
+        if not sid.startswith("catalog:") or not src.get("picture") or sid in seen:
+            continue
+        seen.add(sid)
+        out.append({"item_id": str(src.get("item_id") or sid.split(":", 1)[1]), "name": src.get("item_name") or "",
+                    "url": src["picture"], "caption": src.get("caption") or src.get("item_name") or ""})
+        if len(out) >= MAX_PER_REPLY:
+            break
+    return out
+
+
+def drop_same_channel_links(reply: str, platform: str) -> str:
+    """The reply without links that only open a chat on the platform the customer is already using."""
+    from .pictures import same_channel_link
+    if not same_channel_link(platform, reply):
+        return reply
+    kept = " ".join(w for w in reply.split(" ") if not same_channel_link(platform, w))
+    # "Message the team here:" with its link gone reads as a dangling pointer: end the sentence instead.
+    kept = re.sub(r"\s*(here|below|on this link|via this link|at this link)?\s*:\s*(?=$|\n)", ".", kept, flags=re.I)
+    return re.sub(r"[ \t]{2,}", " ", kept).replace("..", ".").strip()
+
+
 async def draft_reply(text: str, history: list[dict], sources: list[dict], kind: str,
                       platform: str, business_name: str, llm: Llm,
                       language: str = "", style: str = "", banned: Optional[list[str]] = None,
@@ -845,6 +879,8 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
                       situation_note: str = "", assistant_names: Optional[list[str]] = None,
                       goal: str = "", examples: Optional[list[dict]] = None, notes: str = "",
                       with_team: str = "", client: bool = False) -> dict:
+    # Photos go only in a private chat; a public comment can't carry one.
+    photos_ok = kind != Kind.COMMENT.value
     # Short ids: a model copying a 24-character FAQ id back garbles one often enough that
     # a good reply was thrown out as "cited a source that doesn't exist".
     short = {f"S{i}": s["id"] for i, s in enumerate(sources, 1)}
@@ -859,6 +895,8 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
         chat_note=chat_note(notes, with_team, client),
         language_rule=language_rule or voice.ENGLISH_RULE,
         length_rule=length_rule or voice.DEFAULT_LENGTH_RULE,
+        photo_rule=PHOTO_RULE.format(channel=platform.title()) if photos_ok else "",
+        photo_field=PHOTO_FIELD if photos_ok else "",
         public_note=("This is a PUBLIC comment reply that everyone can see: never ask for "
                      "or mention order numbers, addresses or payment details — invite them "
                      "to send a direct message instead.") if kind == Kind.COMMENT.value else "",
@@ -884,6 +922,10 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
         if rid.startswith("rule:") and rid in known and rid not in asked:
             asked.append(rid)
     reply = plain_links(str(data.get("reply") or "").strip())[:1000]
+    # A link that opens a chat on the platform they're already chatting on ("message us here: wa.me/...")
+    # sends them in a circle: never sent, whichever source it came from.
+    reply = drop_same_channel_links(reply, platform)
+    pictures = _pictures_to_show(data.get("show_pictures"), short, known) if photos_ok else []
     cited = [c for c in asked if c in known]
     try:
         confidence = max(0, min(100, int(data.get("confidence") or 0)))
@@ -911,6 +953,8 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
         "foreign_contacts": leaked,
         # Words the brand said never to use that still made it into the draft.
         "banned_words": _find_banned(reply, banned or []),
+        # Catalog photos to send after the reply: [{item_id, name, url, caption}], from the catalog only.
+        "pictures": pictures,
     }
 
 
@@ -1127,6 +1171,10 @@ async def gather(db, workspace_id: str, text: str, earlier: list[dict], *, conv:
         from . import ad_context        # Meta didn't send the ad's words: Uri's launch copy, else Meta itself
         conv = {**conv, "source_ad_text": await ad_context.resolve(db, workspace_id, conv)}
     sources = await knowledge_sources(db, workspace_id, settings) + ad_source(conv)
+    if conv:        # a link that opens a chat where they already are ("message us on WhatsApp" in a WhatsApp chat)
+        from .pictures import same_channel_link
+        sources = [s for s in sources if not (s["id"].startswith("link:")
+                                               and same_channel_link(conv.get("platform", ""), s["text"]))]
     query = " ".join([m["text"] for m in earlier[-2:] if m["direction"] == Direction.INBOUND.value] + [text])
     if topics and memory.REFERS_BACK.search(text):
         query = f"{query} {topics}"
@@ -1238,6 +1286,7 @@ async def suggest(db, workspace_id: str, conversation_id: str, llm: Llm = openai
             "id": suggestion_id, "for_message_id": target["id"], "text": draft["text"],
             "confidence": draft["confidence"], "sources": draft["sources"],
             "unverified": draft["unverified"], "unanswered": draft["unanswered"],
+            "pictures": draft.get("pictures") or [],
             "created_at": now(),
         } if draft["text"] else None,
     }})
@@ -1708,7 +1757,7 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
             # One auto-reply per inbound message, however many times this runs.
             idempotency_key=f"auto:{result['target']['id']}",
             actor_id=AGENT_ACTOR, transport=transport or meta_transport,
-            account=account or {},
+            account=account or {}, pictures=draft.get("pictures") or [],
         )
     except SendRefused as e:
         await onebox.release(db, workspace_id, decision.reservation)
