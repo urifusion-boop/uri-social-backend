@@ -251,9 +251,9 @@ def _logo_prompt(position="top_left", size="large"):
 
 
 @pytest.mark.parametrize("position,size,expect", [
-    ("top_left", "large", ("top_left", 0.18, 0.18)),
-    ("bottom_right", "small", ("bottom_right", 0.10, 0.10)),
-    ("top_center", "medium", ("top_center", 0.13, 0.13)),  # the app writes 13% (int(0.14 * 100))
+    ("top_left", "large", ("top_left", 0.16)),
+    ("bottom_right", "small", ("bottom_right", 0.08)),
+    ("top_center", "medium", ("top_center", 0.12)),  # the app writes 13% here (int(0.14 * 100))
 ])
 def test_the_logo_corner_is_read_from_the_apps_own_instruction(position, size, expect):
     assert image_engine.logo_spot(_logo_prompt(position, size)) == expect
@@ -262,7 +262,7 @@ def test_the_logo_corner_is_read_from_the_apps_own_instruction(position, size, e
 def test_the_default_paths_own_wording_is_read_too():
     prompt = ("\n\n🚨 CRITICAL - KEEP THE BOTTOM-LEFT CORNER PLAIN:\nThe brand's real logo is added to the "
               "bottom-left corner after the image is made (about 14% width × 14% height). For that...")
-    assert image_engine.logo_spot(prompt) == ("bottom_left", 0.14, 0.14)
+    assert image_engine.logo_spot(prompt) == ("bottom_left", 0.12)
 
 
 def test_no_logo_instruction_means_no_check():
@@ -270,7 +270,7 @@ def test_no_logo_instruction_means_no_check():
 
 
 def test_a_plain_corner_measures_plain_and_a_headline_does_not():
-    spot = ("top_left", 0.18, 0.18)
+    spot = ("top_left", 0.16)
     assert image_engine.logo_spot_busyness(_png(), spot) < 1
     assert image_engine.logo_spot_busyness(_with_text_top_left(), spot) > image_engine.LOGO_BUSY
 
@@ -303,3 +303,16 @@ def test_the_logo_check_looks_only_at_the_brands_own_corner(world, monkeypatch):
                         {"image": _with_text_top_left(), "cost": 0.02, "seconds": 9})[1])
     calls["generate"](None, model="gpt-image-2", prompt=_logo_prompt("bottom_right"), size="1088x1360")
     assert len(calls["seedream"]) == 1 and calls["gpt"] == []
+
+
+def test_on_a_wide_picture_the_check_reaches_as_far_down_as_the_logo():
+    """LinkedIn: the logo is 16% of the width, so it reaches about a quarter of the way down. A headline
+    starting just below the top 18% (where the first version of this check stopped) is still under it."""
+    from PIL import ImageDraw
+    im = Image.new("RGB", (1728, 912), (30, 30, 30))
+    d = ImageDraw.Draw(im)
+    for col in range(12):
+        d.rectangle([60 + col * 22, 175, 70 + col * 22, 215], fill=(255, 255, 255))
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    assert image_engine.logo_spot_busyness(buf.getvalue(), ("top_left", 0.16)) > image_engine.LOGO_BUSY
