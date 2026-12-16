@@ -52,7 +52,7 @@ GPT_ONLY_HEADER = "X-Uri-Image-Engine"
 GPT_ONLY = {GPT_ONLY_HEADER: "gpt"}
 
 _state: dict[str, Any] = {"at": -1e9, "main": "gpt", "fails": 0, "paused_until": 0.0, "pause_reason": "",
-                          "alerted_at": 0.0}
+                          "alerted_at": None}
 _lock = threading.Lock()
 
 
@@ -187,7 +187,8 @@ def _failed(error: Exception) -> str:
     if status == 402 or "insufficient credit" in text or "more credits" in text or "insufficient_quota" in text:
         with _lock:
             _state.update(paused_until=time.monotonic() + NO_CREDIT_PAUSE, pause_reason="out_of_credit", fails=0)
-            tell = time.monotonic() - _state["alerted_at"] > NO_CREDIT_PAUSE
+            # None = never told (monotonic time can be small on a freshly started machine)
+            tell = _state["alerted_at"] is None or time.monotonic() - _state["alerted_at"] > NO_CREDIT_PAUSE
             if tell:
                 _state["alerted_at"] = time.monotonic()
         if tell:
