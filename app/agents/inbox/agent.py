@@ -342,6 +342,45 @@ def within_business_hours(hours: dict, at: Optional[datetime] = None) -> bool:
     return t >= open_t or t < close_t        # hours that run past midnight
 
 
+def hours_now(hours: dict, at: Optional[datetime] = None) -> dict:
+    """Whether Jane is inside the business's hours right now, and when that next changes, in the
+    business's own time: what Onebox shows so an owner knows why Jane is holding replies."""
+    at = at or now()
+    tz = ZoneInfo(hours["timezone"])
+    local = at.astimezone(tz)
+    open_now = within_business_hours(hours, at)
+
+    def bounds(day):
+        key = _DAY_KEYS[day.weekday()]
+        if not hours["days"].get(key):
+            return None
+        own = (hours.get("day_hours") or {}).get(key) or {}
+        o = dtime.fromisoformat(own.get("open") or hours["open"])
+        c = dtime.fromisoformat(own.get("close") or hours["close"])
+        start = datetime.combine(day, o, tz)
+        end = datetime.combine(day + timedelta(days=1) if c <= o else day, c, tz)
+        return start, end
+
+    change = None
+    for back in range(-1, 9):
+        b = bounds(local.date() + timedelta(days=back))
+        if not b:
+            continue
+        start, end = b
+        if open_now and start <= local < end:
+            change = end
+            break
+        if not open_now and start > local:
+            change = start
+            break
+    out = {"open": open_now, "timezone": hours["timezone"], "now": local.strftime("%H:%M")}
+    if change:
+        days = (change.date() - local.date()).days
+        out["changes_at"] = change.strftime("%H:%M")
+        out["changes_day"] = "today" if days == 0 else "tomorrow" if days == 1 else _DAY_KEYS[change.weekday()]
+    return out
+
+
 # ── Knowledge ────────────────────────────────────────────────────────────────
 
 async def list_knowledge(db, workspace_id: str) -> list[dict]:
@@ -1487,7 +1526,7 @@ async def _notify_onebox_blocked(db, workspace_id: str, conv: dict, decision) ->
 
 
 async def _to_a_person(db, workspace_id: str, conv: dict, message_id: str, settings: dict, reason: str,
-                       transport=None) -> None:
+                       transport=None, already_told: str = "") -> None:
     """Jane can't reply here (the chat is past its limit, or the AI failed): the customer and the owner
     both hear that a person takes it from here, instead of neither being told. No model is called."""
     from .accounts import account_for
@@ -1500,8 +1539,8 @@ async def _to_a_person(db, workspace_id: str, conv: dict, message_id: str, setti
     target = next((m for m in rows if m["id"] == message_id), None)
     if not target:
         return
-    line = ""
-    if not waiting and not _activity(rows, now(), conv)[1]:
+    line = already_told
+    if not line and not waiting and not _activity(rows, now(), conv)[1]:
         line = HOLDING_REPLIES["human"]
         try:
             record = await send_reply(db, workspace_id, str(conv["_id"]), line, idempotency_key=f"hold:{message_id}",
@@ -1787,6 +1826,11 @@ async def notify_needs_reply(db, workspace_id: str, conv: dict, title: str, mess
 MISSED_AFTER = timedelta(minutes=4)
 MISSED_WITHIN = timedelta(hours=2)
 COULD_NOT_ANSWER = "Jane couldn't reply because of a technical problem"
+# When the AI fails it is nearly always for a short while (a provider outage, or the OpenAI account
+# out of credit until it's topped up). Jane keeps trying for this long before a person is asked.
+KEEP_TRYING_FOR = timedelta(minutes=30)
+# Said once while she keeps trying: a reply is coming, without pretending a person has taken over.
+WAIT_LINE = "Thanks for your message! Give us a moment and we'll get back to you here shortly."
 
 
 async def pick_up_missed(db, at: Optional[datetime] = None, transport=None, llm: Llm = openai_json) -> int:
@@ -1800,7 +1844,11 @@ async def pick_up_missed(db, at: Optional[datetime] = None, transport=None, llm:
     for conv in rows:
         cid, ws = str(conv["_id"]), conv["workspace_id"]
         last = await db[MESSAGES].find({"workspace_id": ws, "conversation_id": cid}) \
-            .sort("received_at", -1).limit(1).to_list(1)
+            .sort("received_at", -1).limit(2).to_list(2)
+        # Jane's own "give us a moment" doesn't count as the chat being answered.
+        if len(last) == 2 and last[0].get("direction") == Direction.OUTBOUND.value \
+                and (last[0].get("text") or "") == WAIT_LINE:
+            last = last[1:]
         m = last[0] if last else None
         seen = _aware((m or {}).get("received_at"))
         if not m or m.get("direction") != Direction.INBOUND.value or m.get("picked_up") or conv.get("ai_blocked") \
@@ -1821,11 +1869,40 @@ async def pick_up_missed(db, at: Optional[datetime] = None, transport=None, llm:
             done += 1
         except Exception as e:
             print(f"[Inbox] couldn't pick up {m['_id']}: {type(e).__name__}: {str(e)[:160]}", flush=True)
-            # Twice is enough: a person hears about it, and so does the customer.
+            if at - seen < KEEP_TRYING_FOR:
+                # Try again on the next run. The customer hears once that a reply is coming, so a
+                # short outage ends with Jane answering them herself, not with a hand-over.
+                await db[MESSAGES].update_one({"_id": m["_id"]}, {"$set": {
+                    "picked_up": False, "wait_sent": True, "pickup_tries": int(m.get("pickup_tries") or 0) + 1}})
+                if not m.get("wait_sent"):
+                    await _ask_to_wait(db, ws, conv, str(m["_id"]), transport)
+                continue
+            # Still failing after all that: a person hears about it. The customer was already told
+            # a reply is coming, so they aren't sent a second, different line.
             await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {
                 "needs_human": True, "handoff_reason": COULD_NOT_ANSWER}})
-            await _to_a_person(db, ws, conv, str(m["_id"]), settings, COULD_NOT_ANSWER, transport)
+            await _to_a_person(db, ws, conv, str(m["_id"]), settings, COULD_NOT_ANSWER, transport,
+                               already_told=WAIT_LINE if m.get("wait_sent") else "")
     return done
+
+
+async def _ask_to_wait(db, workspace_id: str, conv: dict, message_id: str, transport=None) -> None:
+    """The one line a customer gets while Jane can't reach the AI. Nothing when a person is already
+    handling the chat or the customer is already waiting on the team."""
+    from .accounts import account_for
+    from .meta_transport import meta_transport
+    from .send import send_reply
+    if conv.get("assignee_id") or handover.open_handover(conv):
+        return
+    rows = await _history(db, workspace_id, str(conv["_id"]))
+    if _activity(rows, now(), conv)[1]:
+        return
+    try:
+        await send_reply(db, workspace_id, str(conv["_id"]), WAIT_LINE, idempotency_key=f"wait:{message_id}",
+                         actor_id=AGENT_ACTOR, transport=transport or meta_transport,
+                         account=await account_for(db, conv) or {})
+    except Exception as e:      # outside the 24-hour window, or the channel refused: retrying still goes on
+        print(f"[Inbox] couldn't send the wait line for {message_id}: {type(e).__name__}", flush=True)
 
 
 async def record_correction(db, workspace_id: str, conversation_id: str, intent: str,
