@@ -1095,10 +1095,11 @@ async def _history(db, workspace_id: str, conversation_id: str) -> list[dict]:
     sent_drafts = {((d.get("draft") or {}).get("text") or "").strip() for d in drafts
                    if (d.get("outcome") or {}).get("type") == "sent_as_is"} - {""}
     from .media import as_text
+    from .whatsapp import shown_text
 
     def text_of(r: dict) -> str:
         # Photos are read as their description, so Jane knows what the customer sent.
-        return " ".join(p for p in ((r.get("text") or "").strip(), as_text(r.get("attachments") or [])) if p)
+        return " ".join(p for p in (shown_text(r.get("text") or "").strip(), as_text(r.get("attachments") or [])) if p)
 
     return [{"id": str(r["_id"]), "direction": r.get("direction"), "text": text_of(r),
              "actor_id": r.get("actor_id", ""),
@@ -1348,6 +1349,12 @@ async def process_inbound(db, workspace_id: str, conversation_id: str, message_i
         if ObjectId.is_valid(message_id):
             await db[MESSAGES].update_one({"_id": ObjectId(message_id), "workspace_id": workspace_id},
                                           {"$set": {"reply_state": state}})
+    if ObjectId.is_valid(message_id) and (await db[MESSAGES].find_one(
+            {"_id": ObjectId(message_id), "workspace_id": workspace_id}, {"no_reply": 1}) or {}).get("no_reply"):
+        # WhatsApp didn't pass on what they sent (a view-once photo, a poll…): nothing to read, so
+        # Jane neither answers nor guesses who they are from it. The team sees the note.
+        await mark("done")
+        return {"status": "nothing_to_read", "reason": "WhatsApp didn't pass this message on"}
     await mark("working")
     try:
         out = await _answer(db, workspace_id, conversation_id, message_id, llm, transport)

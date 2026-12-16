@@ -116,3 +116,86 @@ def test_a_closed_window_says_to_use_a_template():
     with patch("app.agents.inbox.whatsapp.httpx.AsyncClient", return_value=cm):
         with pytest.raises(Exception, match="template"):
             run(whatsapp.send_text({"external_account_id": "PN1", "access_token": "T"}, "234", "hi"))
+
+
+# ── What WhatsApp doesn't pass on, edits and deletions (16 Dec) ──────────────
+
+def _msg(mid, kind, **extra):
+    return {"from": "2348011112222", "id": mid, "timestamp": "1760000000", "type": kind, **extra}
+
+
+def test_an_unsupported_message_says_what_it_was_and_where_to_see_it():
+    ev = parse_meta_event(hook([_msg("wamid.u1", "unsupported", unsupported={"type": "video_note"},
+                                     errors=[{"code": 131051, "title": "Message type unknown"}])]))[0]
+    assert ev["text"] == "[Sent a round video note that WhatsApp only shows on the phone. Open WhatsApp on your phone to see it.]"
+    assert ev["no_reply"] == "unsupported"
+
+
+def test_an_unsupported_message_with_no_kind_still_reads_plainly():
+    ev = parse_meta_event(hook([_msg("wamid.u2", "unsupported", errors=[
+        {"code": 131051, "details": "Message type is currently not supported."}])]))[0]
+    assert "[unsupported]" not in ev["text"] and "view-once photo" in ev["text"] and "Open WhatsApp" in ev["text"]
+
+
+@pytest.mark.parametrize("hint,label", [("view_once", "view-once"), ("poll_creation", "a poll"), ("event", "an event")])
+def test_the_kind_comes_from_whatever_whatsapp_says(hint, label):
+    ev = parse_meta_event(hook([_msg("wamid.k", "unsupported", unsupported={"type": hint})]))[0]
+    assert label in ev["text"]
+
+
+def test_messages_saved_before_this_read_the_same_way():
+    assert whatsapp.shown_text("[unsupported]").startswith("[Sent something")
+    assert "Edited an earlier message" in whatsapp.shown_text("[edit]")
+    assert whatsapp.shown_text("hello") == "hello"
+
+
+def _db():
+    return mongomock_motor.AsyncMongoMockClient()["t"]
+
+
+def _store(db, ev):
+    from app.agents.inbox.ingest import record_event
+    return run(record_event(db, "ws1", "acct1", "whatsapp", ev))
+
+
+def test_an_edit_changes_the_original_message_instead_of_arriving_as_edit():
+    db = _db()
+    first = parse_meta_event(hook([_msg("wamid.e1", "text", text={"body": "I want 2 trays"})]))[0]
+    assert _store(db, first)
+    edit = parse_meta_event(hook([_msg("wamid.e2", "edit", edit={
+        "original_message_id": "wamid.e1", "message": {"type": "text", "text": {"body": "I want 3 trays"}}})]))[0]
+    assert edit["edit_of"] == "wamid.e1" and edit["text"] == "I want 3 trays"
+    assert _store(db, edit) is None                      # no new message, so nothing for Jane
+    rows = run(db[MESSAGES].find({}).to_list(10))
+    assert len(rows) == 1 and rows[0]["text"] == "I want 3 trays"
+    assert rows[0]["edited"] is True and rows[0]["original_text"] == "I want 2 trays"
+
+
+def test_a_deleted_message_is_marked_deleted():
+    db = _db()
+    _store(db, parse_meta_event(hook([_msg("wamid.d1", "text", text={"body": "oops"})]))[0])
+    gone = parse_meta_event(hook([_msg("wamid.d2", "revoke", revoke={"original_message_id": "wamid.d1"})]))[0]
+    assert _store(db, gone) is None
+    row = run(db[MESSAGES].find_one({}))
+    assert row["text"] == "[Message deleted]" and row["deleted"] is True
+
+
+def test_an_edit_of_a_message_uri_never_had_arrives_as_a_normal_message():
+    db = _db()
+    edit = parse_meta_event(hook([_msg("wamid.e9", "edit", edit={
+        "original_message_id": "wamid.before", "message": {"type": "text", "text": {"body": "Is it still available?"}}})]))[0]
+    assert _store(db, edit)
+    assert run(db[MESSAGES].find_one({}))["text"] == "Is it still available?"
+
+
+def test_jane_neither_answers_nor_judges_a_message_she_cannot_read():
+    from app.agents.inbox import agent
+    db = _db()
+    mid = _store(db, parse_meta_event(hook([_msg("wamid.u3", "unsupported")]))[0])
+    conv = run(db["inbox_conversations"].find_one({})) or run(db[MESSAGES].find_one({}))
+
+    async def never(system, user):
+        raise AssertionError("Jane must not read this")
+    out = run(agent.process_inbound(db, "ws1", conv.get("conversation_id") or str(conv["_id"]), mid, never))
+    assert out["status"] == "nothing_to_read"
+    assert run(db[MESSAGES].find_one({}))["reply_state"] == "done"
