@@ -225,3 +225,81 @@ def test_seedream_is_main_by_itself_wherever_the_key_is(monkeypatch):
     assert image_engine.seedream_is_main() is True and image_engine.status()["main"] == "seedream"
     monkeypatch.setattr(seedream, "key_now", lambda: "")
     assert image_engine.seedream_is_main() is False and image_engine.why_gpt({"prompt": "x"}) == "no_key"
+
+
+# ── The Brand Playbook's logo corner ─────────────────────────────────────────────────────────────
+
+def _with_text_top_left(w=1344, h=1680):
+    """A plain picture with a headline drawn into its top-left corner."""
+    from PIL import ImageDraw
+    im = Image.new("RGB", (w, h), (200, 30, 90))
+    d = ImageDraw.Draw(im)
+    for row in range(6):
+        for col in range(14):
+            d.rectangle([20 + col * 16, 20 + row * 40, 28 + col * 16, 50 + row * 40], fill=(0, 0, 0))
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _logo_prompt(position="top_left", size="large"):
+    from app.agents.social_media_manager.services.image_content_service import ImageContentService
+    note = ImageContentService.build_logo_space_note({"logo_url": "https://x/logo.png", "logo_position": position,
+                                                       "logo_size": size})
+    return "Instagram post for a bakery." + note + "\n\n" + ImageContentService.build_logo_final_check(
+        {"logo_url": "https://x/logo.png", "logo_position": position, "logo_size": size})
+
+
+@pytest.mark.parametrize("position,size,expect", [
+    ("top_left", "large", ("top_left", 0.18, 0.18)),
+    ("bottom_right", "small", ("bottom_right", 0.10, 0.10)),
+    ("top_center", "medium", ("top_center", 0.13, 0.13)),  # the app writes 13% (int(0.14 * 100))
+])
+def test_the_logo_corner_is_read_from_the_apps_own_instruction(position, size, expect):
+    assert image_engine.logo_spot(_logo_prompt(position, size)) == expect
+
+
+def test_the_default_paths_own_wording_is_read_too():
+    prompt = ("\n\n🚨 CRITICAL - KEEP THE BOTTOM-LEFT CORNER PLAIN:\nThe brand's real logo is added to the "
+              "bottom-left corner after the image is made (about 14% width × 14% height). For that...")
+    assert image_engine.logo_spot(prompt) == ("bottom_left", 0.14, 0.14)
+
+
+def test_no_logo_instruction_means_no_check():
+    assert image_engine.logo_spot("A bakery post with a headline") is None
+
+
+def test_a_plain_corner_measures_plain_and_a_headline_does_not():
+    spot = ("top_left", 0.18, 0.18)
+    assert image_engine.logo_spot_busyness(_png(), spot) < 1
+    assert image_engine.logo_spot_busyness(_with_text_top_left(), spot) > image_engine.LOGO_BUSY
+
+
+def test_seedream_tries_again_when_it_puts_text_in_the_logo_corner(world, monkeypatch):
+    calls, _ = world
+    answers = [_with_text_top_left(), _png()]
+    monkeypatch.setattr(seedream, "generate_sync", lambda *a, **k: (calls["seedream"].append(1),
+                        {"image": answers.pop(0), "cost": 0.02, "seconds": 9})[1])
+    calls["generate"](None, model="gpt-image-2", prompt=_logo_prompt(), size="1088x1360")
+    assert len(calls["seedream"]) == 2 and calls["gpt"] == []
+    row = calls["records"][-1]
+    assert row["engine"] == "seedream" and row["tries"] == 2 and row["cost"] == round(2 * 0.02 * 1.055, 4)
+
+
+def test_gpt_makes_it_when_seedream_fills_the_logo_corner_twice(world, monkeypatch):
+    calls, _ = world
+    monkeypatch.setattr(seedream, "generate_sync", lambda *a, **k: (calls["seedream"].append(1),
+                        {"image": _with_text_top_left(), "cost": 0.02, "seconds": 9})[1])
+    calls["generate"](None, model="gpt-image-2", prompt=_logo_prompt(), size="1088x1360")
+    assert len(calls["seedream"]) == 2 and len(calls["gpt"]) == 1
+    row = calls["records"][-1]
+    assert row["engine"] == "gpt" and row["reason"] == "logo_corner" and row["seedream_cost"] > 0
+    assert image_engine._state["fails"] == 0  # Seedream answered: not counted towards a pause
+
+
+def test_the_logo_check_looks_only_at_the_brands_own_corner(world, monkeypatch):
+    calls, _ = world  # text top-left, logo bottom-right: nothing to redo
+    monkeypatch.setattr(seedream, "generate_sync", lambda *a, **k: (calls["seedream"].append(1),
+                        {"image": _with_text_top_left(), "cost": 0.02, "seconds": 9})[1])
+    calls["generate"](None, model="gpt-image-2", prompt=_logo_prompt("bottom_right"), size="1088x1360")
+    assert len(calls["seedream"]) == 1 and calls["gpt"] == []
