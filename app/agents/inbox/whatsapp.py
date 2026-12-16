@@ -37,6 +37,7 @@ _PLACEHOLDERS = {
     "image": "[Photo]", "video": "[Video]", "audio": "[Voice note]", "document": "[Document]",
     "sticker": "[Sticker]", "location": "[Location]", "contacts": "[Contact card]",
     "reaction": "[Reaction]", "button": "", "interactive": "", "order": "[Order]",
+    "revoke": "[Message deleted]",
 }
 
 
@@ -49,6 +50,49 @@ def _ts(value: Any) -> Optional[datetime]:
         return datetime.fromtimestamp(int(value), timezone.utc)
     except (TypeError, ValueError):
         return None
+
+
+# Messages WhatsApp shows only on the phone and never passes to business apps: it sends type
+# "unsupported", with the kind (when it says) in `unsupported.type` or the error's details.
+_UNSUPPORTED_KINDS = (
+    (("view_once", "view once", "viewonce"), "a view-once photo or video"),
+    (("video_note", "video note", "ptv", "round"), "a round video note"),
+    (("poll",), "a poll"),
+    (("event",), "an event invite"),
+    (("album", "media_group"), "several photos or videos at once"),
+    (("contact",), "a contact card"),
+)
+UNSUPPORTED_NOTE = ("[Sent {what} that WhatsApp only shows on the phone. Open WhatsApp on your phone to see it.]")
+
+
+def unsupported_note(m: dict) -> str:
+    """What the team reads instead of "[unsupported]": what it probably was, and where to see it."""
+    errs = m.get("errors") or []
+    hint = " ".join(str(x) for x in [(m.get("unsupported") or {}).get("type"),
+                                      *[(e or {}).get("details") or (e or {}).get("message") or ""
+                                        for e in errs]] if x).lower()
+    what = next((label for keys, label in _UNSUPPORTED_KINDS if any(k in hint for k in keys)),
+                "something (such as a view-once photo, a video note or a poll)")
+    return UNSUPPORTED_NOTE.format(what=what)
+
+
+def shown_text(text: str) -> str:
+    """Messages saved before these notes existed read the same way as new ones."""
+    t = (text or "").strip()
+    if t == "[unsupported]":
+        return UNSUPPORTED_NOTE.format(what="something (such as a view-once photo, a video note or a poll)")
+    if t == "[edit]":
+        return "[Edited an earlier message. Open WhatsApp on your phone to see the new wording.]"
+    return text
+
+
+def _edit_of(m: dict) -> tuple[str, dict]:
+    """An edited message: the id of the message it changes, and the new message (shapes vary)."""
+    e = m.get("edit") or {}
+    original = e.get("original_message_id") or e.get("message_id") or e.get("id") \
+        or (m.get("context") or {}).get("id") or ""
+    new = e.get("message") if isinstance(e.get("message"), dict) else e
+    return str(original), new
 
 
 def _text_of(m: dict) -> str:
@@ -66,6 +110,13 @@ def _text_of(m: dict) -> str:
         return reply.get("title") or ""
     if kind == "reaction":
         return f"Reacted {(m.get('reaction') or {}).get('emoji') or ''}".strip()
+    if kind == "unsupported":
+        return unsupported_note(m)
+    if kind == "edit":
+        new = _edit_of(m)[1]
+        if new.get("type") and new.get("type") != "edit":
+            return _text_of(new)
+        return (new.get("text") or {}).get("body") if isinstance(new.get("text"), dict) else (new.get("text") or "")
     if kind == "location":
         loc = m.get("location") or {}
         return f"[Location] {loc.get('name') or ''} {loc.get('address') or ''}".strip()
@@ -112,6 +163,12 @@ def parse(payload: dict) -> list[dict]:
                     "source_ad_id": str(ref.get("source_id") or "") if ref.get("source_type") == "ad" else "",
                     "source_ad_text": ad_text(ref.get("headline"), ref.get("body"))
                     if ref.get("source_type") == "ad" else "",
+                    # Nothing Jane can read or answer: the team sees the note, Jane stays quiet.
+                    **({"no_reply": "unsupported"} if m.get("type") == "unsupported" else {}),
+                    # A changed message replaces the one it edits, instead of arriving as "[edit]".
+                    **({"edit_of": _edit_of(m)[0]} if m.get("type") == "edit" else {}),
+                    **({"revoke_of": str((m.get("revoke") or {}).get("original_message_id") or "")}
+                       if m.get("type") == "revoke" else {}),
                 })
     return events
 
