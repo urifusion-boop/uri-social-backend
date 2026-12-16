@@ -394,8 +394,8 @@ async def reply_to_conversation(
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
     brand_ctx: dict = Depends(get_active_brand_context),
 ) -> dict:
-    """Send an agent's reply. pictures: catalog photos to send after it, [{item_id, index}]; only this
-    business's own catalog photos are sent, whatever else is asked for.
+    """Send an agent's reply. pictures: photos to send after it, [{item_id, index}] from the catalog or
+    [{upload_id}] uploaded by the team (POST .../photo); only this business's own are sent.
 
     A refusal (closed window, unknown thread) is a 4xx with a reason the composer can
     show. A provider failure is NOT an error here — it is a recorded delivery state,
@@ -439,6 +439,40 @@ async def reply_to_conversation(
         "pictures": [{"name": p["name"], "delivery": p["delivery"], "failure_reason": p["failure_reason"]}
                      for p in record.get("pictures") or []],
     }
+
+
+@router.post("/conversations/{conversation_id}/photo", status_code=201)
+async def upload_team_photo(
+    conversation_id: str,
+    data_url: str = Body(..., embed=True),
+    name: str = Body("", embed=True),
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """A photo from the team member's own device, to send in this chat: {data_url} of a PNG, JPG or
+    WEBP up to 10 MB. Returns {upload_id, url, name}; send it with the reply as pictures=[{upload_id}]."""
+    workspace_id = brand_ctx.get("brand_id")
+    conv = await db[CONVERSATIONS].find_one(
+        {"_id": ObjectId(conversation_id), "workspace_id": workspace_id}
+    ) if ObjectId.is_valid(conversation_id) else None
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    from . import pictures as photos
+    if not photos.can_send_pictures(conv):
+        raise HTTPException(status_code=400, detail="Photos can only be sent in private chats, not comments.")
+    head, _, b64 = data_url.partition(",")
+    if not head.startswith(("data:image/png;", "data:image/jpeg;", "data:image/jpg;", "data:image/webp;")) or not b64:
+        raise HTTPException(status_code=400, detail="Use a PNG, JPG or WEBP photo.")
+    import base64 as _b64
+    try:
+        raw = _b64.b64decode(b64, validate=False)
+    except Exception:
+        raise HTTPException(status_code=400, detail="That photo couldn't be read.")
+    try:
+        return await photos.save_team_photo(db, workspace_id, conversation_id, raw, name,
+                                            brand_ctx.get("user_id", ""))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.get("/catalog-pictures")

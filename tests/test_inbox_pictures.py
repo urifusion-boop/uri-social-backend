@@ -273,3 +273,82 @@ def test_catalog_sources_carry_the_main_photo(db, monkeypatch):
     src = run(ai_tools.catalog_sources(db, WS, "do you have the ginger bone straight wig"))
     wig = next(s for s in src if s["id"] == "catalog:wig1")
     assert wig["picture"] == WIG and "photo of this item can be sent" in wig["text"]
+
+
+# ── Improvements: every photo of an item, narrowing by look, skipping receipts, team uploads ────
+
+def test_the_close_look_uses_every_photo_of_an_item(db, photo_world):
+    seen = {}
+
+    async def ask(customer, theirs):
+        seen["photos"] = [len(pics) for _, pics in theirs]
+        return {"item": 1, "verdict": "same"}
+    run(pictures.match_photo(db, WS, _png(), "a ginger wig", ask=ask))
+    assert seen["photos"] == [2]          # the wig's main photo and its second angle
+
+
+def _big_catalog(db, n=20):
+    run(db[ITEMS].insert_many([
+        {"_id": f"it{k}", "business_id": WS, "status": "active", "name": f"Style {k}", "item_type": "physical",
+         "category": "Wigs", "description": "", "images": [f"https://cdn/{k}.jpg"], "price": 1000 + k,
+         "currency": "NGN", "sku": "", "pricing_model": "fixed"} for k in range(n)]))
+
+
+def test_a_big_catalog_is_narrowed_by_look_even_when_no_word_matches(db, photo_world):
+    _big_catalog(db)
+    looked = {}
+
+    async def look(customer, sheets):
+        looked["sheets"] = len(sheets)
+        return {"tiles": [5]}             # the fifth tile looks like it
+
+    async def ask(customer, theirs):
+        ask.names = [i["name"] for i, _ in theirs]
+        return {"item": 1, "verdict": "same"}
+    m = run(pictures.match_photo(db, WS, _png(), "a purple curly thing nobody named", ask=ask, look=look))
+    assert looked["sheets"] == 1
+    assert m["verdict"] == "same" and m["name"] == ask.names[0]
+    assert len(ask.names) <= pictures.MATCH_CANDIDATES
+
+
+def test_catalog_thumbnails_are_made_once(db, monkeypatch):
+    calls = {"n": 0}
+
+    async def download(url):
+        calls["n"] += 1
+        return _png(), "image/jpeg"
+    monkeypatch.setattr(pictures, "_download", download)
+    run(pictures._catalog_thumb(db, WIG, 128))
+    run(pictures._catalog_thumb(db, WIG, 128))
+    assert calls["n"] == 1
+
+
+def test_a_receipt_or_document_is_not_compared_with_the_catalog(db, photo_world):
+    async def ask(customer, theirs):
+        raise AssertionError("should not be asked")
+    assert run(pictures.match_photo(db, WS, _png(), "[payment] Transfer of ₦75,000 to Naomi", ask=ask)) is None
+    assert run(pictures.match_photo(db, WS, _png(), "[document] An invoice", ask=ask)) is None
+    assert pictures.worth_matching("[product] A ginger wig") and pictures.worth_matching("a ginger wig")
+
+
+def test_the_kind_tag_is_taken_off_the_description():
+    assert media._KIND_TAG.sub("", "[product] A ginger wig", count=1) == "A ginger wig"
+
+
+def test_a_team_photo_is_saved_as_jpeg_and_sent_like_a_catalog_photo(db, monkeypatch):
+    async def upload(data, folder="", resource_type="image"):
+        assert Image.open(io.BytesIO(data)).format == "JPEG" and folder.endswith(WS)
+        return "https://bucket/team.jpg"
+    import app.utils.s3_upload as s3
+    monkeypatch.setattr(s3, "upload_bytes", upload)
+    cid = _conv(db)
+    up = run(pictures.save_team_photo(db, WS, cid, _png(fmt="PNG"), "shelf.png", "u1"))
+    assert up["url"] == "https://bucket/team.jpg"
+    got = run(pictures.resolve(db, WS, [{"upload_id": up["upload_id"]}]))
+    assert got[0]["url"] == "https://bucket/team.jpg" and got[0]["item_id"] == ""
+    assert run(pictures.resolve(db, "someone_else", [{"upload_id": up["upload_id"]}])) == []
+    with pytest.raises(ValueError):
+        run(pictures.save_team_photo(db, WS, cid, b"not a picture", "x.png", "u1"))
+    d = media.for_display({"type": "image", "url": "https://bucket/team.jpg", "team_photo": True})
+    assert d["url"] == "https://bucket/team.jpg"
+    assert media.as_text([{"type": "image", "team_photo": True}]) == "[The business sent a photo.]"

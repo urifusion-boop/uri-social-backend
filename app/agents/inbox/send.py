@@ -207,7 +207,8 @@ async def send_reply(
                     "workspace_id": workspace_id, "conversation_id": conversation_id, "provider_message_id": pid,
                     "direction": Direction.OUTBOUND.value, "text": pic.get("caption", ""),
                     "attachments": [{"type": "image", "url": link, "mime_type": "image/jpeg", "status": "stored",
-                                     "filename": pic.get("name", ""), "catalog_item_id": pic.get("item_id", "")}],
+                                     "filename": pic.get("name", ""), "catalog_item_id": pic.get("item_id", ""),
+                                     **({"team_photo": True} if pic.get("upload_id") else {})}],
                     "parent_id": "", "provider_timestamp": now(), "received_at": now(),
                     "delivery": Delivery.ACCEPTED.value, "actor_id": actor_id,
                 })
