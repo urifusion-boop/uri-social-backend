@@ -311,6 +311,24 @@ async def record_event(db, workspace_id: str, channel_account_id: str,
     if existing:
         return None
 
+    # An edit or a deletion changes the message it refers to; no new message, nothing for Jane.
+    changes = ev.get("edit_of") or ev.get("revoke_of")
+    if changes:
+        original = await db[MESSAGES].find_one(
+            {"workspace_id": workspace_id, "provider_message_id": changes}, {"text": 1, "original_text": 1})
+        if original:
+            update = {"edited_at": now()}
+            if ev.get("edit_of") and ev.get("text"):
+                update.update(text=ev["text"], edited=True)
+            elif ev.get("revoke_of"):
+                update.update(text="[Message deleted]", deleted=True)
+            if "original_text" not in original:
+                update["original_text"] = original.get("text", "")
+            await db[MESSAGES].update_one({"_id": original["_id"]}, {"$set": update})
+            return None
+        if ev.get("revoke_of") or not ev.get("text"):
+            return None             # a change to a message Uri never had: nothing to show
+
     identity_id = await _upsert_identity(db, workspace_id, platform, ev)
     conversation_id = await _upsert_conversation(
         db, workspace_id, channel_account_id, platform, ev, identity_id)
@@ -328,6 +346,7 @@ async def record_event(db, workspace_id: str, channel_account_id: str,
         "provider_timestamp": ev.get("provider_timestamp"),
         "received_at": now(),
         "delivery": Delivery.ACCEPTED.value,
+        **({"no_reply": ev["no_reply"]} if ev.get("no_reply") else {}),
     }
     try:
         res = await db[MESSAGES].insert_one(msg)
