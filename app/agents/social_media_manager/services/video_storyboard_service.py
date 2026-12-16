@@ -73,7 +73,9 @@ continuous story and must read that way end to end:
   spoken script for that speaker and split it naturally across scenes — scene
   1's words must lead directly into scene 2's, like one take cut into pieces,
   never separate unrelated lines. If no one speaks on camera in a scene, set
-  dialogue to null.
+  dialogue to null. Keep each scene's words short enough to say slowly and calmly
+  in that scene's seconds: about 2 words a second (10 words at most for a 5 second
+  scene); a voiceover that is rushed is the most common complaint.
   GOOD example (one sentence flowing across the cut):
     scene 1 dialogue: "I used to spend hours every week"
     scene 2 dialogue: "just trying to figure out what to post."

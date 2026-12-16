@@ -238,8 +238,9 @@ def _one_line(text: Any) -> str:
 # spaced-out utterances. So the speech starts at once, runs at an even pace, and a line that follows another is said
 # as its continuation.
 _SPEECH_PACING = (
-    "The speech starts at the very first moment of the clip and runs at a steady, natural conversational pace, with "
-    "no pause before the first word and no long pauses between words."
+    "The speech starts at the very first moment of the clip, with no pause before the first word. It is spoken "
+    "calmly and a little slower than everyday conversation, never rushed: clear, evenly spaced words, with a brief "
+    "natural pause at each comma and full stop, and no long pauses between words."
 )
 
 
@@ -266,8 +267,9 @@ def with_spoken_line(prompt: str, line: str, on_camera: bool = True, previous_li
 
 
 # How long a clip needs to be for its spoken line, so the speech fills it instead of leaving dead air at the end.
-# 2.5 words a second is an unhurried speaking pace; the extra second is room to start and finish the line.
-_SPEECH_WORDS_PER_SECOND = 2.5
+# Users said the voiceover was too fast. 2 words a second is a calm, unhurried pace (2.5 was the old figure, at which
+# the models rushed); the extra second is room to start and finish the line. The scene's own length is still the cap.
+_SPEECH_WORDS_PER_SECOND = 2.0
 _SPEECH_MARGIN_SECONDS = 1.0
 
 

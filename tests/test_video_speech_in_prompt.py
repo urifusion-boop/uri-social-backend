@@ -212,10 +212,10 @@ def test_a_line_after_another_is_said_as_its_continuation():
 
 
 @pytest.mark.parametrize("line, scene_seconds, expected", [
-    ("Your product might not be the problem.", 5, 4),      # 7 words: 2.8s + 1s room
+    ("Your product might not be the problem.", 5, 5),      # 7 words: 3.5s (2 words a second) + 1s room
     ("Hi", 5, 3),                                           # never under the model's 3s minimum
     ("one two three four five six seven eight nine ten eleven twelve thirteen", 5, 5),  # never over the scene
-    ("one two three four five six seven eight nine ten eleven twelve thirteen", 10, 7),
+    ("one two three four five six seven eight nine ten eleven twelve thirteen", 10, 8),
 ])
 def test_a_spoken_clip_is_as_long_as_its_line_needs_and_never_longer_than_the_scene(line, scene_seconds, expected):
     assert V.spoken_clip_seconds(line, scene_seconds, shortest=3) == expected
@@ -223,7 +223,7 @@ def test_a_spoken_clip_is_as_long_as_its_line_needs_and_never_longer_than_the_sc
 
 @pytest.mark.parametrize("model", [V._WAN_3, V._OMNI_FLASH])
 def test_the_two_speech_models_get_a_clip_sized_to_the_line(sent, model):
-    _clip(model, "Your product might not be the problem.", {})
+    _clip(model, "Try it today, my friends.", {})       # 5 words: 2.5s at 2 words a second + 1s room
     assert sent[-1][1]["duration"] == 4
 
 
@@ -264,3 +264,14 @@ def test_each_scene_is_given_the_line_spoken_before_it(monkeypatch):
     _run(V.VideoGenerationService.run_job("J1", story, [], "complex_cinematic"))
     assert seen == ["", "First line.", "Second line.", ""]
     assert "previous_line" not in story["scenes"][0]           # the stored storyboard is not changed
+
+
+def test_the_speech_is_asked_to_be_calm_and_unhurried_not_just_steady():
+    out = V.with_spoken_line("x", "Hello there")
+    assert "a little slower than everyday conversation" in out and "never rushed" in out
+    assert "no pause before the first word" in out        # the earlier dead-air fix stays
+
+
+def test_a_spoken_clip_allows_two_words_a_second_not_two_and_a_half():
+    ten_words = "one two three four five six seven eight nine ten"
+    assert V.spoken_clip_seconds(ten_words, 10, shortest=3) == 6      # 5s of speech + 1s room (was 5)
