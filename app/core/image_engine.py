@@ -219,33 +219,44 @@ def _alert_out_of_credit() -> None:
 # "KEEP THE TOP-LEFT CORNER PLAIN: ... (about 18% width × 18% height)".
 _LOGO_NOTE = re.compile(
     r"KEEP THE (TOP|BOTTOM)-(LEFT|RIGHT|CENTER)(?: CORNER)? PLAIN.*?about (\d+)% width \S (\d+)% height", re.S)
-# How busy that area may be (variance of the Laplacian: sharp detail such as letters scores high). Plain
-# corners measured 1 to 70 on staging posts; a headline under the logo measured 250 to 465.
+# How busy the logo's area may be (variance of the Laplacian: sharp detail such as letters scores high).
+# Measured on staging posts over the logo's own area: plain corners 1 to 5, a headline under the logo 230 to 876.
 LOGO_BUSY = 150.0
 LOGO_TRIES = 2
+# The logo's width as a share of the picture's width, from the share the instruction gives (logo + 2%,
+# rounded down by the app: medium comes out as 13): ImageContentService's small/medium/large = 8/12/16%.
+_LOGO_WIDTH = {10: 0.08, 13: 0.12, 14: 0.12, 18: 0.16}
+# The logo's height to width. The brand's logo isn't known here; most are wider than tall.
+LOGO_ASPECT = 0.75
 
 
 def logo_spot(prompt: Any):
-    """(position, width share, height share) of the corner the prompt keeps plain for the logo, or None."""
+    """(position, logo width as a share of the picture's width) the prompt keeps plain for the logo, or None."""
     m = _LOGO_NOTE.search(prompt if isinstance(prompt, str) else "")
     if not m:
         return None
-    return f"{m.group(1).lower()}_{m.group(2).lower()}", int(m.group(3)) / 100, int(m.group(4)) / 100
+    share = int(m.group(3))
+    return f"{m.group(1).lower()}_{m.group(2).lower()}", _LOGO_WIDTH.get(share, max(share - 2, 1) / 100)
 
 
 def logo_spot_busyness(picture: bytes, spot) -> float:
-    """How much detail is in the logo corner of the picture: about 0 for plain background."""
+    """How much detail is where the logo will go, about 0 for plain background. The area is the one
+    ImageContentService._compute_logo_badge_geometry gives the logo: its size is a share of the picture's
+    width (so on a wide LinkedIn picture it reaches a quarter of the way down), plus the edge margin."""
     import cv2
     import numpy as np
     from PIL import Image
 
-    position, share_w, share_h = spot
+    position, share = spot
     grey = np.array(Image.open(io.BytesIO(picture)).convert("L"))
     h, w = grey.shape
-    rw, rh = max(1, int(w * share_w)), max(1, int(h * share_h))
-    x = 0 if position.endswith("left") else (w - rw if position.endswith("right") else (w - rw) // 2)
-    y = 0 if position.startswith("top") else h - rh
-    return float(cv2.Laplacian(grey[y:y + rh, x:x + rw], cv2.CV_64F).var())
+    logo_w = share * w
+    edge, pad = max(20, w * 0.03), max(5, w * 0.005)
+    box_w = min(w, int(logo_w + 2 * pad + (0 if position.endswith("center") else edge)))
+    box_h = min(h, int(logo_w * LOGO_ASPECT + 2 * pad + edge))
+    x = 0 if position.endswith("left") else (w - box_w if position.endswith("right") else (w - box_w) // 2)
+    y = 0 if position.startswith("top") else h - box_h
+    return float(cv2.Laplacian(grey[y:y + box_h, x:x + box_w], cv2.CV_64F).var())
 
 
 def try_seedream(kwargs: dict, endpoint: str):
