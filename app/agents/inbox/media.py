@@ -165,15 +165,22 @@ def for_display(att: dict, recent: bool = True, message_id: str = "", index: int
     kept yet is "pending" only on a message that just arrived; on older ones (including
     messages from before files were kept) it is "unavailable"."""
     kind = att.get("type") or ""
-    return {
+    # A catalog photo the business sent (pictures.py) is already a public link; customers' files are not.
+    public = att.get("url") if att.get("catalog_item_id") and str(att.get("url") or "").startswith("https://") else ""
+    out = {
         "type": _META_KINDS.get(kind, kind),
         "mime_type": att.get("mime_type") or "",
         "filename": att.get("filename") or "",
         "size": att.get("size") or 0,
-        "url": signed_path(message_id, index, att) if message_id else "",
+        "url": public or (signed_path(message_id, index, att) if message_id else ""),
         "status": att.get("status") or ("stored" if att.get("key") else "pending" if recent else "unavailable"),
         "description": att.get("description") or "",
     }
+    if att.get("catalog_item_id"):
+        out["catalog_item_id"] = att["catalog_item_id"]
+    if att.get("catalog_match"):        # what the customer's photo was recognised as (pictures.match_photo)
+        out["catalog_match"] = att["catalog_match"]
+    return out
 
 
 def _small_jpeg(data: bytes, side: int = 1024) -> Optional[bytes]:
@@ -267,6 +274,13 @@ async def store_attachments(db, account: dict, message_id: str) -> int:
                         att["description"] = await describe_photo(data)
                     except Exception as e:      # Jane still answers, just without seeing it
                         print(f"[InboxMedia] couldn't describe a photo on {message_id}: {e}", flush=True)
+                    try:                        # is it something this business sells? (pictures.py)
+                        from .pictures import match_photo
+                        found = await match_photo(db, msg["workspace_id"], data, att.get("description") or "")
+                        if found:
+                            att["catalog_match"] = found
+                    except Exception as e:      # Jane still answers from the description alone
+                        print(f"[InboxMedia] couldn't compare a photo with the catalog on {message_id}: {e}", flush=True)
             except ValueError as e:
                 att["status"] = "too_large" if str(e) == "too_large" else "unavailable"
                 att["error"] = str(e)[:200]
@@ -288,8 +302,14 @@ def as_text(attachments: list) -> str:
     parts = []
     for a in attachments or []:
         kind = a.get("type") or ""
+        if a.get("catalog_item_id"):        # a catalog photo the business sent, captioned with its name
+            parts.append("[Photo of this catalog item sent.]")
+            continue
         if a.get("description"):
             parts.append(f"[The customer's photo shows: {a['description']}]")
+            if a.get("catalog_match"):
+                from .pictures import match_line
+                parts.append(match_line(a["catalog_match"]))
         elif kind == "image":
             parts.append("[The customer sent a photo you couldn't see; the team can see it in Onebox.]")
         elif kind in ("video", "audio", "document"):
