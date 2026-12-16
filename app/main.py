@@ -288,6 +288,15 @@ async def startup_event():
     except Exception as e:
         print(f"⚠️  Warning: Failed to start background job worker: {e}")
 
+    # Video jobs run inside one process; this hands the ones a deploy cut short to a live one, which
+    # reconnects to their renders instead of paying for them again.
+    try:
+        from app.agents.social_media_manager.services import video_job_recovery
+        video_job_recovery.start()
+        print("✅ Video job recovery started")
+    except Exception as e:
+        print(f"⚠️  Warning: Failed to start video job recovery: {e}")
+
     # Start notification scheduler (PRD 8: Scheduled Jobs)
     try:
         from app.services.notification_scheduler import start_notification_scheduler

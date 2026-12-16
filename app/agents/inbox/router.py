@@ -16,6 +16,7 @@ from bson import ObjectId
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from motor.motor_asyncio import AsyncIOMotorDatabase
+from pydantic import BaseModel
 
 from app.core.config import settings
 from app.dependencies import get_active_brand_context, get_db_dependency
@@ -297,6 +298,9 @@ def _agent_view(conv: dict) -> dict:
         # nothing was labelled or drafted, so the inbox has to say why on its own.
         "ai_blocked": (conv.get("ai_blocked") or "") if conv.get("needs_human") else "",
         "ai_suggestion": conv.get("ai_suggestion"),
+        # Jane's Personal/Team suggestion waiting for the owner's answer: {"label", "why"} or None.
+        "label_suggestion": ({"label": sug["label"], "why": sug.get("why", "")}
+                             if (sug := labels.pending_suggestion(conv)) else None),
         "emotion": conv.get("emotion") or "",
         "situation": conv.get("situation") or "",
         "situation_label": conv.get("situation_label") or "",
@@ -313,6 +317,7 @@ async def list_messages(
     """One thread. The workspace filter is on the QUERY, not checked afterwards —
     a wrong id must return nothing rather than reveal that it exists."""
     from . import media
+    from .whatsapp import shown_text
     rows = await db[MESSAGES].find({
         "workspace_id": brand_ctx.get("brand_id"),
         "conversation_id": conversation_id,
@@ -321,7 +326,8 @@ async def list_messages(
     return {"messages": [{
         "id": str(r["_id"]),
         "direction": r.get("direction"),
-        "text": r.get("text", ""),
+        "text": shown_text(r.get("text", "")),
+        "edited": bool(r.get("edited")),
         "attachments": [media.for_display(a, recent=_is_recent(r.get("received_at")),
                                           message_id=str(r["_id"]), index=i)
                         for i, a in enumerate(r.get("attachments") or []) if isinstance(a, dict)],
@@ -355,6 +361,27 @@ async def hand_back_to_agent(
                                  brand_ctx.get("user_id", "")):
         raise HTTPException(status_code=404, detail="Conversation not found.")
     return {"status": "ok"}
+
+
+class LabelAnswer(BaseModel):
+    accept: bool
+
+
+@router.post("/conversations/{conversation_id}/label-suggestion")
+async def answer_label_suggestion(
+    conversation_id: str,
+    body: LabelAnswer,
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """Yes (label the chat Personal/Team, Jane stays out) or No (they're a customer, never suggest again)."""
+    if not ObjectId.is_valid(conversation_id):
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    conv = await labels.answer_suggestion(db, brand_ctx.get("brand_id"), ObjectId(conversation_id), body.accept,
+                                          brand_ctx.get("user_id", ""))
+    if not conv:
+        raise HTTPException(status_code=404, detail="There's no suggestion to answer on this chat.")
+    return {"status": "ok", "tags": conv.get("tags") or []}
 
 
 @router.post("/conversations/{conversation_id}/reply")
@@ -598,7 +625,8 @@ async def get_agent_settings(
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
     brand_ctx: dict = Depends(get_active_brand_context),
 ) -> dict:
-    return {"settings": await agent.load_settings(db, brand_ctx.get("brand_id"))}
+    settings = await agent.load_settings(db, brand_ctx.get("brand_id"))
+    return {"settings": settings, "hours_now": agent.hours_now(settings["business_hours"])}
 
 
 @router.put("/agent/settings")
@@ -609,7 +637,7 @@ async def put_agent_settings(
 ) -> dict:
     saved = await agent.save_settings(
         db, brand_ctx.get("brand_id"), payload, brand_ctx.get("user_id", ""))
-    return {"settings": saved}
+    return {"settings": saved, "hours_now": agent.hours_now(saved["business_hours"])}
 
 
 @router.get("/rules")
