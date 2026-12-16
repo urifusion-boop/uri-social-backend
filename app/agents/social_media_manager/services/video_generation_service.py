@@ -491,6 +491,7 @@ class VideoGenerationService:
                 await billing.settle(job_id)
             except Exception as e:
                 print(f"[VideoGenJob {job_id}] billing settlement failed: {type(e).__name__}: {e}", flush=True)
+            await VideoGenerationService._finish_retry(job_id)
         finally:
             video_job_recovery.release(job_id)
 
@@ -572,7 +573,8 @@ class VideoGenerationService:
         # way (and each refusal used to cost retries and a pointless fallback), so they are not attempted.
         out_of_credit = False
         delivered = 0
-        previous_line = ""
+        # A scene made again on its own (retry_failed_scene) is given the line spoken just before it.
+        previous_line = str(storyboard.get("previous_line") or "")
 
         for scene in scenes:
             # The line spoken in the scene before, so a sentence split across scenes is said as one (with_spoken_line).
@@ -920,6 +922,112 @@ class VideoGenerationService:
             {"$set": {"status": "complete"}},
         )
         await VideoGenerationService._settle_when_finished(job_id)
+        await VideoGenerationService._finish_retry(job_id)
+
+    @staticmethod
+    async def retry_failed_scene(parent: dict, scene_number: int, user_id: str, idempotency_key: Optional[str] = None,
+                                 background_tasks=None) -> dict:
+        """Make ONE scene of a finished video again, as a one-scene job of its own: charged for that scene alone,
+        refunded if it fails again, and (when it lands) its clip replaces the failed one in the original video.
+
+        Returns {"job_id", "status", "billing"?}. Raises ValueError (a message for the customer) when the scene
+        cannot be retried: it was delivered, it is still rendering, or the video predates retrying."""
+        from app.agents.social_media_manager.services import video_generation_billing as billing
+
+        parent_id = parent["job_id"]
+        inputs = parent.get("resume") or {}
+        scenes = (inputs.get("storyboard") or {}).get("scenes") or []
+        scene = next((sc for sc in scenes if sc.get("scene_number") == scene_number), None)
+        if scene is None:
+            raise ValueError("This video was made before single scenes could be redone. Generate the videos again.")
+        if parent.get("status") not in ("complete", "failed"):
+            raise ValueError("Wait for the video to finish before redoing a scene.")
+        clip = next((c for c in parent.get("clips") or [] if c.get("scene_number") == scene_number), None)
+        if clip is None or clip.get("video_url") or clip.get("pending"):
+            raise ValueError("That scene is not one that failed.")
+        if clip.get("retrying"):
+            raise ValueError("That scene is already being made again.")
+
+        idx = scenes.index(scene)
+        previous_line = str((scenes[idx - 1].get("dialogue") or "") if idx else "").strip()
+        outcome = inputs.get("outcome") or parent.get("outcome") or DEFAULT_OUTCOME
+        avatar_voice = inputs.get("avatar_voice") or parent.get("avatar_voice") or DEFAULT_AVATAR_VOICE
+        child_storyboard = {**(inputs.get("storyboard") or {}), "scenes": [scene], "previous_line": previous_line,
+                            "total_duration_seconds": scene.get("duration_seconds", 5)}
+
+        col = _jobs_collection()
+        # Claimed first, so a second click cannot start (and charge) a second copy.
+        claimed = await col.update_one(
+            {"job_id": parent_id, "clips": {"$elemMatch": {
+                "scene_number": scene_number, "video_url": None, "pending": {"$ne": True}, "retrying": {"$ne": True}}}},
+            {"$set": {"clips.$.retrying": True}})
+        if not getattr(claimed, "modified_count", 0):
+            raise ValueError("That scene is already being made again.")
+
+        async def release_claim():
+            await col.update_one({"job_id": parent_id, "clips.scene_number": scene_number},
+                                 {"$set": {"clips.$.retrying": False}})
+
+        try:
+            started = await billing.start(user_id, child_storyboard, outcome, avatar_voice, idempotency_key)
+        except Exception:
+            await release_claim()
+            raise
+        child_id = started["job_id"]
+        if started["existing"]:
+            existing = await get_job(child_id) or {}
+            return {"job_id": child_id, "status": existing.get("status", "queued"), "billing": started["billing"]}
+        try:
+            await VideoGenerationService.create_job(
+                child_storyboard, outcome, avatar_voice, job_id=child_id, user_id=user_id, billing=started["billing"])
+            await col.update_one({"job_id": child_id},
+                                 {"$set": {"retry_of": {"job_id": parent_id, "scene_number": scene_number}}})
+            await col.update_one({"job_id": parent_id, "clips.scene_number": scene_number},
+                                 {"$set": {"clips.$.retry_job_id": child_id}})
+        except Exception:
+            await release_claim()
+            await billing.settle(child_id, job={"total_scenes": 1, "clips": []})   # nothing was made: the credits go back
+            raise
+        if background_tasks is not None:
+            background_tasks.add_task(VideoGenerationService.run_job_and_settle, child_id, child_storyboard, [],
+                                      outcome, avatar_voice)
+        else:
+            asyncio.create_task(VideoGenerationService.run_job_and_settle(child_id, child_storyboard, [],
+                                                                           outcome, avatar_voice))
+        payload = {"job_id": child_id, "status": "queued"}
+        if started["billing"]:
+            payload["billing"] = started["billing"]
+        return payload
+
+    @staticmethod
+    async def _finish_retry(job_id: str) -> None:
+        """When a job made to redo one scene is over, put what it made (or why it failed) into the original video,
+        in the failed scene's place. Does nothing for an ordinary job, or one still running. Safe to call twice."""
+        try:
+            col = _jobs_collection()
+            child = await col.find_one({"job_id": job_id}, {"retry_of": 1, "status": 1, "clips": 1, "error": 1})
+            origin = (child or {}).get("retry_of")
+            if not origin or child.get("status") not in ("complete", "failed"):
+                return
+            clips = child.get("clips") or []
+            if any(c.get("pending") for c in clips):
+                return
+            n = origin["scene_number"]
+            made = next((c for c in clips if c.get("scene_number") == n), None)
+            if made is None:
+                made = {"scene_number": n, "video_url": None,
+                        "error": child.get("error") or "This scene could not be made. Try it again."}
+            replaced = await col.update_one(
+                {"job_id": origin["job_id"], "clips": {"$elemMatch": {"scene_number": n, "retrying": True}}},
+                {"$set": {"clips.$": {**made, "retried": True}}})
+            if getattr(replaced, "modified_count", 0) and made.get("video_url"):
+                # Every scene has a clip now: a video that was "failed" outright is whole.
+                await col.update_one(
+                    {"job_id": origin["job_id"], "status": "failed", "clips": {"$not": {"$elemMatch": {"video_url": None}}}},
+                    {"$set": {"status": "complete", "error": None, "error_code": None}})
+        except Exception as e:  # a bookkeeping step must never take the server down
+            print(f"[VideoGenJob {job_id}] could not put the redone scene back into its video: "
+                  f"{type(e).__name__}: {e}", flush=True)
 
     @staticmethod
     async def _settle_when_finished(job_id: str) -> None:

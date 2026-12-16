@@ -8008,6 +8008,47 @@ async def video_quote(
     return UriResponse.get_single_data_response("video_quote", quoted)
 
 
+class RetrySceneRequest(BaseModel):
+    scene_number: int
+
+
+@router.post("/video-job/{job_id}/retry-scene")
+async def retry_video_scene(
+    job_id: str,
+    request: RetrySceneRequest,
+    background_tasks: BackgroundTasks,
+    token: dict = Depends(flexible_token),
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+):
+    """
+    Make one scene that failed again, without touching the scenes that worked. It is a one-scene job of its own:
+    charged for that scene only (402 with the numbers if the customer cannot pay) and returned if it fails again.
+    The video's scene shows as `retrying` until it lands, then the new clip replaces the failed one: poll
+    GET /video-job/{job_id} as usual.
+    """
+    from app.agents.social_media_manager.services import video_generation_billing as billing
+    from app.agents.social_media_manager.services import video_generation_service as vgs
+    from app.agents.social_media_manager.services.video_pricing import PricingError
+
+    user_id = _get_user_id(token) or ""
+    parent = _own_job(await vgs._jobs_collection().find_one({"job_id": job_id}, {"_id": 0}), user_id)
+    if not parent:
+        raise HTTPException(status_code=404, detail="Job not found")
+    try:
+        started = await vgs.VideoGenerationService.retry_failed_scene(
+            parent, request.scene_number, user_id, idempotency_key, background_tasks)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+    except PricingError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except billing.BillingDeclined as e:
+        return JSONResponse(
+            status_code=402,
+            content={"status": False, "responseCode": 402, "responseMessage": e.message, "responseData": e.details},
+        )
+    return UriResponse.get_single_data_response("video_job", {**started, "scene_number": request.scene_number})
+
+
 @router.get("/video-job/{job_id}")
 async def get_video_job(
     job_id: str,
