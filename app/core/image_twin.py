@@ -88,6 +88,9 @@ def snapshot(kwargs: dict, endpoint: str) -> Optional[dict]:
     try:
         if skip.get() or not _switch_on() or kwargs.get("mask") is not None:
             return None
+        from app.core import image_engine
+        if image_engine.seedream_is_main():
+            return None             # GPT is now the backup: comparing Seedream with itself says nothing
         with _lock:
             if _state["max"] and _twinned >= _state["max"]:
                 return None
