@@ -33,7 +33,7 @@ def world(monkeypatch):
         return {"image": _png(), "cost": 0.02, "seconds": 12.0}
 
     monkeypatch.setattr(seedream, "generate_sync", fake_seedream)
-    monkeypatch.setattr(image_engine, "main_model", lambda: state["main"])
+    monkeypatch.setattr(image_engine, "seedream_is_main", lambda: state["main"] == "seedream")
     monkeypatch.setattr(image_engine, "record", lambda row: calls["records"].append(row))
     monkeypatch.setattr(image_engine, "_alert_out_of_credit", lambda: calls.__setitem__("alerts", calls["alerts"] + 1))
     monkeypatch.setattr(image_capture, "snapshot", lambda *a, **k: None)
@@ -124,7 +124,7 @@ def test_more_than_ten_references_go_to_gpt(world):
     assert calls["seedream"] == [] and len(calls["gpt"]) == 1
 
 
-def test_switched_off_means_gpt_only_and_nothing_is_recorded(world):
+def test_a_server_without_the_openrouter_key_just_uses_gpt(world):
     calls, state = world
     state["main"] = "gpt"
     calls["generate"](None, model="gpt-image-2", prompt="x", size="1024x1024")
@@ -166,3 +166,11 @@ def test_video_calls_are_marked_gpt_only():
     root = pathlib.Path(__file__).resolve().parents[1] / "app/agents/social_media_manager/services"
     for name, n in (("video_creative_service.py", 2), ("video_storyboard_service.py", 1), ("video_production_service.py", 1)):
         assert (root / name).read_text().count("extra_headers=image_engine.GPT_ONLY") == n, name
+
+
+def test_seedream_is_main_by_itself_wherever_the_key_is(monkeypatch):
+    """No switch: having the OpenRouter key is what makes Seedream the main model."""
+    monkeypatch.setattr(seedream, "key_now", lambda: "sk-or-test")
+    assert image_engine.seedream_is_main() is True and image_engine.status()["main"] == "seedream"
+    monkeypatch.setattr(seedream, "key_now", lambda: "")
+    assert image_engine.seedream_is_main() is False and image_engine.why_gpt({"prompt": "x"}) == "no_key"
