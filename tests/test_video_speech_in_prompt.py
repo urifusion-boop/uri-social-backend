@@ -223,7 +223,7 @@ def test_a_spoken_clip_is_as_long_as_its_line_needs_and_never_longer_than_the_sc
 
 @pytest.mark.parametrize("model", [V._WAN_3, V._OMNI_FLASH])
 def test_the_two_speech_models_get_a_clip_sized_to_the_line(sent, model):
-    _clip(model, "Your product might not be the problem.", {})
+    _clip(model, "Try it today, my friends.", {})       # 5 words: 2.5s at 2 words a second + 1s room
     assert sent[-1][1]["duration"] == 4
 
 
