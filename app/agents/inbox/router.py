@@ -390,10 +390,12 @@ async def reply_to_conversation(
     text: str = Body(..., embed=True),
     idempotency_key: str = Body("", embed=True),
     suggestion_id: str = Body("", embed=True),
+    pictures: list = Body([], embed=True),
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
     brand_ctx: dict = Depends(get_active_brand_context),
 ) -> dict:
-    """Send an agent's reply.
+    """Send an agent's reply. pictures: catalog photos to send after it, [{item_id, index}]; only this
+    business's own catalog photos are sent, whatever else is asked for.
 
     A refusal (closed window, unknown thread) is a 4xx with a reason the composer can
     show. A provider failure is NOT an error here — it is a recorded delivery state,
@@ -405,7 +407,9 @@ async def reply_to_conversation(
         {"_id": ObjectId(conversation_id), "workspace_id": workspace_id}
     ) if ObjectId.is_valid(conversation_id) else None
     from .accounts import account_for
+    from . import pictures as photos
     account = await account_for(db, conv)
+    chosen = await photos.resolve(db, workspace_id, pictures)
 
     try:
         record = await send_reply(
@@ -414,6 +418,7 @@ async def reply_to_conversation(
             actor_id=brand_ctx.get("user_id", ""),
             transport=meta_transport,
             account=account or {},
+            pictures=chosen,
         )
     except SendRefused as e:
         raise HTTPException(status_code=409 if e.reason == "window_closed" else 400,
@@ -431,7 +436,22 @@ async def reply_to_conversation(
         "delivery": record.get("delivery"),
         "provider_message_id": record.get("provider_message_id", ""),
         "failure_reason": record.get("failure_reason", ""),
+        "pictures": [{"name": p["name"], "delivery": p["delivery"], "failure_reason": p["failure_reason"]}
+                     for p in record.get("pictures") or []],
     }
+
+
+@router.get("/catalog-pictures")
+async def catalog_pictures(
+    q: str = "",
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """Catalog items with photos, for the reply box's Product photo picker: matching `q` first."""
+    from . import pictures as photos
+    items = await photos.items_with_pictures(db, brand_ctx.get("brand_id"), q[:100])
+    return {"items": [{"item_id": str(i["_id"]), "name": i["name"], "caption": photos.caption_for(i),
+                       "pictures": photos.item_pictures(i)[:10]} for i in items]}
 
 
 @router.post("/channels/replace/begin")

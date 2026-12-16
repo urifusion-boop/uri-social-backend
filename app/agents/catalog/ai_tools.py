@@ -219,8 +219,14 @@ async def catalog_sources(db, business_id: str, text: str, earlier: Optional[lis
             await demand.record(db, business_id, item["_id"], variant["_id"] if variant else None,
                                 (asked["res"] if asked else res).get("reason") or "unavailable", text, "onebox",
                                 f"{message_id}:{item['_id']}")
+        from app.agents.inbox.pictures import caption_for, item_pictures
+        photos = item_pictures(item)
+        photo_note = (f" Photo: the business's photo of this item can be sent with your reply (show_pictures)."
+                      if photos else " Photo: none yet; there is no photo of this item to send.")
         out.append({"id": f"catalog:{item['_id']}", "label": f"Catalog · {item['name']}",
-                    "text": _facts(item, res, asked, alts), "approved": True, "price_or_stock": False})
+                    "text": _facts(item, res, asked, alts) + photo_note, "approved": True, "price_or_stock": False,
+                    "item_id": item["_id"], "item_name": item["name"],
+                    "picture": photos[0] if photos else "", "caption": caption_for(item)})
     return out
 
 
