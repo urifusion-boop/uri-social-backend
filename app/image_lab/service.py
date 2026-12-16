@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from app.core import image_twin, seedream
+from app.core import image_engine, image_twin, seedream
 from app.core.config import settings
 
 COLLECTION = "image_lab_runs"
@@ -106,6 +106,7 @@ async def status(db) -> dict:
         "max_references": MAX_REFERENCES,
         "tally": await tally(db),
         "twin": twin_status(),
+        "engine": await asyncio.get_running_loop().run_in_executor(None, image_engine.status),
     }
 
 

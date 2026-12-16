@@ -7,8 +7,8 @@ input_references (up to 10) and the size becomes an aspect ratio at 1.5K. Waterm
 Price (OpenRouter, Dec 2026): $0.02 a picture at 1.5K plus $0.008 per reference image, and OpenRouter
 adds 5.5% when credit is bought. Measured on 12 real jobs 2026-12-14: exactly that, 15-37 s each.
 
-Not used for customers yet: the switch to Seedream as main or backup model comes after the side-by-side
-test (app/core/image_capture.py records what GPT was asked; this sends Seedream the same request).
+Used for customers through app/core/image_engine.py when Seedream is switched on as the main image model,
+with GPT as the automatic backup. The admin Image test page also uses it directly.
 """
 from __future__ import annotations
 
@@ -31,7 +31,9 @@ ASPECTS = ("1:1", "4:5", "5:4", "3:4", "4:3", "2:3", "3:2", "9:16", "16:9", "21:
 
 
 class SeedreamError(Exception):
-    pass
+    def __init__(self, message: str = "", status: int = 0):
+        super().__init__(message)
+        self.status = status
 
 
 def aspect_of(size: Optional[str]) -> str:
@@ -92,24 +94,65 @@ def _read_param(name: str) -> str:
     return (resp.get("Parameter") or {}).get("Value") or ""
 
 
-async def resolve_key() -> str:
-    """The OpenRouter key: OPENROUTER_API_KEY if set, else the SSM parameter (cached). "" when neither."""
+def key_now() -> str:
+    """The OpenRouter key: OPENROUTER_API_KEY if set, else the SSM parameter (cached). "" when neither.
+    Blocking (an SSM read at most every ten minutes): call it from a thread, or use resolve_key()."""
     from app.core.config import settings
     direct = (getattr(settings, "OPENROUTER_API_KEY", "") or "").strip()
     if direct:
         return direct
-    if _KEY_CACHE["value"] and time.monotonic() - _KEY_CACHE["at"] < _KEY_TTL:
+    if time.monotonic() - _KEY_CACHE["at"] < _KEY_TTL and _KEY_CACHE["at"]:
         return _KEY_CACHE["value"]
     name = key_param()
     if not name:
         return ""
     try:
-        value = (await asyncio.get_running_loop().run_in_executor(None, _read_param, name)).strip()
+        value = _read_param(name).strip()
     except Exception as e:  # missing parameter, no permission, AWS down: Seedream is simply unavailable
         print(f"[seedream] key not readable from {name}: {type(e).__name__}", flush=True)
         value = ""
     _KEY_CACHE.update(value=value, at=time.monotonic())
     return value
+
+
+async def resolve_key() -> str:
+    """key_now() without blocking the event loop."""
+    from app.core.config import settings
+    if (getattr(settings, "OPENROUTER_API_KEY", "") or "").strip() or \
+            (_KEY_CACHE["at"] and time.monotonic() - _KEY_CACHE["at"] < _KEY_TTL):
+        return key_now()
+    return await asyncio.get_running_loop().run_in_executor(None, key_now)
+
+
+def _answer(r: httpx.Response, start: float) -> dict:
+    if r.status_code != 200:
+        raise SeedreamError(f"OpenRouter said {r.status_code}: {r.text[:300]}", status=r.status_code)
+    data = r.json()
+    try:
+        image = base64.b64decode(data["data"][0]["b64_json"])
+    except (KeyError, IndexError, TypeError, ValueError) as e:
+        raise SeedreamError("OpenRouter's answer had no image.") from e
+    return {"image": image, "cost": (data.get("usage") or {}).get("cost"), "seconds": round(time.monotonic() - start, 1)}
+
+
+def generate_sync(prompt: str, images: Optional[list[bytes]] = None, size: Optional[str] = "1024x1536", *,
+                  api_key: str = "", timeout: float = 300, client: Optional[httpx.Client] = None) -> dict:
+    """generate() for code that calls OpenAI's images API synchronously (it runs in worker threads)."""
+    api_key = api_key or key_now()
+    if not api_key:
+        raise SeedreamError("No OpenRouter key is set (OPENROUTER_API_KEY or its SSM parameter).")
+    body = request_body(prompt, list(images or []), size)
+    start = time.monotonic()
+    own = client is None
+    client = client or httpx.Client(timeout=timeout)
+    try:
+        r = client.post(URL, json=body, headers={"Authorization": f"Bearer {api_key}"})
+    except httpx.HTTPError as e:
+        raise SeedreamError(f"OpenRouter didn't answer: {type(e).__name__}") from e
+    finally:
+        if own:
+            client.close()
+    return _answer(r, start)
 
 
 async def generate(prompt: str, images: Optional[list[bytes]] = None, size: Optional[str] = "1024x1536", *,
@@ -130,11 +173,4 @@ async def generate(prompt: str, images: Optional[list[bytes]] = None, size: Opti
     finally:
         if own:
             await client.aclose()
-    if r.status_code != 200:
-        raise SeedreamError(f"OpenRouter said {r.status_code}: {r.text[:300]}")
-    data = r.json()
-    try:
-        image = base64.b64decode(data["data"][0]["b64_json"])
-    except (KeyError, IndexError, TypeError, ValueError) as e:
-        raise SeedreamError("OpenRouter's answer had no image.") from e
-    return {"image": image, "cost": (data.get("usage") or {}).get("cost"), "seconds": round(time.monotonic() - start, 1)}
+    return _answer(r, start)

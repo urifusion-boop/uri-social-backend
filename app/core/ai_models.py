@@ -26,7 +26,7 @@ import inspect
 import time
 from typing import Any
 
-from app.core import image_capture, image_twin
+from app.core import image_capture, image_engine, image_twin
 from app.core.config import settings
 
 SMALL: str = settings.AI_MODEL_SMALL
@@ -160,6 +160,10 @@ def _wrap(fn, adapt, capture: str = ""):
         @functools.wraps(fn)
         async def wrapper(self, *args: Any, **kwargs: Any):
             kwargs = adapt(kwargs)
+            if capture:             # Seedream first when it is the main image model; GPT below is the backup
+                made, _ = await image_engine.try_seedream_async(kwargs, capture)
+                if made is not None:
+                    return made
             snap = image_capture.snapshot(kwargs, capture) if capture else None
             twin = image_twin.snapshot(kwargs, capture) if capture else None
             start = time.monotonic()
@@ -171,6 +175,10 @@ def _wrap(fn, adapt, capture: str = ""):
         @functools.wraps(fn)
         def wrapper(self, *args: Any, **kwargs: Any):
             kwargs = adapt(kwargs)
+            if capture:             # Seedream first when it is the main image model; GPT below is the backup
+                made, _ = image_engine.try_seedream(kwargs, capture)
+                if made is not None:
+                    return made
             snap = image_capture.snapshot(kwargs, capture) if capture else None
             twin = image_twin.snapshot(kwargs, capture) if capture else None
             start = time.monotonic()

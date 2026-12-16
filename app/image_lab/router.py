@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel
 
-from app.core import seedream
+from app.core import image_engine, seedream
 from app.database import get_db
 from app.image_lab import service
 from app.routers.admin_router import verify_admin
@@ -84,3 +84,27 @@ async def twin(body: TwinBody, admin_user: dict = Depends(verify_admin)):
         return {"twin": service.set_twin(body.minutes, _who(admin_user))}
     except service.LabError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+class EngineBody(BaseModel):
+    main: str  # "seedream" or "gpt"
+
+
+@router.get("/engine")
+async def engine(admin_user: dict = Depends(verify_admin)):
+    """Which model makes the app's pictures, and what happened to today's pictures."""
+    import asyncio
+    loop = asyncio.get_running_loop()
+    summary = await loop.run_in_executor(None, image_engine.summary)
+    return {"engine": image_engine.status(), "seedream_ready": bool(await seedream.resolve_key()), "today": summary}
+
+
+@router.post("/engine")
+async def set_engine(body: EngineBody, admin_user: dict = Depends(verify_admin)):
+    """Make Seedream the main image model (GPT steps in when it fails), or go back to GPT only."""
+    if body.main not in ("seedream", "gpt"):
+        raise HTTPException(status_code=400, detail="Choose seedream or gpt.")
+    if body.main == "seedream" and not await seedream.resolve_key():
+        raise HTTPException(status_code=400, detail="Seedream isn't set up on this server yet (no OpenRouter key).")
+    image_engine.write_switch(body.main, _who(admin_user))
+    return {"engine": image_engine.status()}
