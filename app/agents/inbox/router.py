@@ -623,7 +623,8 @@ async def get_agent_settings(
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
     brand_ctx: dict = Depends(get_active_brand_context),
 ) -> dict:
-    return {"settings": await agent.load_settings(db, brand_ctx.get("brand_id"))}
+    settings = await agent.load_settings(db, brand_ctx.get("brand_id"))
+    return {"settings": settings, "hours_now": agent.hours_now(settings["business_hours"])}
 
 
 @router.put("/agent/settings")
@@ -634,7 +635,7 @@ async def put_agent_settings(
 ) -> dict:
     saved = await agent.save_settings(
         db, brand_ctx.get("brand_id"), payload, brand_ctx.get("user_id", ""))
-    return {"settings": saved}
+    return {"settings": saved, "hours_now": agent.hours_now(saved["business_hours"])}
 
 
 @router.get("/rules")

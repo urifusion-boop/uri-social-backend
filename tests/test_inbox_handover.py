@@ -3,7 +3,7 @@
 From a real chat on 10 Dec 2026: a customer wrote "Yes" to buy the Pro Plan and got nothing back, and
 the alert read "[The customer's photo shows: ...] — Needs a person: spam."."""
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from bson import ObjectId
@@ -325,23 +325,69 @@ def _old(world, minutes=10, **extra):
     _run(world.db[CONVERSATIONS].update_one({"_id": world.id}, {"$set": {"last_activity_at": now() - timedelta(minutes=minutes)}}))
 
 
-def test_a_message_the_ai_failed_on_twice_reaches_a_person(world):
+def _later(world, minutes):
+    """Move the chat's clock on: the customer's message is `minutes` old, and the chat's last activity
+    is old enough for the next pick-up run."""
+    _run(world.db[MESSAGES].update_many({"direction": "inbound"}, {"$set": {"received_at": now() - timedelta(minutes=minutes)}}))
+    _run(world.db[CONVERSATIONS].update_one({"_id": world.id}, {"$set": {"last_activity_at": now() - timedelta(minutes=5)}}))
+
+
+def test_while_the_ai_is_down_jane_asks_the_customer_to_wait_and_answers_once_it_is_back(world):
+    """15 Dec: the OpenAI account ran out of credit for 25 minutes and "I want to subscribe" got
+    "I've asked a member of our team to pick this up". Now the customer is asked to wait, once,
+    and Jane answers herself when the AI is back. Nobody on the team is pulled in."""
+    async def down(system, user):
+        raise RuntimeError("Error code: 429 - You have no credits remaining.")
+
+    async def transport(conv, account, text):
+        world.sent.append(text)
+        return f"out_{len(world.sent)}"
+    _old(world)
+    mid = str(_run(world.db[MESSAGES].find_one({"direction": "inbound"}))["_id"])
+    with pytest.raises(RuntimeError):
+        world.run(mid, down)
+    assert _run(world.db[MESSAGES].find_one({"direction": "inbound"}))["reply_state"] == "failed" and not world.sent
+    _run(agent.pick_up_missed(world.db, transport=transport, llm=down))
+    assert world.sent == [agent.WAIT_LINE] and not world.alerts
+    _later(world, 14)
+    _run(agent.pick_up_missed(world.db, transport=transport, llm=down))
+    assert world.sent == [agent.WAIT_LINE] and not world.alerts          # said once, still trying
+    assert not world.conv().get("needs_human")
+    _later(world, 18)
+    llm = _llm(draft={"reply": "Uri Social helps you sell more. Sign up here.", "action": "answer", "confidence": 96})
+    assert _run(agent.pick_up_missed(world.db, transport=transport, llm=llm)) == 1
+    assert world.sent == [agent.WAIT_LINE, "Uri Social helps you sell more. Sign up here."]
+    assert not world.alerts and not world.conv().get("needs_human")
+
+
+def test_a_message_the_ai_still_fails_on_after_half_an_hour_reaches_a_person(world):
     async def down(system, user):
         raise RuntimeError("model is down")
 
     async def transport(conv, account, text):
         world.sent.append(text)
-        return "out_y"
+        return f"out_{len(world.sent)}"
     _old(world)
-    mid = str(_run(world.db[MESSAGES].find_one({"direction": "inbound"}))["_id"])
-    with pytest.raises(RuntimeError):
-        world.run(mid, down)
-    assert _run(world.db[MESSAGES].find_one({}))["reply_state"] == "failed" and not world.sent
     _run(agent.pick_up_missed(world.db, transport=transport, llm=down))
+    _later(world, 35)
     _run(agent.pick_up_missed(world.db, transport=transport, llm=down))
-    assert world.sent == [agent.HOLDING_REPLIES["human"]]
+    # One line to the customer in all, and the team is told what they were told.
+    assert world.sent == [agent.WAIT_LINE]
     assert len(world.alerts) == 1 and "technical problem" in world.alerts[0]["message"]
     assert world.conv()["needs_human"] is True
+
+
+def test_no_wait_line_when_a_person_is_already_on_the_chat(world):
+    async def down(system, user):
+        raise RuntimeError("model is down")
+
+    async def transport(conv, account, text):
+        world.sent.append(text)
+        return "out_w"
+    _old(world)
+    _run(world.db[CONVERSATIONS].update_one({"_id": world.id}, {"$set": {"assignee_id": "teammate"}}))
+    _run(agent.pick_up_missed(world.db, transport=transport, llm=down))
+    assert world.sent == []
 
 
 def test_a_reply_cut_off_between_reading_and_sending_is_picked_up(world):
@@ -375,3 +421,33 @@ def test_a_reply_that_could_not_be_delivered_tells_the_owner(world):
 def test_money_back_may_be_called_a_refund():
     line = "I'm sorry about this. Your refund request is with our team and they'll reply to you here."
     assert handover.safe_line(line, "I want my money back now") == line
+
+
+# ── Open or closed now (what Onebox shows) ───────────────────────────────────
+
+def _hours(**extra):
+    return {**agent.DEFAULT_SETTINGS["business_hours"], **extra}
+
+
+def test_after_closing_onebox_shows_closed_until_tomorrow_morning():
+    at = datetime(2026, 12, 15, 17, 47, tzinfo=timezone.utc)        # Tue 6:47 PM in Lagos
+    assert agent.hours_now(_hours(), at) == {"open": False, "timezone": "Africa/Lagos", "now": "18:47",
+                                              "changes_at": "09:00", "changes_day": "tomorrow"}
+
+
+def test_during_hours_onebox_shows_when_it_closes_today():
+    at = datetime(2026, 12, 15, 10, 0, tzinfo=timezone.utc)         # Tue 11:00 AM in Lagos
+    assert agent.hours_now(_hours(), at)["open"] is True
+    assert (agent.hours_now(_hours(), at)["changes_at"], agent.hours_now(_hours(), at)["changes_day"]) == ("18:00", "today")
+
+
+def test_a_day_off_skips_to_the_next_open_day():
+    at = datetime(2026, 12, 19, 18, 0, tzinfo=timezone.utc)         # Sat 7 PM; Sunday is off
+    h = agent.hours_now(_hours(), at)
+    assert h["open"] is False and (h["changes_at"], h["changes_day"]) == ("09:00", "Mon")
+
+
+def test_hours_past_midnight_close_the_next_day():
+    at = datetime(2026, 12, 15, 22, 0, tzinfo=timezone.utc)         # Tue 11 PM, open 20:00 to 02:00
+    h = agent.hours_now(_hours(open="20:00", close="02:00"), at)
+    assert h["open"] is True and (h["changes_at"], h["changes_day"]) == ("02:00", "tomorrow")
