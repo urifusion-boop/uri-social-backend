@@ -25,6 +25,8 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
+import sys
 import threading
 import time
 import uuid
@@ -39,11 +41,29 @@ FAILS_TO_PAUSE = 3
 PAUSE = 5 * 60
 NO_CREDIT_PAUSE = 60 * 60
 
-# Set by callers whose pictures must come from GPT (video frames). The header form survives the
-# worker threads those calls run in: pass extra_headers=image_engine.GPT_ONLY to images.edit/generate.
+# Video stays on GPT for now: frames of one video must match each other, and video hasn't been tested
+# with Seedream. Any picture asked for from the video code (a file named video_*.py, e.g.
+# video_creative_service.py, video_storyboard_service.py, video_production_service.py) goes straight to
+# GPT. Read from the call stack, so the video code itself needs no change; when video is ready for
+# Seedream, set VIDEO_ON_SEEDREAM = True.
+VIDEO_ON_SEEDREAM = False
+_VIDEO_CODE = re.compile(r"(^|/)video_[^/]*\.py$")
 _gpt_only: ContextVar[bool] = ContextVar("image_engine_gpt_only", default=False)
-GPT_ONLY_HEADER = "X-Uri-Image-Engine"
-GPT_ONLY = {GPT_ONLY_HEADER: "gpt"}
+
+
+def from_video(frame=None) -> bool:
+    """True when this picture is being made by the video code (anywhere up the call stack)."""
+    f = frame or sys._getframe(1)
+    while f is not None:
+        if _VIDEO_CODE.search(f.f_code.co_filename.replace("\\", "/")):
+            return True
+        f = f.f_back
+    return False
+
+
+def _video(frame=None) -> bool:
+    return not VIDEO_ON_SEEDREAM and (_gpt_only.get() or from_video(frame))
+
 
 _state: dict[str, Any] = {"fails": 0, "paused_until": 0.0, "pause_reason": "",
                           "alerted_at": None}
@@ -85,7 +105,7 @@ def paused() -> str:
 
 def why_gpt(kwargs: dict) -> str:
     """Why this request goes straight to GPT; "" when Seedream should try it."""
-    if _gpt_only.get() or (kwargs.get("extra_headers") or {}).get(GPT_ONLY_HEADER) == "gpt":
+    if _video(sys._getframe(1)):
         return "video"
     from app.core import image_twin
     if image_twin.skip.get():
@@ -219,7 +239,8 @@ async def try_seedream_async(kwargs: dict, endpoint: str):
     """try_seedream() for OpenAI's async client, run in a worker thread so the event loop never waits."""
     import asyncio
     import contextvars
-    if _gpt_only.get() or (kwargs.get("extra_headers") or {}).get(GPT_ONLY_HEADER) == "gpt":
+    # Checked here, where the video code's own coroutine is still on the call stack.
+    if _video(sys._getframe(1)):
         return None, "video"
     ctx = contextvars.copy_context()
     return await asyncio.get_running_loop().run_in_executor(None, ctx.run, try_seedream, kwargs, endpoint)

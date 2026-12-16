@@ -3,7 +3,7 @@ Video Production Service — Phase 2
 Pipeline: Upload → FFmpeg audio cleanup → Reap transcription → GPT-4o edit decisions (cuts/zooms/SFX) → Shotstack render (video + captions + SFX audio)
 """
 from __future__ import annotations
-from app.core import ai_models, image_engine
+from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import asyncio
@@ -533,7 +533,6 @@ async def _generate_broll_image(image_prompt: str) -> Optional[str]:
     try:
         client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
         resp = await client.images.generate(
-            extra_headers=image_engine.GPT_ONLY,  # video frames must match each other: always GPT
             model=ai_models.IMAGE_GENERATE,
             prompt=full_prompt,
             size="1024x1536",   # portrait, cover-fits 9:16
