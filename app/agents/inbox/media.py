@@ -166,7 +166,8 @@ def for_display(att: dict, recent: bool = True, message_id: str = "", index: int
     messages from before files were kept) it is "unavailable"."""
     kind = att.get("type") or ""
     # A catalog photo the business sent (pictures.py) is already a public link; customers' files are not.
-    public = att.get("url") if att.get("catalog_item_id") and str(att.get("url") or "").startswith("https://") else ""
+    public = att.get("url") if (att.get("catalog_item_id") or att.get("team_photo")) \
+        and str(att.get("url") or "").startswith("https://") else ""
     out = {
         "type": _META_KINDS.get(kind, kind),
         "mime_type": att.get("mime_type") or "",
@@ -199,11 +200,18 @@ def _small_jpeg(data: bytes, side: int = 1024) -> Optional[bytes]:
 
 _DESCRIBE = (
     "A customer sent this photo to a business in a chat. The business's assistant can't see it, "
-    "so describe it for them in at most three short sentences. If it shows a product: what it is, "
+    "so describe it for them in at most three short sentences. Start with what it mainly shows, in "
+    "brackets: [product] (anything a shop might sell, including a screenshot of one or someone wearing it), "
+    "[payment] (receipt, transfer or payment proof), [document], or [other]. If it shows a product: what it is, "
     "colour, material, brand and any readable text, size or quantity. If it is a screenshot, receipt, "
     "payment proof or document: the key details (amounts, dates, names, references, order numbers). "
     "Only what is visible; never guess a price or a brand you can't read. Plain text, no preamble."
 )
+
+
+# The "[product]" / "[payment]" lead the description starts with: used to skip catalog matching
+# for receipts and documents, then taken off before anyone reads it.
+_KIND_TAG = re.compile(r"^\s*\[(product|payment|receipt|document|other)\]\s*", re.I)
 
 
 async def describe_photo(data: bytes) -> str:
@@ -281,6 +289,7 @@ async def store_attachments(db, account: dict, message_id: str) -> int:
                             att["catalog_match"] = found
                     except Exception as e:      # Jane still answers from the description alone
                         print(f"[InboxMedia] couldn't compare a photo with the catalog on {message_id}: {e}", flush=True)
+                    att["description"] = _KIND_TAG.sub("", att.get("description") or "", count=1)
             except ValueError as e:
                 att["status"] = "too_large" if str(e) == "too_large" else "unavailable"
                 att["error"] = str(e)[:200]
@@ -304,6 +313,9 @@ def as_text(attachments: list) -> str:
         kind = a.get("type") or ""
         if a.get("catalog_item_id"):        # a catalog photo the business sent, captioned with its name
             parts.append("[Photo of this catalog item sent.]")
+            continue
+        if a.get("team_photo"):             # a photo the team sent from their own device
+            parts.append("[The business sent a photo.]")
             continue
         if a.get("description"):
             parts.append(f"[The customer's photo shows: {a['description']}]")
