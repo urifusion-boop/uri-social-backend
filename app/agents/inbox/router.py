@@ -694,6 +694,39 @@ async def put_agent_settings(
     return {"settings": saved, "hours_now": agent.hours_now(saved["business_hours"])}
 
 
+@router.get("/business-details")
+async def get_business_details(
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """Payments, delivery, returns, location: what Jane tells customers without asking anyone."""
+    from . import business
+    return {"details": await business.load(db, brand_ctx.get("brand_id")),
+            "fields": {s: {k: label for k, (label, _) in f.items()} for s, f in business.FIELDS.items()},
+            "titles": business.TITLES}
+
+
+@router.put("/business-details")
+async def put_business_details(
+    payload: dict = Body(...),
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    from . import business
+    saved = await business.save(db, brand_ctx.get("brand_id"), payload, brand_ctx.get("user_id", ""))
+    return {"details": saved}
+
+
+@router.get("/setup")
+async def get_setup_checklist(
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """The "Get Jane ready" checklist, and what customers asked this week that isn't set up."""
+    from . import business
+    return await business.checklist(db, brand_ctx.get("brand_id"))
+
+
 @router.get("/rules")
 async def list_automation_rules(
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
