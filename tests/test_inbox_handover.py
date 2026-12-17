@@ -48,7 +48,11 @@ def world(monkeypatch):
     async def transport(conv, account, text):
         sent.append(text)
         return f"out_{len(sent)}"
+    async def in_app(db_, user, ws, event, title, message, link=None, metadata=None):
+        bell.append({"event": event, "title": title})
+    bell = []
     monkeypatch.setattr(brand_notifier, "notify", notify)
+    monkeypatch.setattr(brand_notifier, "notify_in_app", in_app)
     conv_id = _run(db[CONVERSATIONS].insert_one({
         "workspace_id": WS, "kind": "dm", "platform": "whatsapp", "external_thread_id": "2348030000001",
         "display_name": "Tolu", "status": "open", "assignee_id": "", "channel_account_id": str(ObjectId()),
@@ -72,7 +76,7 @@ def world(monkeypatch):
         def conv(self):
             return _run(db[CONVERSATIONS].find_one({"_id": conv_id}))
     w = World()
-    w.db, w.alerts, w.sent, w.id = db, alerts, sent, conv_id
+    w.db, w.alerts, w.sent, w.id, w.bell = db, alerts, sent, conv_id, bell
     return w
 
 
@@ -451,3 +455,72 @@ def test_hours_past_midnight_close_the_next_day():
     at = datetime(2026, 12, 15, 22, 0, tzinfo=timezone.utc)         # Tue 11 PM, open 20:00 to 02:00
     h = agent.hours_now(_hours(open="20:00", close="02:00"), at)
     assert h["open"] is True and (h["changes_at"], h["changes_day"]) == ("02:00", "tomorrow")
+
+
+# ── Email only for an escalation (17 Dec 2026: owners were emailed for every message) ──
+
+def test_a_draft_jane_wasnt_sure_of_goes_to_the_bell_not_email(world):
+    world.run(world.says("Do you deliver to Ibadan?"), _llm({"intent": "question"}, {
+        "reply": "Yes we do.", "action": "answer", "confidence": 30}))
+    assert world.alerts == [] and len(world.bell) == 1 and world.conv()["needs_human"] is True
+
+
+def test_a_complaint_is_emailed_once_and_what_follows_goes_to_the_bell(world, monkeypatch):
+    monkeypatch.setattr(handover, "NEW_DETAIL_AFTER", timedelta(0))
+    angry = {"intent": "complaint", "sentiment": "negative"}
+    world.run(world.says("My order never arrived"), _llm(angry))
+    world.run(world.says("Still nothing, this is the third time"), _llm(angry))
+    assert len(world.alerts) == 1 and world.alerts[0]["event"] == "inbox_needs_reply"
+    assert len(world.bell) == 1 and world.conv()["handover"]["emailed_at"]
+
+
+def test_asking_for_a_person_is_an_escalation():
+    assert agent.is_escalation({"wants_human": True}, "", "Below the 70% confidence threshold")
+    assert agent.is_escalation({"intent": "question"}, "refund", "")
+    assert agent.is_escalation({}, "", "Marked urgent")
+    assert agent.is_escalation({}, "", "Send pricing questions to Ada", voice_handoff="Send pricing questions to Ada")
+    for reason in ("Below the 70% confidence threshold", "No approved FAQ answers what they asked",
+                   "Outside business hours", "Draft used words your Brand Playbook or Brand Voice says to avoid",
+                   "Pidgin replies wait for a person to check (your Brand Voice setting)"):
+        assert not agent.is_escalation({"intent": "question"}, "", reason), reason
+
+
+def test_a_labelled_chat_goes_to_the_bell_not_email(world):
+    from app.agents.inbox import labels
+    _run(world.db[CONVERSATIONS].update_one({"_id": world.id}, {"$set": {"tags": ["VIP"]}}))
+    async def quiet(db, ws, conv):
+        return {"code": "label", "label": "VIP", "text": "Labelled VIP"}
+    import pytest as _p
+    mp = _p.MonkeyPatch(); mp.setattr(labels, "quiet", quiet)
+    try:
+        world.run(world.says("Hi, it's me again"), _llm())
+    finally:
+        mp.undo()
+    assert world.alerts == [] and len(world.bell) == 1
+
+
+def test_messages_processed_side_by_side_send_one_email(world):
+    conv = world.conv()
+    note = {**NOTE, "new": True}
+    target = {"text": "hi", "attachments": []}
+    settings = {"alert_emails": []}
+    async def both():
+        await asyncio.gather(*[agent._tell_team(world.db, WS, conv, target, note, "Marked urgent", "", settings)
+                               for _ in range(5)])
+    _run(both())
+    assert len(world.alerts) == 1
+
+
+def test_a_customer_ready_to_pay_with_no_payment_details_reaches_a_person_at_once(world):
+    out = world.run(world.says("Send the account number"), _llm(draft={
+        "reply": "Sure, our account details are coming.", "action": "answer", "confidence": 95}))
+    assert out["status"] in ("held", "drafted") and agent.PAY_WITHOUT_DETAILS in out["reason"]
+    assert len(world.alerts) == 1                       # an escalation: emailed
+
+
+def test_with_payment_details_saved_jane_answers_herself(world):
+    from app.agents.inbox import business
+    _run(business.save(world.db, WS, {"payments": {"bank_name": "GTBank", "account_number": "0123456789"}}))
+    out = world.run(world.says("Send the account number"), _llm(draft={
+        "reply": "Pay to GTBank, 0123456789.", "action": "answer", "confidence": 95, "cited": ["S1"]}))
+    assert out["status"] == "auto_sent" and world.sent == ["Pay to GTBank, 0123456789."] and not world.alerts
