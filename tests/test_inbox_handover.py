@@ -509,3 +509,18 @@ def test_messages_processed_side_by_side_send_one_email(world):
                                for _ in range(5)])
     _run(both())
     assert len(world.alerts) == 1
+
+
+def test_a_customer_ready_to_pay_with_no_payment_details_reaches_a_person_at_once(world):
+    out = world.run(world.says("Send the account number"), _llm(draft={
+        "reply": "Sure, our account details are coming.", "action": "answer", "confidence": 95}))
+    assert out["status"] in ("held", "drafted") and agent.PAY_WITHOUT_DETAILS in out["reason"]
+    assert len(world.alerts) == 1                       # an escalation: emailed
+
+
+def test_with_payment_details_saved_jane_answers_herself(world):
+    from app.agents.inbox import business
+    _run(business.save(world.db, WS, {"payments": {"bank_name": "GTBank", "account_number": "0123456789"}}))
+    out = world.run(world.says("Send the account number"), _llm(draft={
+        "reply": "Pay to GTBank, 0123456789.", "action": "answer", "confidence": 95, "cited": ["S1"]}))
+    assert out["status"] == "auto_sent" and world.sent == ["Pay to GTBank, 0123456789."] and not world.alerts
