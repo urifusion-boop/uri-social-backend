@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from typing import Dict, List, Optional
 
 import httpx
@@ -67,6 +68,19 @@ class VideoMergeService:
         """Download clips, normalize to one common format, concatenate, upload. Returns Cloudinary URL.
         overlay_texts, if given, is one on-screen caption (or None) per clip, drawn sharply onto that clip.
         logo, if given ({"url", "position", "size"} from the Brand Playbook), is laid over the whole video."""
+        started = time.monotonic()
+        try:
+            return await VideoMergeService._merge(clip_urls, overlay_texts, logo, started)
+        except BaseException as e:
+            # The merge runs inside the web request, so a slow one can be cut off by a proxy before it ends. The time
+            # it had taken when it failed is what tells a cut-off from a real error.
+            print(f"[VideoMerge] FAILED after {time.monotonic() - started:.1f}s ({len(clip_urls)} clips): "
+                  f"{type(e).__name__}: {str(e)[:200]}", flush=True)
+            raise
+
+    @staticmethod
+    async def _merge(clip_urls: List[str], overlay_texts: Optional[List[Optional[str]]],
+                     logo: Optional[Dict[str, str]], started: float) -> str:
         async with httpx.AsyncClient(timeout=120) as client:
             clip_bytes_list = await asyncio.gather(
                 *[VideoMergeService._fetch(client, url, f"clip {i + 1}") for i, url in enumerate(clip_urls)])
@@ -78,6 +92,7 @@ class VideoMergeService:
                     # Never lose the video over its logo.
                     print(f"[VideoMerge] logo could not be downloaded, merging without it: {e}", flush=True)
 
+        downloaded = time.monotonic()
         loop = asyncio.get_running_loop()
         merged_bytes = await loop.run_in_executor(
             None,
@@ -86,11 +101,17 @@ class VideoMergeService:
                 (logo or {}).get("size", logo_overlay.DEFAULT_SIZE)),
         )
 
-        return await upload_bytes(
+        encoded = time.monotonic()
+        url = await upload_bytes(
             merged_bytes,
             folder="uri-social/merged-videos",
             resource_type="video",
         )
+        done = time.monotonic()
+        print(f"[VideoMerge] ok: {len(clip_urls)} clips, {len(merged_bytes) / 1_000_000:.1f}MB in {done - started:.1f}s "
+              f"(download {downloaded - started:.1f}s, encode {encoded - downloaded:.1f}s, upload {done - encoded:.1f}s)",
+              flush=True)
+        return url
 
     @staticmethod
     def _has_audio_stream(path: str) -> bool:
