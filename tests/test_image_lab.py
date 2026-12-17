@@ -196,13 +196,18 @@ def test_key_comes_from_setting_then_ssm_and_is_cached(monkeypatch):
     seedream._KEY_CACHE.update(value="", at=0.0)
 
 
-def test_no_key_anywhere_on_prod_means_seedream_is_off(monkeypatch):
+def test_no_key_stored_on_prod_means_seedream_is_off(monkeypatch):
     seedream._KEY_CACHE.update(value="", at=0.0)
     monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "")
     monkeypatch.setattr(settings, "OPENROUTER_API_KEY_PARAM", "")
     monkeypatch.setenv("APP_ENV", "production")
-    monkeypatch.setattr(seedream, "_read_param", lambda name: pytest.fail("must not read SSM"))
-    assert run(seedream.resolve_key()) == ""
+    asked = []
+
+    def not_stored(name):
+        asked.append(name)
+        raise Exception("ParameterNotFound")
+    monkeypatch.setattr(seedream, "_read_param", not_stored)
+    assert run(seedream.resolve_key()) == "" and asked == ["/uri/social-backend/prod/OPENROUTER_API_KEY"]
 
 
 def test_unreadable_parameter_means_seedream_is_off(monkeypatch):

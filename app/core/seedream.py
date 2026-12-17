@@ -77,13 +77,18 @@ _KEY_TTL = 600  # seconds; a rotated key is picked up within ten minutes
 
 
 def key_param() -> str:
-    """Which SSM parameter holds the key: OPENROUTER_API_KEY_PARAM, else staging's default."""
+    """Which SSM parameter holds the key: OPENROUTER_API_KEY_PARAM, else this environment's default.
+    Prod reads /uri/social-backend/prod/OPENROUTER_API_KEY itself (the task role can read SSM), so storing
+    that parameter is all it takes to turn Seedream on there; until it exists prod stays on GPT."""
     from app.core.config import settings
     explicit = (getattr(settings, "OPENROUTER_API_KEY_PARAM", "") or "").strip()
     if explicit:
         return explicit
-    if os.environ.get("APP_ENV", "").lower() in ("development", "dev"):
+    env = os.environ.get("APP_ENV", "").lower()
+    if env in ("development", "dev"):
         return "/uri/social-backend/dev/OPENROUTER_API_KEY"
+    if env in ("production", "prod"):
+        return "/uri/social-backend/prod/OPENROUTER_API_KEY"
     return ""
 
 
@@ -109,7 +114,8 @@ def key_now() -> str:
     try:
         value = _read_param(name).strip()
     except Exception as e:  # missing parameter, no permission, AWS down: Seedream is simply unavailable
-        print(f"[seedream] key not readable from {name}: {type(e).__name__}", flush=True)
+        if "ParameterNotFound" not in type(e).__name__ + str(e):  # not stored yet is normal: stay quiet
+            print(f"[seedream] key not readable from {name}: {type(e).__name__}", flush=True)
         value = ""
     _KEY_CACHE.update(value=value, at=time.monotonic())
     return value
