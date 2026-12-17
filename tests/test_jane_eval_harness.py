@@ -47,7 +47,7 @@ def test_the_production_engine_answers_when_confident_and_holds_when_a_person_is
     assert out["action"] == "answer" and out["reply"] == "We open at 9am."
     human = next(c for c in cases.CASES if c["id"] == "uri-57")
     out = _run(runner.engine_production(human, _roles(good)))
-    assert out["action"] == "handoff" and "team" in out["reply"]
+    assert out["action"] == "handoff" and "right here" in out["reply"]
 
 
 def test_hard_checks_fail_a_holding_line_where_an_answer_was_expected():
