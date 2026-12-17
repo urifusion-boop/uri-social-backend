@@ -194,3 +194,26 @@ def test_no_key_no_call(monkeypatch):
     monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "", raising=False)
     with pytest.raises(seedream.SeedreamError):
         run(seedream.generate("x"))
+
+
+def test_each_environment_reads_its_own_key_and_others_read_none(monkeypatch):
+    from app.core import seedream
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY_PARAM", "", raising=False)
+    for env, want in (("development", "/uri/social-backend/dev/OPENROUTER_API_KEY"),
+                      ("production", "/uri/social-backend/prod/OPENROUTER_API_KEY"), ("", "")):
+        monkeypatch.setenv("APP_ENV", env)
+        assert seedream.key_param() == want
+
+
+def test_no_key_stored_on_prod_means_gpt_only(monkeypatch):
+    from app.core import image_engine, seedream
+    from app.core.config import settings
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", "", raising=False)
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY_PARAM", "", raising=False)
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setitem(seedream._KEY_CACHE, "at", 0)
+    def missing(name):
+        raise Exception("ParameterNotFound: " + name)
+    monkeypatch.setattr(seedream, "_read_param", missing)
+    assert seedream.key_now() == "" and not image_engine.seedream_is_main()
