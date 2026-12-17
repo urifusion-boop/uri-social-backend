@@ -1428,7 +1428,7 @@ async def _stay_out(db, workspace_id: str, conv: dict, message_id: str, settings
     name = await _customer_name(db, conv)
     note = {"title": f"{name} sent you a message", "next_step": "Open the chat and reply to them.", "new": False,
             "summary": f"They're labelled {why['label']}, so Jane left this one for you."}
-    await _tell_team(db, workspace_id, conv, target, note, reason, "", settings)
+    await _tell_team(db, workspace_id, conv, target, note, reason, "", settings, escalate=False)
     return out
 
 
@@ -1606,7 +1606,7 @@ async def _to_a_person(db, workspace_id: str, conv: dict, message_id: str, setti
             line = ""
     name = await _customer_name(db, conv)
     await _tell_team(db, workspace_id, conv, target, {**handover.fallback_alert(name, reason), "new": False},
-                     reason, line, settings, quiet=True)
+                     reason, line, settings, quiet=True, escalate=True)
 
 
 async def _customer_name(db, conv: dict) -> str:
@@ -1629,25 +1629,60 @@ async def _hand_over(db, workspace_id: str, result: dict, reason: str, said: str
         banned=result.get("banned"))
 
 
+# Reasons Jane holds a reply that mean a person really has to step in. Everything else she holds
+# (a low-confidence draft, no FAQ for it, outside hours, a label, a Personal/Team suggestion, a draft
+# waiting for approval) is shown in the app only: emailing the owner for every such message buried
+# the real escalations (17 Dec 2026).
+_ESCALATING_REASONS = ("Marked urgent", "Jane passed this to a person", "Always reviewed",
+                       "Customer confirmed an order", "Jane answered what she could")
+
+
+def is_escalation(cls: dict, situation: str, reason: str, voice_handoff: str = "") -> bool:
+    """Does this held message need a person, rather than just the owner's approval?"""
+    if holding_kind(cls or {}, situation or "") in ("human", "problem"):
+        return True                          # asked for a person, or a complaint, refund, safety...
+    if voice_handoff and reason == voice_handoff:
+        return True                          # a hand-over rule the business wrote in its Brand Voice
+    return (reason or "").startswith(_ESCALATING_REASONS)
+
+
 async def _tell_team(db, workspace_id: str, conv: dict, target: dict, note: dict, reason: str, told: str,
-                     settings: dict, quiet: bool = False) -> None:
+                     settings: dict, quiet: bool = False, escalate: bool = True) -> None:
     """Keep the hand-over on the conversation and alert the business when there is something to say.
-    quiet: a person is already in this chat."""
+    quiet: a person is already in this chat.
+    escalate: a person has to step in. Only then is the owner emailed, once per hand-over; new
+    details, reminders and everything that isn't an escalation go to the app's bell only."""
     earlier = handover.open_handover(conv)
     alert = handover.should_alert(earlier, note.get("new", False), quiet)
+    email = escalate and not (earlier or {}).get("emailed_at")
     fresh = not earlier or note.get("new")
     summary = note["summary"] if fresh else earlier.get("summary", "")
     if earlier and fresh and earlier.get("summary") and note["summary"] not in earlier["summary"]:
         summary = f"{earlier['summary']} {note['summary']}"[-900:]
-    await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {"handover": {
-        "summary": summary, "reason": reason, "told": told or (earlier or {}).get("told", ""),
-        "at": (earlier or {}).get("at") or now(),
-        "alerted_at": now() if alert else (earlier or {}).get("alerted_at")}}})
+    alert = alert or email
+    stored = (conv.get("handover") or {})
+    record = {"summary": summary, "reason": reason, "told": told or (earlier or {}).get("told", ""),
+              "at": (earlier or {}).get("at") or now(),
+              "alerted_at": now() if alert else (earlier or {}).get("alerted_at"),
+              "emailed_at": now() if email else (earlier or {}).get("emailed_at")}
     if alert:
-        await notify_needs_reply(db, workspace_id, conv, note["title"],
-                                 handover.alert_text(note, raw_text=target.get("raw_text", target.get("text", "")),
-                                                     attachments=target.get("attachments"), told=told),
-                                 settings["alert_emails"])
+        # Several messages arriving together are processed side by side: only the run that
+        # claims the alert sends it (five emails in two minutes, 15 Dec 2026).
+        claimed = await db[CONVERSATIONS].update_one(
+            {"_id": conv["_id"], "handover.alerted_at": stored.get("alerted_at"),
+             "handover.emailed_at": stored.get("emailed_at")},
+            {"$set": {"handover": record}})
+        if claimed is not None and not getattr(claimed, "modified_count", 1):
+            alert = email = False
+            current = ((await db[CONVERSATIONS].find_one({"_id": conv["_id"]}, {"handover": 1})) or {}).get("handover") or {}
+            record = {**record, "alerted_at": current.get("alerted_at"), "emailed_at": current.get("emailed_at")}
+    if not alert:
+        await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {"handover": record}})
+        return
+    await notify_needs_reply(db, workspace_id, conv, note["title"],
+                             handover.alert_text(note, raw_text=target.get("raw_text", target.get("text", "")),
+                                                 attachments=target.get("attachments"), told=told),
+                             settings["alert_emails"], email=email)
 
 
 async def _someone_answered(db, workspace_id: str, conversation_id: str, history: list[dict]) -> bool:
@@ -1741,7 +1776,8 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
             except SendRefused:
                 pass
         await _tell_team(db, workspace_id, conv, result["target"], note, reason, line if held else "", settings,
-                         quiet=not hold)
+                         quiet=not hold, escalate=not waiting and is_escalation(
+                             cls, result.get("situation", ""), reason, draft.get("voice_handoff") or ""))
         return {"status": "held" if held else "drafted", "reason": reason}
 
     decision = await onebox.authorize(db, workspace_id, conv, reserve=True)
@@ -1811,7 +1847,8 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
         name = await _customer_name(db, conv)
         note = {"title": f"{name} is still waiting for your reply", "summary": waiting.get("summary", ""),
                 "next_step": "Open the chat and reply to them.", "new": False}
-        await _tell_team(db, workspace_id, conv, result["target"], note, waiting.get("reason", ""), draft["text"], settings)
+        await _tell_team(db, workspace_id, conv, result["target"], note, waiting.get("reason", ""), draft["text"],
+                         settings, escalate=False)
     return {"status": "auto_sent" if accepted else "auto_failed",
             "delivery": record.get("delivery")}
 
@@ -1848,9 +1885,10 @@ async def _owner_of(db, workspace_id: str) -> str:
 
 
 async def notify_needs_reply(db, workspace_id: str, conv: dict, title: str, message: str,
-                             also_email: Optional[list[str]] = None) -> None:
+                             also_email: Optional[list[str]] = None, email: bool = True) -> None:
     """Tell the business a customer is waiting on a person. When to tell them, and that it isn't
-    the same news twice, is decided before this (handover.should_alert)."""
+    the same news twice, is decided before this (handover.should_alert).
+    email=False: the app's bell only (not an escalation, or not the first word about it)."""
     from app.core.config import settings as app_settings
     from app.services import brand_notifier, notification_channels
 
@@ -1859,6 +1897,13 @@ async def notify_needs_reply(db, workspace_id: str, conv: dict, title: str, mess
         return
     base = (app_settings.WEB_APP_URL or "https://www.urisocial.com").strip("'\"").rstrip("/")
     link = f"{base}/workspace/?tab=messages&conversation={conv['_id']}"
+    if not email:
+        try:
+            await brand_notifier.notify_in_app(db, user_id, workspace_id, "inbox_needs_reply", title, message,
+                                               link, {"conversation_id": str(conv["_id"])})
+        except Exception as e:
+            print(f"[Inbox] needs-reply notice failed for {workspace_id}: {e}", flush=True)
+        return
     try:
         result = await brand_notifier.notify(
             db, user_id, workspace_id, "inbox_needs_reply", title=title, message=message, link=link,
