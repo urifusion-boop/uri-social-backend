@@ -99,3 +99,38 @@ def test_clips_and_logo_are_encoded_with_the_faster_preset(monkeypatch):
     encodes = [c for c in cmds if c[0] == "ffmpeg" and "libx264" in c]
     assert len(encodes) == 3                                              # two clips + the logo pass
     assert all(c[c.index("-preset") + 1] == "veryfast" for c in encodes)
+
+
+# ── what the log says, so a slow or cut-off merge can be told from a real error ──
+
+def _patch_merge(monkeypatch, encode):
+    class Client:
+        def __init__(self, *a, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def get(self, url): return _Response()
+
+    async def fake_upload(data, folder, resource_type):
+        return "https://s3/merged.mp4"
+
+    monkeypatch.setattr(vms.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(vms.VideoMergeService, "_normalize_and_concat", staticmethod(encode))
+    monkeypatch.setattr(vms, "upload_bytes", fake_upload)
+
+
+def test_a_finished_merge_logs_how_long_each_part_took(monkeypatch, capsys):
+    _patch_merge(monkeypatch, lambda clips, *a, **kw: b"x" * 2_000_000)
+    assert _run(vms.VideoMergeService.merge_clips(["a", "b", "c"])) == "https://s3/merged.mp4"
+    line = [l for l in capsys.readouterr().out.splitlines() if "[VideoMerge] ok:" in l][0]
+    assert "3 clips" in line and "2.0MB" in line and "download" in line and "encode" in line and "upload" in line
+
+
+def test_a_failed_merge_logs_how_long_it_had_run(monkeypatch, capsys):
+    def boom(*a, **kw):
+        raise subprocess.CalledProcessError(1, "ffmpeg")
+
+    _patch_merge(monkeypatch, boom)
+    with pytest.raises(subprocess.CalledProcessError):
+        _run(vms.VideoMergeService.merge_clips(["a", "b"]))
+    out = capsys.readouterr().out
+    assert "[VideoMerge] FAILED after" in out and "2 clips" in out and "CalledProcessError" in out
