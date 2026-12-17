@@ -16,9 +16,7 @@ ASKS_WINDOW = timedelta(days=7)
 
 # section -> field -> (label, max length)
 FIELDS: dict[str, dict[str, tuple[str, int]]] = {
-    "payments": {"bank_name": ("Bank", 80), "account_name": ("Account name", 120),
-                 "account_number": ("Account number", 40), "payment_link": ("Payment link", 400),
-                 "note": ("Note for customers", 400)},
+    "payments": {"note": ("Note for customers", 400)},
     "delivery": {"areas": ("Areas delivered to", 400), "fees": ("Delivery fees", 400),
                  "time": ("How long delivery takes", 200), "pickup": ("Pickup address and times", 400)},
     "orders": {"how": ("How orders are confirmed", 400), "deposit": ("Deposit", 200),
@@ -29,8 +27,75 @@ FIELDS: dict[str, dict[str, tuple[str, int]]] = {
 }
 TITLES = {"payments": "Payments", "delivery": "Delivery & pickup", "orders": "Orders",
           "returns": "Returns & refunds", "contact": "Location & contact"}
-# What a section needs before it counts as set up.
-_NEEDS = {"payments": lambda s: bool(s.get("account_number") or s.get("payment_link")),
+# Ways a business takes money. Any country, any currency, as many as it uses.
+# type -> (title, {field: (label, max length)}, the field it can't do without, or None)
+METHOD_TYPES: dict[str, tuple[str, dict[str, tuple[str, int]], Optional[str]]] = {
+    "bank": ("Bank transfer", {"bank_name": ("Bank", 80), "account_name": ("Account name", 120),
+                               "account_number": ("Account number or IBAN", 60), "currency": ("Currency", 12),
+                               "extra": ("Other codes (sort code, SWIFT, routing)", 200)}, "account_number"),
+    "link": ("Payment link", {"provider": ("Provider", 60), "url": ("Link", 400),
+                              "currency": ("Currency", 12)}, "url"),
+    "mobile": ("Mobile money or wallet", {"provider": ("Provider", 60), "number": ("Number", 40),
+                                          "account_name": ("Name on the account", 120),
+                                          "currency": ("Currency", 12)}, "number"),
+    "cash": ("Cash or POS", {"when": ("When", 120), "details": ("Details", 300)}, None),
+    "other": ("Other", {"name": ("Method", 80), "details": ("Details", 400)}, "details"),
+}
+MAX_METHODS = 10
+
+
+def _tidy(value: Any, limit: int) -> str:
+    return re.sub(r"[ \t]+", " ", str(value or "")).strip()[:limit]
+
+
+def _clean_method(raw: Any) -> Optional[dict]:
+    if not isinstance(raw, dict) or raw.get("type") not in METHOD_TYPES:
+        return None
+    kind = raw["type"]
+    out: dict[str, Any] = {"type": kind}
+    for key, (_, limit) in METHOD_TYPES[kind][1].items():
+        value = _tidy(raw.get(key), limit)
+        if key == "url" and value and not re.match(r"^https?://", value, re.I):
+            value = "https://" + value
+        if key == "account_number":
+            value = re.sub(r"[^0-9A-Za-z \-]", "", value).strip()
+        if key == "currency":
+            value = value.upper()
+        out[key] = value
+    if kind != "cash" and not any(out[k] for k in METHOD_TYPES[kind][1]):
+        return None  # an empty row
+    out["preferred"] = bool(raw.get("preferred"))
+    return out
+
+
+def method_ready(m: dict) -> bool:
+    need = METHOD_TYPES[m["type"]][2]
+    return need is None or bool(m.get(need))
+
+
+def _legacy_methods(raw: dict) -> list[dict]:
+    """Payment details saved before methods existed: one bank account and one link."""
+    out = []
+    if raw.get("account_number") or raw.get("bank_name"):
+        out.append({"type": "bank", "bank_name": raw.get("bank_name"), "account_name": raw.get("account_name"),
+                    "account_number": raw.get("account_number")})
+    if raw.get("payment_link"):
+        out.append({"type": "link", "url": raw.get("payment_link")})
+    return out
+
+
+def _clean_payments(raw: Any) -> dict:
+    raw = raw if isinstance(raw, dict) else {}
+    methods = raw.get("methods") if isinstance(raw.get("methods"), list) else _legacy_methods(raw)
+    cleaned = [m for m in (_clean_method(x) for x in methods[:MAX_METHODS]) if m]
+    first = next((i for i, m in enumerate(cleaned) if m["preferred"]), 0)
+    for i, m in enumerate(cleaned):
+        m["preferred"] = i == first
+    return {"methods": cleaned, "note": _tidy(raw.get("note"), FIELDS["payments"]["note"][1])}
+
+
+# What a section needs before it counts as set up. A note alone ("We only take cash on delivery") counts.
+_NEEDS = {"payments": lambda s: any(method_ready(m) for m in s.get("methods") or []) or bool(s.get("note")),
           "delivery": lambda s: bool(s.get("areas") or s.get("fees") or s.get("pickup")),
           "orders": lambda s: any(s.values()),
           "returns": lambda s: bool(s.get("policy")),
@@ -50,6 +115,8 @@ _ASKS = {
 
 
 def _clean(section: str, raw: Any) -> dict:
+    if section == "payments":
+        return _clean_payments(raw)
     raw = raw if isinstance(raw, dict) else {}
     out = {}
     for key, (_, limit) in FIELDS[section].items():
@@ -72,7 +139,10 @@ async def save(db, workspace_id: str, raw: dict, actor_id: str = "") -> dict:
     current = await load(db, workspace_id)
     for section in FIELDS:
         if isinstance((raw or {}).get(section), dict):
-            current[section] = _clean(section, {**current[section], **raw[section]})
+            incoming = raw[section]
+            if section == "payments" and "methods" not in incoming and _legacy_methods(incoming):
+                incoming = {**incoming, "methods": _legacy_methods(incoming)}
+            current[section] = _clean(section, {**current[section], **incoming})
     await db[DETAILS].update_one({"workspace_id": workspace_id},
                                  {"$set": {**current, "updated_at": now(), "updated_by": actor_id}},
                                  upsert=True)
@@ -89,17 +159,17 @@ def sources(details: dict, business: str = "") -> list[dict]:
     out = []
     p = details.get("payments") or {}
     if is_set(details, "payments"):
-        parts = []
-        if p.get("account_number"):
-            parts.append("bank transfer to " + ", ".join(x for x in (
-                p.get("bank_name") and f"{p['bank_name']}",
-                p.get("account_name") and f"account name {p['account_name']}",
-                f"account number {p['account_number']}") if x))
-        if p.get("payment_link"):
-            parts.append(f"pay online at {p['payment_link']}")
-        text = f"How to pay {who}: " + "; or ".join(parts) + "."
+        ready = [m for m in p.get("methods") or [] if method_ready(m)]
+        lines = [f"- {describe_method(m)}" + (" (preferred)" if m.get("preferred") and len(ready) > 1 else "")
+                 for m in ready]
+        text = f"How to pay {who}:"
+        if lines:
+            text += "\n" + "\n".join(lines)
         if p.get("note"):
-            text += " " + p["note"]
+            text += "\nNote: " + p["note"]
+        if len(ready) > 1:
+            text += ("\nIf the customer asks for a currency, country or way of paying, give the method that fits. "
+                     "Otherwise give the preferred one and say the others are available.")
         out.append({"id": "business:payments", "label": "Business details · Payments", "text": text,
                     "approved": True, "price_or_stock": False})
     for section in ("delivery", "orders", "returns", "contact"):
@@ -110,6 +180,24 @@ def sources(details: dict, business: str = "") -> list[dict]:
                         "text": f"{TITLES[section]} at {who}. " + " ".join(lines),
                         "approved": True, "price_or_stock": section in ("delivery", "orders")})
     return out
+
+
+def describe_method(m: dict) -> str:
+    """One payment method in plain words, numbers exactly as saved."""
+    cur = f" ({m['currency']})" if m.get("currency") else ""
+    if m["type"] == "bank":
+        bits = [m.get("bank_name"), m.get("account_name") and f"account name {m['account_name']}",
+                m.get("account_number") and f"account number {m['account_number']}", m.get("extra")]
+        return f"Bank transfer{cur}: " + ", ".join(b for b in bits if b)
+    if m["type"] == "link":
+        return f"Pay online{cur}" + (f" with {m['provider']}" if m.get("provider") else "") + f": {m['url']}"
+    if m["type"] == "mobile":
+        bits = [m.get("number"), m.get("account_name") and f"name {m['account_name']}"]
+        return (f"{m.get('provider') or 'Mobile money'}{cur}: " + ", ".join(b for b in bits if b))
+    if m["type"] == "cash":
+        head = "Cash or POS" + (f" {m['when']}" if m.get("when") else "")
+        return head + (f": {m['details']}" if m.get("details") else "")
+    return f"{m.get('name') or 'Other'}: {m.get('details')}"
 
 
 def asked_about(text: str) -> list[str]:
