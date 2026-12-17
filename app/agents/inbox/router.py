@@ -703,7 +703,9 @@ async def get_business_details(
     from . import business
     return {"details": await business.load(db, brand_ctx.get("brand_id")),
             "fields": {s: {k: label for k, (label, _) in f.items()} for s, f in business.FIELDS.items()},
-            "titles": business.TITLES}
+            "titles": business.TITLES,
+            "method_types": {k: {"title": t, "fields": {f: label for f, (label, _) in fields.items()}}
+                             for k, (t, fields, _) in business.METHOD_TYPES.items()}}
 
 
 @router.put("/business-details")
