@@ -67,8 +67,11 @@ def w(monkeypatch):
     async def notify(db_, user, ws, event, title, message, link=None, **k):
         W.alerts.append({"title": title, "message": message})
         return {}
+    async def in_app(db_, user, ws, event, title, message, link=None, metadata=None):
+        W.bell.append({"title": title, "message": message})
     monkeypatch.setattr(brand_notifier, "notify", notify)
-    W.sent, W.alerts, W.asked = [], [], []
+    monkeypatch.setattr(brand_notifier, "notify_in_app", in_app)
+    W.sent, W.alerts, W.asked, W.bell = [], [], [], []
     out = W()
     out.db = db
     out.account = run(db[CHANNEL_ACCOUNTS].insert_one({"workspace_id": WS, "platform": "whatsapp",
@@ -96,8 +99,9 @@ def test_clients_are_left_to_the_team_who_are_told_once(w):
     w.message(GLORIA, "please can you check my order")
     out, conv = w.message(GLORIA, "hello?")
     assert out["status"] == "left_to_people" and len(w.sent) == 1 and conv["needs_human"] is True
-    assert len(w.alerts) == 1 and w.alerts[0]["title"] == "Gloria sent you a message"
-    assert 'They wrote: "please can you check my order"' in w.alerts[0]["message"]
+    # A labelled chat isn't an escalation: the bell, never an email (17 Dec 2026)
+    assert not w.alerts and len(w.bell) == 1 and w.bell[0]["title"] == "Gloria sent you a message"
+    assert 'They wrote: "please can you check my order"' in w.bell[0]["message"]
 
 
 def test_jane_can_be_turned_on_for_clients_and_then_never_sells_to_them(w):
