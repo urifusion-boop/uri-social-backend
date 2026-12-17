@@ -657,7 +657,7 @@ RULES FOR THIS EDIT:
                 await credit_service.deduct_credit(
                     user_id=user_id,
                     campaign_id=actual_draft_id,
-                    reason="image_edit_full_redesign"
+                    reason="image_edit"
                 )
                 return UriResponse.get_single_data_response("edit_complete", {
                     "image_url": fresh.get("image_url"),
@@ -893,7 +893,7 @@ RULES FOR THIS EDIT:
                     await credit_service.deduct_credit(
                         user_id=user_id,
                         campaign_id=actual_draft_id,
-                        reason=f"image_edit_{edit_category}"
+                        reason="image_edit"
                     )
 
             await db["content_drafts"].update_one(

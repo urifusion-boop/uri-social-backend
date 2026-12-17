@@ -110,6 +110,14 @@ def test_second_content_edit_runs_after_proceed_and_takes_one_credit(charged):
     assert db["content_drafts"].doc["content_edit_count"] == 2
 
 
+def test_edit_charges_use_a_reason_the_credit_log_accepts(charged):
+    from typing import get_args
+    from app.domain.models.billing_models import CreditTransaction
+    allowed = set(get_args(CreditTransaction.model_fields["reason"].annotation))
+    _edit(Db(_draft()), confirmed=True)
+    assert charged and all(c["reason"] in allowed for c in charged)
+
+
 def test_edits_keep_working_again_and_again(charged):
     db = Db(_draft())
     for n in range(3):
