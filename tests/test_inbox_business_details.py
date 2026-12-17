@@ -27,8 +27,9 @@ def test_details_are_saved_cleaned_and_kept_per_section(db):
                                             "account_number": "0123 456 789!", "payment_link": "paystack.com/pay/np"}}))
     run(business.save(db, WS, {"returns": {"policy": "Exchanges within 3 days, unworn."}}))
     d = run(business.load(db, WS))
-    assert d["payments"]["account_number"] == "0123 456 789" and d["payments"]["bank_name"] == "GTBank"
-    assert d["payments"]["payment_link"] == "https://paystack.com/pay/np"
+    bank, link = d["payments"]["methods"]
+    assert bank["account_number"] == "0123 456 789" and bank["bank_name"] == "GTBank" and bank["preferred"]
+    assert link["type"] == "link" and link["url"] == "https://paystack.com/pay/np"
     assert d["returns"]["policy"].startswith("Exchanges") and business.is_set(d, "payments")
     assert not business.is_set(d, "delivery")
 
@@ -40,6 +41,55 @@ def test_jane_can_quote_the_payment_details_exactly(db):
     pay = next(s for s in src if s["id"] == "business:payments")
     assert "GTBank" in pay["text"] and "0123456789" in pay["text"] and "proof of payment" in pay["text"]
     assert pay["approved"] and not agent.foreign_contacts("Pay to GTBank 0123456789", src)
+
+
+def test_several_methods_any_country_and_currency(db):
+    run(business.save(db, WS, {"payments": {"methods": [
+        {"type": "bank", "bank_name": "GTBank", "account_name": "Naomi's Prestige", "account_number": "0123456789",
+         "currency": "ngn"},
+        {"type": "bank", "bank_name": "Barclays", "account_number": "GB29 NWBK 6016 1331 9268 19", "currency": "gbp",
+         "extra": "Sort code 60-16-13", "preferred": True},
+        {"type": "mobile", "provider": "M-Pesa", "number": "+254 712 345678", "account_name": "Naomi"},
+        {"type": "link", "provider": "PayPal", "url": "paypal.me/naomi", "currency": "USD"},
+        {"type": "cash", "when": "on delivery in Lagos", "details": "POS available"},
+        {"type": "other", "details": ""},  # empty row: dropped
+    ]}}))
+    p = run(business.load(db, WS))["payments"]
+    assert [m["type"] for m in p["methods"]] == ["bank", "bank", "mobile", "link", "cash"]
+    assert [m["preferred"] for m in p["methods"]] == [False, True, False, False, False]
+    assert p["methods"][1]["currency"] == "GBP" and p["methods"][3]["url"] == "https://paypal.me/naomi"
+    text = next(s for s in business.sources({"payments": p}, "Naomi") if s["id"] == "business:payments")["text"]
+    for bit in ("GB29 NWBK 6016 1331 9268 19", "Sort code 60-16-13", "M-Pesa: +254 712 345678",
+                "PayPal", "Cash or POS on delivery in Lagos: POS available", "(preferred)", "currency"):
+        assert bit in text, bit
+
+
+@pytest.mark.parametrize("payments", [
+    {"methods": [{"type": "cash", "when": "on delivery"}]},
+    {"methods": [{"type": "mobile", "provider": "MTN MoMo", "number": "024 123 4567"}]},
+    {"note": "We only take cash on delivery."},
+])
+def test_cash_mobile_money_or_a_note_count_as_set_up(db, payments):
+    run(business.save(db, WS, {"payments": payments}))
+    d = run(business.load(db, WS))
+    assert business.is_set(d, "payments")
+    assert run(business.note_asks(db, WS, "c1", "How do I pay?", d)) == []
+
+
+def test_a_bank_row_without_a_number_is_kept_but_not_set_up(db):
+    run(business.save(db, WS, {"payments": {"methods": [{"type": "bank", "bank_name": "GTBank"}]}}))
+    d = run(business.load(db, WS))
+    assert d["payments"]["methods"][0]["bank_name"] == "GTBank" and not business.is_set(d, "payments")
+
+
+def test_details_saved_before_methods_existed_still_work(db):
+    run(db[business.DETAILS].insert_one({"workspace_id": WS, "payments": {
+        "bank_name": "GTBank", "account_name": "Naomi's Prestige", "account_number": "0123456789",
+        "payment_link": "https://paystack.com/pay/np", "note": "Send proof here."}}))
+    d = run(business.load(db, WS))
+    assert [m["type"] for m in d["payments"]["methods"]] == ["bank", "link"] and d["payments"]["note"] == "Send proof here."
+    run(business.save(db, WS, {"payments": {"note": "Send proof of payment here."}}))
+    assert len(run(business.load(db, WS))["payments"]["methods"]) == 2
 
 
 def test_empty_sections_give_jane_nothing(db):
