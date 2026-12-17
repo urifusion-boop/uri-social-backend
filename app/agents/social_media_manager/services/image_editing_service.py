@@ -491,6 +491,7 @@ RULES FOR THIS EDIT:
         db,
         force_category: Optional[str] = None,
         slide_index: Optional[int] = None,
+        confirmed: bool = False,
     ) -> Dict[str, Any]:
         """
         Edit image in-place using user feedback
@@ -553,6 +554,8 @@ RULES FOR THIS EDIT:
                 has_credits = await credit_service.check_sufficient_credits(user_id, 1)
                 if not has_credits:
                     return UriResponse.get_single_data_response("credit_warning", {
+                        "warning": "credit_warning",
+                        "needs_confirmation": False,
                         "message": "Redesigning from scratch costs 1 additional campaign credit. "
                                    "You've used all your credits this month. Upgrade or wait for reset.",
                         "edit_category": edit_category,
@@ -560,9 +563,14 @@ RULES FOR THIS EDIT:
                     })
 
                 # PRD Section 7.1: Suggest specific edits before redesigning (if not forced)
-                # Only suggest if this is NOT from the "Redesign" quick button
-                if not force_category:
+                # Only suggest if this is NOT from the "Redesign" quick button.
+                # `confirmed` = the user already saw this warning and pressed
+                # Proceed: without it the same warning came back on every
+                # Proceed, so the edit could never go through.
+                if not force_category and not confirmed:
                     return UriResponse.get_single_data_response("suggest_edit_first", {
+                        "warning": "suggest_edit_first",
+                        "needs_confirmation": True,
                         "message": "Before I start over (which costs 1 credit), would you like me to try a specific change first? "
                                    "For example, I can change the colours, adjust the text, or modify the layout — all free of charge. "
                                    "What specifically don't you like about the current version?",
@@ -571,18 +579,23 @@ RULES FOR THIS EDIT:
                     })
 
                 # Ask for confirmation before charging (when forced from quick button)
-                return UriResponse.get_single_data_response("confirm_redesign", {
-                    "message": "Redesigning from scratch costs 1 additional campaign credit. "
-                               "Want me to proceed, or would you like to try a specific edit instead?",
-                    "edit_category": edit_category,
-                    "credits_required": 1
-                })
+                if not confirmed:
+                    return UriResponse.get_single_data_response("confirm_redesign", {
+                        "warning": "confirm_redesign",
+                        "needs_confirmation": True,
+                        "message": "Redesigning from scratch costs 1 additional campaign credit. "
+                                   "Want me to proceed, or would you like to try a specific edit instead?",
+                        "edit_category": edit_category,
+                        "credits_required": 1
+                    })
 
             # Content edits: First one free, then 1 credit each
             if edit_category == 'content_edit' and content_edit_count >= 1:
                 has_credits = await credit_service.check_sufficient_credits(user_id, 1)
                 if not has_credits:
                     return UriResponse.get_single_data_response("credit_warning", {
+                        "warning": "credit_warning",
+                        "needs_confirmation": False,
                         "message": "I've already made one content change to this image. "
                                    "Another content edit costs 1 additional credit. "
                                    "You have 0 credits remaining. Text and colour changes are still free.",
@@ -590,14 +603,19 @@ RULES FOR THIS EDIT:
                         "credits_required": 1
                     })
 
-                # Warn about credit cost for 2nd+ content edit
-                return UriResponse.get_single_data_response("content_edit_warning", {
-                    "message": "I've already made one content change to this image. "
-                               "Another content edit costs 1 additional credit. "
-                               "Text and colour changes are still free. Proceed?",
-                    "edit_category": edit_category,
-                    "credits_required": 1
-                })
+                # Warn about credit cost for 2nd+ content edit — once. After
+                # Proceed (`confirmed`) the edit runs and the credit is taken
+                # in Step 10 below.
+                if not confirmed:
+                    return UriResponse.get_single_data_response("content_edit_warning", {
+                        "warning": "content_edit_warning",
+                        "needs_confirmation": True,
+                        "message": "I've already made one content change to this image. "
+                                   "Another content edit costs 1 additional credit. "
+                                   "Text and colour changes are still free. Proceed?",
+                        "edit_category": edit_category,
+                        "credits_required": 1
+                    })
 
             # Step 5: Build the edit prompt based on category
             if edit_category == 'text_edit':
@@ -617,14 +635,40 @@ RULES FOR THIS EDIT:
                         "Full redesign isn't available for individual carousel slides yet — "
                         "try a text, style, or content edit on this slide instead."
                     )
-                # Full redesign uses standard regeneration (not edit API)
+                # Full redesign uses standard regeneration (not edit API).
+                # regenerate_image_for_draft is written as a background task
+                # and returns None, so its result can't be the response: run
+                # it, then read the draft back and answer like any edit. The
+                # credit is only taken once a new picture actually exists.
                 from .image_content_service import ImageContentService
-                return await ImageContentService.regenerate_image_for_draft(
+                await ImageContentService.regenerate_image_for_draft(
                     draft_id=draft_id,
                     user_id=user_id,
                     feedback=feedback,
                     db=db
                 )
+                fresh = await db["content_drafts"].find_one(
+                    {"$or": [{"id": draft_id}, {"draft_id": draft_id}]}
+                ) or {}
+                if fresh.get("image_failed") or not fresh.get("image_url"):
+                    return UriResponse.error_response(
+                        "The redesign didn't work this time. No credit was used — please try again."
+                    )
+                await credit_service.deduct_credit(
+                    user_id=user_id,
+                    campaign_id=actual_draft_id,
+                    reason="image_edit_full_redesign"
+                )
+                return UriResponse.get_single_data_response("edit_complete", {
+                    "image_url": fresh.get("image_url"),
+                    "version": fresh.get("image_version", current_version),
+                    "edit_category": edit_category,
+                    "slide_index": None,
+                    "logo_placement": fresh.get("logo_placement"),
+                    "message": ImageEditingService.get_edit_confirmation_message(edit_category, feedback),
+                    "credit_charged": True,
+                    "credits_consumed": 1
+                })
 
             # Step 6: Validate we have the original image
             if slide_index is not None:
@@ -867,6 +911,7 @@ RULES FOR THIS EDIT:
                 "version": new_version,
                 "edit_category": edit_category,
                 "slide_index": slide_index,
+                "logo_placement": new_logo_placement,
                 "message": ImageEditingService.get_edit_confirmation_message(edit_category, feedback),
                 "credit_charged": credits_used > 0,
                 "credits_consumed": credits_used

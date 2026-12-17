@@ -3619,6 +3619,9 @@ async def edit_draft_image(
     # Optional: which slide of a carousel draft this edit targets. Omitted (or
     # None) for a regular single-image draft.
     slide_index = body.get("slide_index")
+    # Optional: the user already saw the credit/redesign warning for this edit
+    # and pressed Proceed — run it instead of warning again.
+    confirmed = bool(body.get("confirmed"))
 
     # Call the editing service
     result = await ImageEditingService.edit_image_for_draft(
@@ -3628,6 +3631,7 @@ async def edit_draft_image(
         db=db,
         force_category=force_category,
         slide_index=slide_index,
+        confirmed=confirmed,
     )
 
     # Return the result (could be success, credit warning, or error)
