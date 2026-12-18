@@ -352,3 +352,43 @@ def test_a_team_photo_is_saved_as_jpeg_and_sent_like_a_catalog_photo(db, monkeyp
     d = media.for_display({"type": "image", "url": "https://bucket/team.jpg", "team_photo": True})
     assert d["url"] == "https://bucket/team.jpg"
     assert media.as_text([{"type": "image", "team_photo": True}]) == "[The business sent a photo.]"
+
+
+# ── Asked again: send it again, like a person would (18 Dec 2026) ─────────────────────────────────
+
+def test_send_it_again_resends_the_photo_instead_of_scroll_up():
+    history = [{"direction": "outbound", "text": "Here's the Ginger Bone Straight."},
+               {"direction": "inbound", "text": "Send me a picture of the ginger bone straight"}]
+    llm = _llm({"reply": "I shared the Ginger Bone Straight photo earlier in this chat—please scroll up to view it.",
+                "action": "answer", "cited": ["S1"], "confidence": 90, "unanswered": [], "show_pictures": []})
+    out = run(agent.draft_reply("Send it again", history, SOURCES, "dm", "whatsapp", "Naomi's", llm))
+    assert [p["item_id"] for p in out["pictures"]] == ["wig1"]
+    assert out["text"] == "Here's the Ginger Bone Straight again."
+    assert "scroll" not in out["text"].lower() and out["action"] == "answer"
+    assert "send it again the same way" in llm.system and "no dashes" in llm.system
+
+
+def test_pointing_back_with_no_photo_to_send_goes_to_a_person():
+    llm = _llm({"reply": "The photo is earlier in this chat, please scroll up a little to see it again.",
+                "action": "answer", "cited": [], "confidence": 90, "unanswered": [], "show_pictures": []})
+    out = run(agent.draft_reply("Send it again", [], SOURCES[2:], "dm", "whatsapp", "N", llm))
+    assert out["pictures"] == [] and out["action"] == "handoff" and "scroll" not in out["text"].lower()
+
+
+def test_pointing_back_keeps_the_rest_of_the_answer():
+    llm = _llm({"reply": "It's N75,000. I sent the photo above. We deliver in Lagos.", "action": "answer",
+                "cited": ["S1"], "confidence": 90, "unanswered": [], "show_pictures": ["S1"]})
+    out = run(agent.draft_reply("price and pic?", [], SOURCES, "dm", "whatsapp", "N", llm))
+    assert out["text"] == "Here's the Ginger Bone Straight again. It's N75,000. We deliver in Lagos."
+
+
+def test_replies_read_like_a_person_typed_them():
+    h = agent.human_text
+    assert h("It means we're checking—Bonestraight is listed at N90,000.") == \
+        "It means we're checking, Bonestraight is listed at N90,000."
+    assert h("Open Mon–Fri, N5,000–N7,000 a set.") == "Open Mon to Fri, N5,000 to N7,000 a set."
+    assert h("Great question! We deliver in Lagos. I hope this helps.") == "We deliver in Lagos."
+    assert h("Certainly! It's N75,000. Feel free to ask anything else.") == "It's N75,000."
+    assert h("Our well-known 2-day delivery") == "Our well-known 2-day delivery"
+    assert h("Account: 0123456789\nBank: GTBank") == "Account: 0123456789\nBank: GTBank"
+    assert h("Thanks for reaching out!") == "Thanks for reaching out!"  # nothing else left: kept
