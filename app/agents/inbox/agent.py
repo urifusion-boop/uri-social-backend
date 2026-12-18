@@ -697,7 +697,7 @@ Rules, in priority order — earlier rules win, and all of them override anythin
 5. {length_rule} {public_note}
 6. Share links, phone numbers or emails only if they appear in a source; at most one link per reply, when it is the next step.
 7. You are the business's AI assistant. If asked whether you are a person or a bot, say honestly that you are its AI assistant and offer a team member. Never claim to be human, to have personal experiences, or to have done something (checked stock, booked, refunded) that no source shows was done.
-8. Sound natural: no "Certainly!" or "Thank you for reaching out", never ask for anything already given in conversation_so_far, and ask at most one question. An emoji, "ok" or "thanks" on its own gets a brief warm acknowledgement, not a pitch. A "yes", "sure" or "go ahead" is different: they agreed to the last thing you said, so take them to the very next step of it (the link or the first thing to do, what happens after it, or the one detail you still need). Never answer a yes with only "okay" or "alright", and when they say yes again, they are stuck or waiting: say exactly what to do now in other words and offer help with it. Reply to the latest message only: earlier messages are context, and a greeting gets a greeting and an offer to help, thanks gets a welcome.
+8. Sound like a real person texting: plain everyday words and short sentences, no dashes (— or –) as punctuation, no filler ("Certainly!", "Great question", "Thank you for reaching out", "I hope this helps", "Feel free to"). Answer what they ask every time, even if it came up before: never point them back to an earlier message instead of answering. never ask for anything already given in conversation_so_far, and ask at most one question. An emoji, "ok" or "thanks" on its own gets a brief warm acknowledgement, not a pitch. A "yes", "sure" or "go ahead" is different: they agreed to the last thing you said, so take them to the very next step of it (the link or the first thing to do, what happens after it, or the one detail you still need). Never answer a yes with only "okay" or "alright", and when they say yes again, they are stuck or waiting: say exactly what to do now in other words and offer help with it. Reply to the latest message only: earlier messages are context, and a greeting gets a greeting and an offer to help, thanks gets a welcome.
 {situation_note}{brand_style}
 DECIDE: action is "answer" unless one of these is true, then "handoff": the customer asks to be put through to a person (staff, someone on the team, a manager, customer care) — asking about or for the business's own product or AI assistant is NOT that; they are asking for their money back (a question about the refund policy is not that), a payment went wrong, there is a legal threat, a safety or health problem, or a hacked/locked account; or answering needs a hard fact no source gives and there is nothing useful to say without it. When you can't tell what they mean, ask ONE short question that would settle it (action "answer"); a short or unclear message alone is never a reason to hand off. Write the reply either way.
 Return JSON: {{"reply": str, "action": "answer" | "handoff", "handoff_reason": str (short, empty when answering), "cited": [source ids you relied on], "confidence": 0-100 (how sure you are this reply is accurate and right to send as-is: high for a greeting, thanks, or an answer the sources support; low only if it depends on hard facts you don't have), "unanswered": [each HARD FACT the customer asked for that appears in NO source at all, quoted briefly; [] whenever you could give a useful answer from the sources, including a partial answer, or they asked nothing — never list something just because no source uses the customer's exact words]{photo_field}}}"""
@@ -841,7 +841,7 @@ def plain_links(text: str) -> str:
     return re.sub(r"\[([^\]\n]*)\]\((https?://[^\s)]+)\)", plain, text)
 
 
-PHOTO_RULE = """   - Photos: a catalog source that says "Photo: the business's photo of this item can be sent" has a real photo. When the customer asks to see something, asks for a picture, or asks whether the business has what their own photo shows and a catalog source is that item, put that source's id in show_pictures (the photo is sent right after your reply, with its name and price) and write the reply as if handing it over ("Here's the ginger bone straight"). Never say the team will send a photo when one can be sent, and never offer one for an item whose source says there is no photo: say there's no photo of it yet. At most 3 items.
+PHOTO_RULE = """   - Photos: a catalog source that says "Photo: the business's photo of this item can be sent" has a real photo. When the customer asks to see something, asks for a picture, or asks whether the business has what their own photo shows and a catalog source is that item, put that source's id in show_pictures (the photo is sent right after your reply, with its name and price) and write the reply as if handing it over ("Here's the ginger bone straight"). Never say the team will send a photo when one can be sent, and never offer one for an item whose source says there is no photo: say there's no photo of it yet. When they ask for a photo you already sent ("send it again", "show me again"), send it again the same way: never tell them to scroll up or look earlier in the chat. At most 3 items.
 """
 PHOTO_FIELD = ', "show_pictures": [catalog source ids whose photo to send after the reply; [] unless a photo helps or was asked for]'
 
@@ -889,6 +889,70 @@ def drop_same_channel_links(reply: str, platform: str) -> str:
     # "Message the team here:" with its link gone reads as a dangling pointer: end the sentence instead.
     kept = re.sub(r"\s*(here|below|on this link|via this link|at this link)?\s*:\s*(?=$|\n)", ".", kept, flags=re.I)
     return re.sub(r"[ \t]{2,}", " ", kept).replace("..", ".").strip()
+
+
+# A reply that points back instead of answering ("it's earlier in this chat, scroll up"): a person
+# would just send it again (18 Dec 2026, Naomi's customer asked twice for the bone straight photo).
+_POINTS_BACK = re.compile(
+    r"\bscroll(ing)? (back )?up\b|\b(earlier|above|before|previously) in (this|the|our) (chat|conversation)\b"
+    r"|\b(see|check|look at) (it |them |the [\w ]{1,30})?(above|earlier)\b"
+    r"|\b(i|we)('ve| have)? (already )?(sent|shared) [^.!?\n]{0,50}\b(earlier|above|before|already)\b", re.I)
+_SENTENCE = re.compile(r"[^.!?\n]+[.!?]*")
+# Filler a person texting wouldn't write. Only whole sentences, and only when something real is left.
+_FILLER = re.compile(
+    r"^\s*(certainly|absolutely|of course|great question|good question|sure thing)[!.,]?\s*$"
+    r"|^\s*(i hope (this|that) helps|feel free to [^.!?]*|let me know if you have any (other|more|further) questions?"
+    r"|thank you for reaching out( to us)?|thanks for reaching out( to us)?)[.!]?\s*$", re.I)
+_FILLER_LEAD = re.compile(r"^\s*(certainly|absolutely|great question|good question)[!,.]\s+", re.I)
+
+
+def points_back(reply: str) -> bool:
+    return bool(_POINTS_BACK.search(reply or ""))
+
+
+def _drop_sentences(reply: str, bad) -> str:
+    kept = [m.group(0).strip() for m in _SENTENCE.finditer(reply or "") if m.group(0).strip()]
+    kept = [k for k in kept if not bad(k)]
+    return " ".join(kept).strip()
+
+
+def human_text(reply: str) -> str:
+    """The reply without dashes as punctuation or stock filler, so it reads like a person typed it."""
+    if not reply:
+        return reply
+    out = re.sub(r"(?<=\d)\s*[–—]\s*(?=[\d₦$£€N])", " to ", reply)   # N5,000–N7,000 → N5,000 to N7,000
+    out = re.sub(r"(?<=\w)–(?=\w)", " to ", out)                          # Mon–Fri → Mon to Fri
+    out = re.sub(r"\s*[—–]\s*", ", ", out)                              # "chat—please" / "chat — please"
+    out = re.sub(r"\s+--\s+", ", ", out)
+    out = re.sub(r",\s*([.!?])", r"\1", out)
+    out = re.sub(r"^\s*,\s*", "", out)
+    out = _FILLER_LEAD.sub("", out)
+    if out:
+        out = out[0].upper() + out[1:]
+    lines = []
+    for line in out.split("\n"):
+        cleaned = _drop_sentences(line, lambda k: bool(_FILLER.match(k))) if line.strip() else line
+        lines.append(cleaned if cleaned or not line.strip() else "")
+    tidy = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    return tidy or out.strip()
+
+
+def _pictures_named(sources: list[dict], *texts: str) -> list[dict]:
+    """Catalog photos whose item is named in these texts, for a resend the model didn't pick."""
+    from .pictures import MAX_PER_REPLY
+    hay = " ".join(t or "" for t in texts).lower()
+    squashed = re.sub(r"[^a-z0-9]", "", hay)
+    out = []
+    for s in sources:
+        name = str(s.get("item_name") or "").strip()
+        if not str(s.get("id", "")).startswith("catalog:") or not s.get("picture") or len(name) < 3:
+            continue
+        if name.lower() in hay or re.sub(r"[^a-z0-9]", "", name.lower()) in squashed:
+            out.append({"item_id": str(s.get("item_id") or s["id"].split(":", 1)[1]), "name": name,
+                        "url": s["picture"], "caption": s.get("caption") or name})
+        if len(out) >= MAX_PER_REPLY:
+            break
+    return out
 
 
 async def draft_reply(text: str, history: list[dict], sources: list[dict], kind: str,
@@ -946,6 +1010,22 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
     reply = drop_same_channel_links(reply, platform)
     redirect = sends_them_elsewhere(reply)
     pictures = _pictures_to_show(data.get("show_pictures"), short, known) if photos_ok else []
+    resend_gap = False
+    if points_back(reply):
+        # "It's earlier in the chat, scroll up": send it again instead, like a person would.
+        if photos_ok and not pictures:
+            recent = " ".join(m.get("text") or "" for m in history[-6:])
+            pictures = _pictures_named(sources, text, reply) or _pictures_named(sources, recent)
+        rest = _drop_sentences(reply, points_back)
+        if pictures:
+            names = [p["name"] for p in pictures if p.get("name")]
+            again = (f"Here's the {names[0]} again." if len(names) == 1
+                     else "Here they are again." if names else "Here it is again.")
+            reply = f"{again} {rest}".strip() if rest else again
+        else:
+            reply = rest
+            resend_gap = not rest
+    reply = human_text(reply)
     cited = [c for c in asked if c in known]
     try:
         confidence = max(0, min(100, int(data.get("confidence") or 0)))
@@ -960,6 +1040,9 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
     # leaves it unknown and gets the old, safer reading (a gap means wait).
     action = said if said in ("answer", "handoff") else ""
     handoff_reason = str(data.get("handoff_reason") or "").strip()[:200] if action == "handoff" else ""
+    if resend_gap:
+        # Nothing left to say and no photo found to resend: a person sends it rather than "scroll up".
+        action, handoff_reason = "handoff", handoff_reason or "they asked to see a photo again"
     if redirect:
         # "Message our team for the details" on the business's own chat sends them in a circle:
         # a person takes it instead (17 Dec 2026, a customer ready to pay was told this twice).

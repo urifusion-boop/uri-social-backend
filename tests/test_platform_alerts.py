@@ -106,8 +106,10 @@ def test_dismissing_then_recurring_emails_again(monkeypatch):
     assert doc["dismissed_at"] is not None
 
     # the same failure happens again moments later, well inside the cooldown —
-    # but since it was marked fixed, the admin needs to hear about it again
-    run(platform_alerts.raise_alert(db, "openai_insufficient_quota", "t", "d"))
+    # but since it was marked fixed, the admin needs to hear about it again.
+    # A second later: on a fast machine both raises could land in the same stored millisecond.
+    run(platform_alerts.raise_alert(db, "openai_insufficient_quota", "t", "d",
+                                    now=datetime.utcnow() + timedelta(seconds=1)))
     assert len(calls) > 0
     doc = run(db["platform_alerts"].find_one({"kind": "openai_insufficient_quota"}))
     assert doc["dismissed_at"] is None  # un-dismissed
