@@ -54,21 +54,74 @@ NO_CREDIT_PAUSE = 60 * 60
 # Seedream, set VIDEO_ON_SEEDREAM = True.
 VIDEO_ON_SEEDREAM = False
 _VIDEO_CODE = re.compile(r"(^|/)video_[^/]*\.py$")
+# Edit Image ("Describe Edit", Edit Text, logo moves that redraw) stays on GPT too: GPT changes the picture
+# it is given, while Seedream draws a new one from it, so "make the background blue" could come back as a
+# different picture. Same call-stack check as video. tests/test_image_engine_fixes.py fails if a new file
+# that makes video or edit pictures doesn't match one of these patterns.
+EDIT_ON_SEEDREAM = False
+_EDIT_CODE = re.compile(r"(^|/)image_editing_service\.py$")
 _gpt_only: ContextVar[bool] = ContextVar("image_engine_gpt_only", default=False)
 
 
-def from_video(frame=None) -> bool:
-    """True when this picture is being made by the video code (anywhere up the call stack)."""
-    f = frame or sys._getframe(1)
+def _called_from(pattern, frame) -> bool:
+    f = frame
     while f is not None:
-        if _VIDEO_CODE.search(f.f_code.co_filename.replace("\\", "/")):
+        if pattern.search(f.f_code.co_filename.replace("\\", "/")):
             return True
         f = f.f_back
     return False
 
 
+def from_video(frame=None) -> bool:
+    """True when this picture is being made by the video code (anywhere up the call stack)."""
+    return _called_from(_VIDEO_CODE, frame or sys._getframe(1))
+
+
+def from_edit(frame=None) -> bool:
+    """True when this picture is an edit of an existing post picture (Edit Image)."""
+    return _called_from(_EDIT_CODE, frame or sys._getframe(1))
+
+
 def _video(frame=None) -> bool:
     return not VIDEO_ON_SEEDREAM and (_gpt_only.get() or from_video(frame))
+
+
+def _gpt_code(frame) -> str:
+    """"video" or "edit" when the calling code stays on GPT, else ""."""
+    if _video(frame):
+        return "video"
+    if not EDIT_ON_SEEDREAM and from_edit(frame):
+        return "edit_image"
+    return ""
+
+
+# What the picture is for, set by the post code (ImageContentService / _generate_image_bg) with job():
+# the platform (TikTok puts the logo lower) and, for a carousel, which carousel and slide.
+_job: ContextVar[dict] = ContextVar("image_engine_job", default={})
+
+
+@contextmanager
+def job(platform: str | None = None, carousel_id: str | None = None, slide_index: int | None = None):
+    """Pictures made inside this block are for this platform / carousel slide."""
+    token = _job.set({"platform": (platform or "").strip().lower(), "carousel_id": carousel_id,
+                      "slide_index": slide_index})
+    try:
+        yield
+    finally:
+        _job.reset(token)
+
+
+def set_job(platform: str | None = None, carousel_id: str | None = None, slide_index: int | None = None) -> None:
+    """job() for a coroutine that makes its pictures itself (its own context, so nothing to undo).
+    Slide 1's task calls this before its first await, so its carousel is known before any later slide
+    asks for it; a later slide made on its own (one slide regenerated) finds no carousel and doesn't wait."""
+    _job.set({"platform": (platform or "").strip().lower(), "carousel_id": carousel_id, "slide_index": slide_index})
+    if carousel_id and slide_index == 0:
+        with _slides_lock:
+            old = _slides.get(carousel_id)
+            if old is not None and old["done"].is_set():
+                _slides.pop(carousel_id, None)    # a new run of this carousel starts fresh
+        _carousel(carousel_id)
 
 
 _state: dict[str, Any] = {"fails": 0, "paused_until": 0.0, "pause_reason": "",
@@ -111,8 +164,9 @@ def paused() -> str:
 
 def why_gpt(kwargs: dict) -> str:
     """Why this request goes straight to GPT; "" when Seedream should try it."""
-    if _video(sys._getframe(1)):
-        return "video"
+    code = _gpt_code(sys._getframe(1))
+    if code:
+        return code
     from app.core import image_twin
     if image_twin.skip.get():
         return "image_test"           # the Image test page's own GPT side must be GPT
@@ -239,7 +293,12 @@ def logo_spot(prompt: Any):
     return f"{m.group(1).lower()}_{m.group(2).lower()}", _LOGO_WIDTH.get(share, max(share - 2, 1) / 100)
 
 
-def logo_spot_busyness(picture: bytes, spot) -> float:
+# On TikTok the app pastes a top logo 14% down, below TikTok's own search bar
+# (ImageContentService._TIKTOK_LOGO_TOP_INSET), so that is where to look.
+TIKTOK_LOGO_TOP = 0.14
+
+
+def logo_spot_busyness(picture: bytes, spot, platform: str = "") -> float:
     """How much detail is where the logo will go, about 0 for plain background. The area is the one
     ImageContentService._compute_logo_badge_geometry gives the logo: its size is a share of the picture's
     width (so on a wide LinkedIn picture it reaches a quarter of the way down), plus the edge margin."""
@@ -256,10 +315,149 @@ def logo_spot_busyness(picture: bytes, spot) -> float:
     box_h = min(h, int(logo_w * LOGO_ASPECT + 2 * pad + edge))
     x = 0 if position.endswith("left") else (w - box_w if position.endswith("right") else (w - box_w) // 2)
     y = 0 if position.startswith("top") else h - box_h
+    if platform == "tiktok" and position.startswith("top"):
+        y = min(h - box_h, max(0, int(h * TIKTOK_LOGO_TOP) - int(pad)))
     return float(cv2.Laplacian(grey[y:y + box_h, x:x + box_w], cv2.CV_64F).var())
 
 
+def unpadded(data: bytes) -> bytes:
+    """A reference picture without the see-through border the app pads it with to fit GPT's size
+    (ImageContentService._resize_contain_pad). GPT reads see-through as "fill this in"; Seedream draws
+    it as white bands. Pictures with no see-through border come back unchanged."""
+    try:
+        from PIL import Image
+        img = Image.open(io.BytesIO(data))
+        if img.mode not in ("RGBA", "LA", "PA") and not (img.mode == "P" and "transparency" in img.info):
+            return data
+        img = img.convert("RGBA")
+        box = img.getchannel("A").point(lambda a: 255 if a > 8 else 0).getbbox()
+        if not box or box == (0, 0, img.width, img.height):
+            return data
+        out = io.BytesIO()
+        img.crop(box).save(out, "PNG")
+        return out.getvalue()
+    except Exception:
+        return data
+
+
+def trim_share(size: Any) -> tuple[str, float]:
+    """Which edges _fit() will trim to get from Seedream's shape to the size asked for, and how much of
+    each edge: ("top_bottom", 0.03) for Facebook's 1.91:1 drawn at 16:9. ("", 0) when it fits."""
+    from app.core import seedream
+    try:
+        w, h = (int(x) for x in str(size).lower().split("x"))
+        aw, ah = (int(x) for x in seedream.aspect_of(size).split(":"))
+    except (TypeError, ValueError):
+        return "", 0.0
+    if w <= 0 or h <= 0:
+        return "", 0.0
+    drawn, asked = aw / ah, w / h
+    if abs(drawn - asked) / asked < 0.01:
+        return "", 0.0
+    if drawn < asked:                     # Seedream's is taller: top and bottom go
+        return "top_bottom", (1 - drawn / asked) / 2
+    return "left_right", (1 - asked / drawn) / 2
+
+
+def trim_note(size: Any) -> str:
+    """Told to Seedream when its picture will be trimmed to fit the platform, so nothing important
+    sits where it is cut (Facebook and LinkedIn landscape posts, Facebook covers)."""
+    edges, share = trim_share(size)
+    if share < 0.01:
+        return ""
+    pct = max(2, round(share * 100 + 2))  # a little more than is cut, so text isn't touching the edge
+    where = "top and bottom" if edges == "top_bottom" else "left and right"
+    return (f"\n\nFRAMING: the outer {pct}% at the {where} of this picture will be cut off to fit the platform. "
+            f"Keep every word, face, product and logo inside the middle area, clear of those edges.")
+
+
+# A letterbox: plain near-white rows across the top AND bottom of a picture that has a real scene in the
+# middle. Seedream draws one when its references carry white or see-through borders.
+BAND_SHARE = 0.08
+
+
+def has_bands(picture: bytes) -> bool:
+    import numpy as np
+    from PIL import Image
+    a = np.asarray(Image.open(io.BytesIO(picture)).convert("L"), dtype=np.float32)
+    h, w = a.shape
+    n = max(4, int(h * BAND_SHARE))
+
+    def plain_white(rows):
+        return float(rows.mean()) > 240 and float(rows.std()) < 6
+
+    def plain_white_cols(cols):
+        return float(cols.mean()) > 240 and float(cols.std()) < 6
+
+    m = max(4, int(w * BAND_SHARE))
+    middle = a[h // 3: 2 * h // 3, w // 3: 2 * w // 3]
+    scene = float(middle.std()) > 12
+    return scene and ((plain_white(a[:n]) and plain_white(a[-n:]))
+                      or (plain_white_cols(a[:, :m]) and plain_white_cols(a[:, -m:])))
+
+
+# Carousels: slide 1's Seedream picture is the look every later slide follows (same person, colours,
+# fonts, layout). Later slides wait for it, up to SLIDE_WAIT seconds. If slide 1 had to be made by GPT,
+# the later slides go to GPT too, so a carousel never mixes the two models' looks.
+SLIDE_WAIT = 120
+_slides: dict[str, dict] = {}
+_slides_lock = threading.Lock()
+SLIDE_NOTE = ("\n\nCAROUSEL LOOK: the LAST reference picture is slide 1 of this same carousel. Make this slide "
+              "look like part of the same set: the same person or people (same face, hair, skin tone and "
+              "clothes), the same colours, background style, fonts and layout. Do NOT copy its words or "
+              "its exact scene: use this slide's own words and show what they describe.")
+
+
+_STYLE = re.compile(r"=== VISUAL STYLE ===(.*?)(?:\n=== |\Z)", re.S)
+
+
+def style_of(prompt: Any) -> str:
+    """The prompt's visual style section ("" when it has none). A brand can pick a different style for
+    each slide on purpose; then the slides aren't made to look alike."""
+    m = _STYLE.search(prompt if isinstance(prompt, str) else "")
+    return " ".join(m.group(1).split()) if m else ""
+
+
+def _carousel(carousel_id: str) -> dict:
+    with _slides_lock:
+        now = time.monotonic()
+        for k in [k for k, v in _slides.items() if now - v["at"] > 30 * 60]:
+            _slides.pop(k, None)
+        return _slides.setdefault(carousel_id, {"at": now, "done": threading.Event(), "picture": None,
+                                                "engine": "", "style": ""})
+
+
+def _first_slide_done(carousel_id: str, picture: bytes | None, engine: str, style: str = "") -> None:
+    c = _carousel(carousel_id)
+    c.update(picture=picture, engine=engine, style=style)
+    c["done"].set()
+
+
+def first_slide_failed() -> None:
+    """Slide 1 of the current carousel won't come from the engine (it failed before its picture):
+    later slides stop waiting for it."""
+    j = _job.get()
+    if j.get("carousel_id") and j.get("slide_index") == 0:
+        with _slides_lock:
+            c = _slides.get(j["carousel_id"])
+        if c is not None and not c["done"].is_set():
+            _first_slide_done(j["carousel_id"], None, "")
+
+
 def try_seedream(kwargs: dict, endpoint: str):
+    """The picture from Seedream (see _try_seedream). For carousel slide 1, tells the later slides
+    how it went, whichever model ends up making it."""
+    j = _job.get()
+    first = bool(j.get("carousel_id")) and j.get("slide_index") == 0
+    made, reason = _try_seedream(kwargs, endpoint)
+    if first:
+        picture = base64.b64decode(made.data[0].b64_json) if made is not None else None
+        _first_slide_done(j["carousel_id"], picture, "seedream" if made is not None else "gpt",
+                          style_of(kwargs.get("prompt")))
+    return made, reason
+
+
+def _try_seedream(kwargs: dict, endpoint: str):
     """The picture from Seedream, as OpenAI would have returned it, or (None, reason) for GPT to make it.
     Blocking: called where OpenAI's own call would block. Never raises."""
     reason = why_gpt(kwargs)
@@ -268,18 +466,40 @@ def try_seedream(kwargs: dict, endpoint: str):
         return None, reason
     from app.core import image_capture, seedream
     start = time.monotonic()
+    j = _job.get()
     spot = logo_spot(kwargs.get("prompt"))
-    spent, tries, busy = 0.0, 0, None
+    prompt = kwargs["prompt"] + trim_note(kwargs.get("size"))
+    spent, tries, busy, banded = 0.0, 0, None, 0
     try:
-        images = [b for b in (image_capture._bytes_of(i) for i in _images(kwargs)) if b]
+        images = [unpadded(b) for b in (image_capture._bytes_of(i) for i in _images(kwargs)) if b]
+        with _slides_lock:
+            c = _slides.get(j.get("carousel_id") or "") if (j.get("slide_index") or 0) > 0 else None
+        if c is not None:
+            c["done"].wait(SLIDE_WAIT)
+            if c["engine"] == "gpt":
+                record({"engine": "gpt", "endpoint": endpoint, "reason": "carousel_slide1_gpt"})
+                return None, "carousel_slide1_gpt"
+            if c["picture"] and len(images) < seedream.MAX_REFERENCES and c["style"] == style_of(prompt):
+                images.append(c["picture"])
+                prompt += SLIDE_NOTE
         while True:
             tries += 1
-            out = seedream.generate_sync(kwargs["prompt"], images, kwargs.get("size"), timeout=TIMEOUT)
+            out = seedream.generate_sync(prompt, images, kwargs.get("size"), timeout=TIMEOUT)
             spent += seedream.expected_cost(len(images)) if out.get("cost") is None else round(out["cost"] * (1 + seedream.FEE), 4)
             picture = _fit(out["image"], kwargs.get("size"), str(kwargs.get("output_format") or "png"))
+            if has_bands(picture):
+                banded += 1
+                print(f"[image-engine] Seedream drew white bands, try {tries} of {LOGO_TRIES}", flush=True)
+                if tries >= LOGO_TRIES:
+                    _worked()
+                    record({"engine": "gpt", "endpoint": endpoint, "reason": "white_bands", "tries": tries,
+                            "seedream_cost": round(spent, 4),
+                            "seedream_seconds": round(time.monotonic() - start, 1), "references": len(images)})
+                    return None, "white_bands"
+                continue
             if not spot:
                 break
-            busy = round(logo_spot_busyness(picture, spot), 1)
+            busy = round(logo_spot_busyness(picture, spot, j.get("platform") or ""), 1)
             if busy <= LOGO_BUSY:
                 break
             print(f"[image-engine] Seedream put something in the {spot[0]} logo corner (busyness {busy}), "
@@ -301,6 +521,9 @@ def try_seedream(kwargs: dict, endpoint: str):
     _worked()
     record({"engine": "seedream", "endpoint": endpoint, "seconds": round(time.monotonic() - start, 1),
             "cost": round(spent, 4), "references": len(images), "size": kwargs.get("size"),
+            **({"platform": j["platform"]} if j.get("platform") else {}),
+            **({"slide": j["slide_index"] + 1} if j.get("carousel_id") and j.get("slide_index") is not None else {}),
+            **({"banded_tries": banded} if banded else {}),
             **({"tries": tries} if tries > 1 else {}), **({"logo_busyness": busy} if busy is not None else {})})
     return _response(picture), ""
 
@@ -309,15 +532,16 @@ async def try_seedream_async(kwargs: dict, endpoint: str):
     """try_seedream() for OpenAI's async client, run in a worker thread so the event loop never waits."""
     import asyncio
     import contextvars
-    # Checked here, where the video code's own coroutine is still on the call stack.
-    if _video(sys._getframe(1)):
-        return None, "video"
+    # Checked here, where the video or edit code's own coroutine is still on the call stack.
+    code = _gpt_code(sys._getframe(1))
+    if code:
+        return None, code
     ctx = contextvars.copy_context()
     return await asyncio.get_running_loop().run_in_executor(None, ctx.run, try_seedream, kwargs, endpoint)
 
 
 # Reasons that aren't news (no key on this server, video, the Image test page): not worth a log line each.
-_QUIET = {"no_key", "video", "image_test"}
+_QUIET = {"no_key", "video", "edit_image", "image_test"}
 
 
 def record(row: dict) -> None:

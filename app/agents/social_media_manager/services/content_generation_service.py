@@ -729,6 +729,7 @@ Create social media content about THIS SPECIFIC PRODUCT based on the image analy
             
             if result and result.get('status'):
                 draft_data = result['responseData']
+                draft_data['content'] = CaptionValidatorService.without_dashes(draft_data['content'])
                 drafts.append({
                     'id': draft_data['draft_id'],
                     'platform': platform,
