@@ -7047,7 +7047,6 @@ def _limit_image_generation(fn):
     return _wrapped
 
 
-@_limit_image_generation
 def _picture_size(url: Optional[str]) -> Optional[tuple]:
     """(width, height) of a data: URL picture, read from its header only; None if it can't be read."""
     if not url or not url.startswith("data:"):
@@ -7062,6 +7061,7 @@ def _picture_size(url: Optional[str]) -> Optional[tuple]:
         return None
 
 
+@_limit_image_generation
 async def _generate_image_bg(
     draft_id: str,
     platform: str,
