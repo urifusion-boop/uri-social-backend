@@ -13,6 +13,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pydantic import BaseModel
 
+from app.agents.social_media_manager.services.slide_prompt import slide_seed, slide_text
 from app.dependencies import get_active_brand_context, get_db_dependency
 from app.domain.responses.uri_response import UriResponse
 from app.routers.admin_router import verify_admin as _verify_admin
@@ -494,8 +495,8 @@ async def create_from_card(card_id: str, overrides: CreateFromCardOverrides = Cr
                     carousel_id=carousel_id, platform=draft["platform"],
                 )
                 for slide_index, slide in enumerate(slides):
-                    slide_content = f"{slide.get('headline', '')} {slide.get('body', '')}".strip()
-                    enriched_seed = f"{seed_content}. This slide: {slide_content}"
+                    slide_content = slide_text(slide)
+                    enriched_seed = slide_seed(seed_content, slide)
                     bg_tasks.append(asyncio.create_task(_generate_image_bg(
                         draft_id=draft["id"], platform=draft["platform"], content=slide_content or draft["content"],
                         seed_content=enriched_seed, brand_context=carousel_brand_context, db=db,
