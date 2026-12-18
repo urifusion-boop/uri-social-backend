@@ -1,6 +1,7 @@
 from app.core import ai_models
 # app/agents/social_media_manager/routers/complete_social_manager.py
 
+from app.agents.social_media_manager.services.slide_prompt import slide_seed, slide_text
 from app.core.ai_credit import is_out_of_credit
 import asyncio
 import functools
@@ -980,10 +981,10 @@ async def generate_content(
                         )
                         for slide_index, slide in enumerate(slides):
                             # Combine slide-specific content with original seed for richer context
-                            slide_content = f"{slide.get('headline', '')} {slide.get('body', '')}".strip()
-                            # Preserve original seed content for elegant, contextual image generation
-                            # Format: "Original context: {seed}. This slide focuses on: {slide headline and body}"
-                            enriched_seed = f"{request.seed_content}. This slide: {slide_content}"
+                            slide_content = slide_text(slide)
+                            # The slide's own words to show, with the carousel's idea as background only
+                            # (see slide_prompt.py: "This slide:" used to be printed on the pictures).
+                            enriched_seed = slide_seed(request.seed_content, slide)
                             _bg_image_tasks.append(asyncio.create_task(_generate_image_bg(
                                 draft_id=draft["id"],
                                 platform=draft["platform"],
@@ -3876,7 +3877,7 @@ async def regenerate_carousel_slide_image(
     brand_context = BrandProfileService.to_brand_context(brand_profile or {})
 
     # Build slide content
-    slide_content = f"{slide.get('headline', '')} {slide.get('body', '')}".strip()
+    slide_content = slide_text(slide)
 
     # Regenerate image in background
     total_slides = len(slides)
@@ -3887,7 +3888,7 @@ async def regenerate_carousel_slide_image(
         draft_id=draft_id,
         platform=draft.get("platform", "instagram"),
         content=slide_content,
-        seed_content=slide_content,
+        seed_content=slide_seed("", slide),
         brand_context=brand_context,
         db=db,
         reference_image=None,
@@ -7065,6 +7066,20 @@ def _limit_image_generation(fn):
 
 
 @_limit_image_generation
+def _picture_size(url: Optional[str]) -> Optional[tuple]:
+    """(width, height) of a data: URL picture, read from its header only; None if it can't be read."""
+    if not url or not url.startswith("data:"):
+        return None
+    try:
+        import base64 as _b64
+        import io as _io
+        from PIL import Image as _Image
+        with _Image.open(_io.BytesIO(_b64.b64decode(url.split(",", 1)[1]))) as im:
+            return im.size
+    except Exception:
+        return None
+
+
 async def _generate_image_bg(
     draft_id: str,
     platform: str,
@@ -7107,6 +7122,12 @@ async def _generate_image_bg(
         f"🖼️📥 [REF-IMG TRACE] _generate_image_bg entry: draft={draft_id[:12]} post_type={post_type} "
         f"slide_index={slide_index} reference_image={'<set, len=' + str(len(reference_image)) + '>' if reference_image else None}"
     )
+
+    # Tell the image engine what this picture is for: the platform (TikTok's logo sits lower) and the
+    # carousel slide (later slides follow slide 1's look). This task's own context, so nothing to undo.
+    from app.core import image_engine as _image_engine
+    _image_engine.set_job(platform=platform, carousel_id=carousel_id if post_type == "carousel" else None,
+                          slide_index=slide_index if post_type == "carousel" else None)
 
     try:
         from app.agents.social_media_manager.services.style_library import pick_next_style, get_prompt_fragment
@@ -7637,6 +7658,11 @@ async def _generate_image_bg(
                     f"slides.{slide_index}.image_failed": False,
                     "has_image": True,
                 }
+                # The slide's real size, so the post card's label ("4:5 Carousel (1080 × 1350)") is
+                # right: slides are created with a 1080 × 1080 placeholder before their picture exists.
+                _real_size = _picture_size(raw_url)
+                if _real_size:
+                    update_fields[f"slides.{slide_index}.image_specs"] = {"width": _real_size[0], "height": _real_size[1]}
                 if stored_background_url and logo_placement:
                     update_fields[f"slides.{slide_index}.background_image_url"] = stored_background_url
                     update_fields[f"slides.{slide_index}.logo_placement"] = logo_placement
@@ -7731,6 +7757,9 @@ async def _generate_image_bg(
             except Exception:
                 pass
         print(f"❌ BG image task error for draft {draft_id}: {e}\n{traceback.format_exc()}")
+    finally:
+        # If slide 1 never reached the image engine, the later slides stop waiting for it.
+        _image_engine.first_slide_failed()
 
 
 async def publish_content_background(db: AsyncIOMotorDatabase, user_id: str, draft_ids: List[str]):

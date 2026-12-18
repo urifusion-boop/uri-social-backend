@@ -9,6 +9,8 @@ import traceback
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from app.agents.social_media_manager.services.slide_prompt import slide_seed, slide_text
+
 _NO_IMAGE = {"$in": [None, ""]}
 # Already out, or going out now: the post can't be given an image any more.
 _TOO_LATE = ["published", "confirming"]
@@ -38,10 +40,10 @@ async def start_draft_images(db, drafts: List[Dict[str, Any]], seed: str, brand_
                 for i, slide in enumerate(slides):
                     if slide.get("image_url"):
                         continue
-                    text = f"{slide.get('headline', '')} {slide.get('body', '')}".strip()
+                    text = slide_text(slide)
                     jobs.append(dict(
                         draft_id=draft_id, platform=platform, content=text or d.get("content", seed),
-                        seed_content=f"{seed}. This slide: {text}", brand_context=shared, db=db,
+                        seed_content=slide_seed(seed, slide), brand_context=shared, db=db,
                         reference_image=None, post_type="carousel", slide_index=i,
                         total_slides=len(slides), carousel_id=draft_id))
             else:
