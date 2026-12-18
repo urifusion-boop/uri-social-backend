@@ -38,7 +38,9 @@ def test_a_carousel_is_resolved_once_and_every_slide_gets_the_result():
     assert n == 3 and order[0] == "resolve" and order.count("resolve") == 1
     assert [k["slide_index"] for k in order[1:]] == [0, 1, 2]
     assert all(k["brand_context"] == {"shared": "c1"} and k["total_slides"] == 3 for k in order[1:])
-    assert order[2]["seed_content"] == "seed. This slide: H1 b"
+    # The slide's own words to show, the carousel's idea as background only (slide_prompt.py)
+    assert '"H1"' in order[2]["seed_content"] and "This slide:" not in order[2]["seed_content"]
+    assert "Do NOT write this text on the picture: seed." in order[2]["seed_content"]
 
 
 def test_a_single_image_uses_the_raw_brand_context_and_its_own_seed():
