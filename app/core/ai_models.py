@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import functools
 import inspect
+import time
 from typing import Any
 
+from app.core import image_capture, image_engine, image_twin
 from app.core.config import settings
 
 SMALL: str = settings.AI_MODEL_SMALL
@@ -149,17 +151,41 @@ def runtime_targets(model: str) -> list[str]:
     return [current(model)]
 
 
-def _wrap(fn, adapt):
+def _wrap(fn, adapt, capture: str = ""):
+    """capture: "edit" or "generate" for the image endpoints, which app/core/image_capture.py may record
+    (only while its switch is on: a staging test aid for comparing image models on the same request)."""
     if getattr(fn, "_uri_adapted", False):
         return fn
     if inspect.iscoroutinefunction(fn):
         @functools.wraps(fn)
         async def wrapper(self, *args: Any, **kwargs: Any):
-            return await fn(self, *args, **adapt(kwargs))
+            kwargs = adapt(kwargs)
+            if capture:             # Seedream first when it is the main image model; GPT below is the backup
+                made, _ = await image_engine.try_seedream_async(kwargs, capture)
+                if made is not None:
+                    return made
+            snap = image_capture.snapshot(kwargs, capture) if capture else None
+            twin = image_twin.snapshot(kwargs, capture) if capture else None
+            start = time.monotonic()
+            out = await fn(self, *args, **kwargs)
+            image_capture.save(snap, out, time.monotonic() - start)
+            image_twin.save(twin, out, time.monotonic() - start)
+            return out
     else:
         @functools.wraps(fn)
         def wrapper(self, *args: Any, **kwargs: Any):
-            return fn(self, *args, **adapt(kwargs))
+            kwargs = adapt(kwargs)
+            if capture:             # Seedream first when it is the main image model; GPT below is the backup
+                made, _ = image_engine.try_seedream(kwargs, capture)
+                if made is not None:
+                    return made
+            snap = image_capture.snapshot(kwargs, capture) if capture else None
+            twin = image_twin.snapshot(kwargs, capture) if capture else None
+            start = time.monotonic()
+            out = fn(self, *args, **kwargs)
+            image_capture.save(snap, out, time.monotonic() - start)
+            image_twin.save(twin, out, time.monotonic() - start)
+            return out
     wrapper._uri_adapted = True
     return wrapper
 
@@ -184,6 +210,6 @@ def install() -> None:
         if hasattr(cls, "create"):
             cls.create = _wrap(cls.create, adapt_responses)
     for cls in (Images, AsyncImages):
-        cls.edit = _wrap(cls.edit, adapt_image_edit)
-        cls.generate = _wrap(cls.generate, adapt_image_generate)
+        cls.edit = _wrap(cls.edit, adapt_image_edit, "edit")
+        cls.generate = _wrap(cls.generate, adapt_image_generate, "generate")
     _installed = True

@@ -3,6 +3,7 @@ from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import asyncio
+import contextvars
 import os
 from typing import Dict, List, Any, Optional
 from datetime import datetime
@@ -2647,6 +2648,67 @@ rich tonal range, no pure black or pure white."""
             'visible through floor-to-ceiling windows, warm afternoon side-light'
         )
     
+    # A logo the same colour as the picture behind it disappears (a pink logo on a pink background: seen on
+    # staging, Dec 2026). When the logo's own colours barely stand out from what is under it, it gets a
+    # small soft plate in white or near-black, whichever it stands out from more. Only then: a logo that
+    # is already visible is pasted exactly as before, so the brand's look isn't changed.
+    LOGO_MIN_CONTRAST = 1.8
+
+    @staticmethod
+    def _luminance(rgb) -> float:
+        def ch(c):
+            c = c / 255.0
+            return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+        r, g, b = rgb
+        return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+
+    @staticmethod
+    def _contrast(a, b) -> float:
+        la, lb = ImageContentService._luminance(a), ImageContentService._luminance(b)
+        hi, lo = max(la, lb), min(la, lb)
+        return (hi + 0.05) / (lo + 0.05)
+
+    @staticmethod
+    def logo_contrast(base_img: Any, logo_img: Any, x: int, y: int) -> float:
+        """How well the logo (RGBA, already sized) stands out from the picture under it at (x, y): the
+        contrast ratio between the logo's typical colour and the background's (1 = invisible, 21 = black
+        on white). Colourful logos are judged by their most common colour."""
+        import numpy as np
+        logo = np.asarray(logo_img.convert("RGBA"), dtype=np.float32)
+        under = np.asarray(base_img.convert("RGB").crop((x, y, x + logo_img.width, y + logo_img.height)),
+                           dtype=np.float32)
+        if under.shape[:2] != logo.shape[:2]:
+            return 21.0
+        solid = logo[..., 3] > 128
+        if solid.sum() < 10:
+            return 21.0
+        logo_rgb = np.median(logo[..., :3][solid], axis=0)
+        back_rgb = np.median(under[solid], axis=0)
+        return ImageContentService._contrast(tuple(logo_rgb), tuple(back_rgb))
+
+    @staticmethod
+    def logo_plate_if_needed(base_img: Any, logo_img: Any, x: int, y: int) -> Any:
+        """base_img with a soft plate drawn behind where the logo will go, if the logo wouldn't stand
+        out; otherwise base_img unchanged. Returns the (RGBA) image to paste the logo onto."""
+        try:
+            import numpy as np
+            from PIL import Image, ImageDraw
+            if ImageContentService.logo_contrast(base_img, logo_img, x, y) >= ImageContentService.LOGO_MIN_CONTRAST:
+                return base_img
+            logo = np.asarray(logo_img.convert("RGBA"), dtype=np.float32)
+            logo_rgb = tuple(np.median(logo[..., :3][logo[..., 3] > 128], axis=0))
+            white, dark = (255, 255, 255), (17, 17, 17)
+            plate = white if ImageContentService._contrast(logo_rgb, white) >= ImageContentService._contrast(logo_rgb, dark) else dark
+            pad = max(6, int(min(logo_img.width, logo_img.height) * 0.18))
+            box = (x - pad, y - pad, x + logo_img.width + pad, y + logo_img.height + pad)
+            layer = Image.new("RGBA", base_img.size, (0, 0, 0, 0))
+            ImageDraw.Draw(layer).rounded_rectangle(box, radius=pad, fill=plate + (225,))
+            print(f"🎨 Logo blends into its background: soft {'white' if plate == white else 'dark'} plate added")
+            return Image.alpha_composite(base_img.convert("RGBA"), layer)
+        except Exception as e:
+            print(f"⚠️ Logo contrast check failed ({e}); logo pasted as is")
+            return base_img
+
     @staticmethod
     async def composite_logo_at_position(
         background_url: str, logo_url: str, x: int, y: int, width: int, height: int
@@ -2676,6 +2738,7 @@ rich tonal range, no pure black or pure white."""
         logo_img = Image.open(io.BytesIO(logo_resp.content)).convert("RGBA")
         logo_img = logo_img.resize((max(1, int(width)), max(1, int(height))), Image.LANCZOS)
 
+        base_img = ImageContentService.logo_plate_if_needed(base_img, logo_img, int(x), int(y))
         base_img.paste(logo_img, (int(x), int(y)), logo_img)
 
         buf = io.BytesIO()
@@ -2848,6 +2911,7 @@ rich tonal range, no pure black or pure white."""
             # Paste logo directly on image (no shadow, no badge background)
             logo_x = bx + badge_pad_inner
             logo_y = by + badge_pad_inner
+            base_img = ImageContentService.logo_plate_if_needed(base_img, logo_img, logo_x, logo_y)
             base_img.paste(logo_img, (logo_x, logo_y), logo_img)
 
             buf = io.BytesIO()
@@ -3510,6 +3574,8 @@ Answer with exactly one word: "yes" or "no"."""
                     _gpt2_resp = await asyncio.wait_for(
                         loop.run_in_executor(
                             None,
+                            # copy_context: the admin Image test (app/core/image_twin.py) follows this call
+                            contextvars.copy_context().run,
                             lambda: ImageContentService._gpt2_call(
                                 _oai_client.images.edit, _gpt2_size, _gpt2_bucket,
                                 model=ai_models.IMAGE_EDIT,
@@ -3537,6 +3603,8 @@ Answer with exactly one word: "yes" or "no"."""
                     _gpt2_resp = await asyncio.wait_for(
                         loop.run_in_executor(
                             None,
+                            # copy_context: the admin Image test (app/core/image_twin.py) follows this call
+                            contextvars.copy_context().run,
                             lambda: ImageContentService._gpt2_call(
                                 _oai_client.images.generate, _gpt2_size, _gpt2_bucket,
                                 model=ai_models.IMAGE_GENERATE,
