@@ -101,11 +101,13 @@ async def send_reply(
     order_update: bool = False,
     pictures: Optional[list[dict]] = None,
     picture_transport: Optional[Callable[..., Awaitable[str]]] = None,
+    extras: Optional[dict] = None,
 ) -> dict:
     """Send one reply. Returns the outbox record. `template`: a pre-approved WhatsApp
     template, the one kind of message allowed outside the 24-hour window.
     `pictures`: catalog photos ({item_id, name, url, caption}, pictures.resolve) sent right after the
     text, or on their own when there is no text. Private chats only.
+    `extras`: something to tap with the message (rich.py), given to the transport.
 
     Never raises for a provider failure — a failure is a recorded state, because the
     agent needs to see what happened to their message, not an exception.
@@ -192,15 +194,25 @@ async def send_reply(
         return {**outbox, "_id": outbox_id, "delivery": delivery,
                 "provider_message_id": provider_message_id, "failure_reason": failure}
 
+    if extras:
+        conv = {**conv, "_extras": extras}
     sent_pictures: list[dict] = []
 
     async def _send_pictures() -> None:
-        for pic in pictures:
+        try:
+            from app.agents.checkout import chat_buttons
+            buttons = await chat_buttons.for_pictures(db, conv, pictures)
+        except Exception as e:                      # a photo never waits on its buttons
+            print(f"[Inbox] no buy buttons in {conversation_id}: {type(e).__name__}: {e}", flush=True)
+            buttons = {}
+        under = conv.get("platform") == "whatsapp"      # elsewhere the buttons come after the photos
+        for i, pic in enumerate(pictures):
             row = {"item_id": pic.get("item_id", ""), "name": pic.get("name", ""), "delivery": Delivery.FAILED.value,
                    "failure_reason": ""}
             try:
                 link = await photos.sendable_url(db, pic["url"])
-                pid = await (picture_transport or photos.send_picture)(conv, account or {}, link, pic.get("caption", ""))
+                pid = await (picture_transport or photos.send_picture)(
+                    conv, account or {}, link, pic.get("caption", ""), **({"buttons": buttons[i]} if under and i in buttons else {}))
                 if not pid:
                     raise Exception("provider returned no message id")
                 await db[MESSAGES].insert_one({
@@ -220,6 +232,25 @@ async def send_reply(
                 print(f"[Inbox] photo of {pic.get('name')!r} not sent in {conversation_id}: {row['failure_reason']}",
                       flush=True)
             sent_pictures.append(row)
+        shown = [i for i in buttons if sent_pictures[i]["delivery"] == Delivery.ACCEPTED.value]
+        if shown and not under:
+            await _offer_to_buy([pictures[i] for i in shown], [buttons[i] for i in shown])
+
+    async def _offer_to_buy(items: list[dict], ids: list) -> None:
+        """Instagram and Messenger: one line after the photos, with the buttons on it."""
+        one = len(items) == 1
+        line = items[0].get("caption") or items[0]["name"] if one else "Tap the one you'd like to buy, or tell me which."
+        replies = ids[0] if one else [(b[0][0], p["name"]) for p, b in zip(items, ids)]
+        try:
+            pid = await transport({**conv, "_extras": {"replies": replies}}, account or {}, line)
+        except Exception as e:                      # the photos are there; they can still type
+            print(f"[Inbox] buy buttons not sent in {conversation_id}: {type(e).__name__}: {str(e)[:160]}", flush=True)
+            return
+        if pid:
+            await db[MESSAGES].insert_one({
+                "workspace_id": workspace_id, "conversation_id": conversation_id, "provider_message_id": pid,
+                "direction": Direction.OUTBOUND.value, "text": line, "attachments": [], "parent_id": "", "provider_timestamp": now(),
+                "received_at": now(), "delivery": Delivery.ACCEPTED.value, "actor_id": actor_id})
 
     if not text:
         # Photos on their own: the first one that arrives stands for the reply.

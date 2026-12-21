@@ -250,6 +250,17 @@ async def cancel_order(order_id: str, body: dict = Body(default={}), ctx: Ctx = 
         _fail(e)
 
 
+@router.post("/{order_id}/keep")
+async def keep_order(order_id: str, body: dict = Body(default={}), ctx: Ctx = Depends(_ctx),
+                     db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """Answers "please cancel" with no. Saying yes is /cancel."""
+    _manager(ctx)
+    try:
+        return _clean(await service.keep(db, ctx["business_id"], order_id, str(body.get("note") or ""), ctx["user_id"]))
+    except OrderError as e:
+        _fail(e)
+
+
 @router.post("/{order_id}/refund-requests", status_code=201)
 async def refund_request(order_id: str, body: dict = Body(...), ctx: Ctx = Depends(_ctx),
                          db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:

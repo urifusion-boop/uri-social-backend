@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Body, Depends, File, Header, HTTPException, Request, Response, UploadFile
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.catalog.router import Ctx, _ctx, _manager
@@ -11,7 +11,7 @@ from app.agents.orders import service as orders, updates
 from app.agents.orders.models import OrderError
 from app.agents.orders.router import _db_ready
 
-from . import service
+from . import chat_buttons, codes, service
 from .payments import accounts, flow
 
 router = APIRouter(prefix="/checkout", tags=["Checkout"])
@@ -88,6 +88,35 @@ async def ask_return(token: str, response: Response, body: dict = Body(...), x_c
         _fail(e)
 
 
+@router.post("/{token}/photos", status_code=201)
+async def add_photo(token: str, response: Response, file: UploadFile = File(...), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    _private(response)
+    try:
+        return await service.add_photo(db, token, await file.read(service.PHOTO_BYTES + 1))
+    except OrderError as e:
+        _fail(e)
+
+
+@router.put("/{token}/code")
+async def use_code(token: str, response: Response, body: dict = Body(...), x_checkout_key: str = Header(default=""),
+                   db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    _private(response)
+    try:
+        return await service.view(db, await service.use_code(db, token, body.get("code")), x_checkout_key)
+    except OrderError as e:
+        _fail(e)
+
+
+@router.post("/{token}/cancel")
+async def cancel(token: str, response: Response, body: dict = Body(...), x_checkout_key: str = Header(default=""),
+                 db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    _private(response)
+    try:
+        return await service.view(db, await service.ask_cancel(db, token, body), x_checkout_key)
+    except OrderError as e:
+        _fail(e)
+
+
 @router.post("/{token}/pay")
 async def pay(token: str, response: Response, body: dict = Body(...), x_checkout_key: str = Header(default=""),
               db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
@@ -155,3 +184,48 @@ async def switch_order_updates(body: dict = Body(...), ctx: Ctx = Depends(_ctx),
         return await updates.switch(db, ctx["business_id"], body.get("on") is True, ctx["user_id"])
     except OrderError as e:
         raise HTTPException(status_code=e.status, detail=e.detail)
+
+
+async def _selling(db, ctx: Ctx) -> dict:
+    return {"buttons": await chat_buttons.switched_on(db, ctx["business_id"]), "codes": await codes.listed(db, ctx["business_id"]),
+            "can_edit": ctx["role"] in ("owner", "manager")}
+
+
+@settings_router.get("/selling")
+async def selling(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """Buy buttons in the chat, and the discount codes."""
+    return await _selling(db, ctx)
+
+
+@settings_router.put("/selling")
+async def save_selling(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    _manager(ctx)
+    await chat_buttons.switch(db, ctx["business_id"], body.get("buttons") is True, ctx["user_id"])
+    return await _selling(db, ctx)
+
+
+@settings_router.post("/codes", status_code=201)
+async def add_code(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    _manager(ctx)
+    try:
+        await codes.create(db, ctx["business_id"], body, ctx["user_id"])
+    except OrderError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
+    return await _selling(db, ctx)
+
+
+@settings_router.patch("/codes/{code}")
+async def turn_code(code: str, body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    _manager(ctx)
+    try:
+        await codes.turn(db, ctx["business_id"], code, body.get("on") is True)
+    except OrderError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
+    return await _selling(db, ctx)
+
+
+@settings_router.delete("/codes/{code}")
+async def delete_code(code: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    _manager(ctx)
+    await codes.delete(db, ctx["business_id"], code)
+    return await _selling(db, ctx)
