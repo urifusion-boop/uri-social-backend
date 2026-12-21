@@ -49,6 +49,15 @@ def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay:
     if kind == "payment_overpaid":
         return f"over:{payload.get('payment_id')}", (f"We received {_money(payload.get('extra', 0), cur)} more than you owed for order {n}. "
                                                      "We'll send the extra back to you.")
+    if kind == "delivery_booked":
+        pin = f" Give the rider this code when it arrives: {payload['pin']}." if payload.get("pin") else ""
+        return f"booked:{payload.get('job_id')}", (f"A rider has been booked for your order {n}. "
+                                                    f"Track it here: {payload.get('tracking_url')}.{pin}")
+    if kind == "delivery_status":
+        status, job = payload.get("status"), payload.get("job_id")
+        text = {"in_transit": f"Your order {n} has been picked up and is on its way. Track it here: {payload.get('tracking_url')}",
+                "cancelled": f"The delivery for order {n} was cancelled. We'll be in touch about a new time."}.get(status, "")
+        return f"{job}:{status}", text
     if kind == "fulfilment_updated":
         # Said once for the whole order, when all of it has got that far. A new try after a failed delivery is news again.
         status, pickup = payload.get("status"), way(order) == "pickup"

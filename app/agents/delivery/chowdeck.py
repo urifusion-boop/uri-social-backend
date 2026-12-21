@@ -1,0 +1,95 @@
+"""Chowdeck Relay client: price a route, book a rider, track it, cancel it.
+
+Addresses go as plain strings, so no geocoding on our side. Amounts are kobo. Chowdeck has no documented
+sandbox, so every call here is a real call against Uri's Relay account."""
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+import httpx
+
+from .models import DeliveryError
+
+DEFAULT_BASE_URL = "https://api.chowdeck.com"
+
+
+class ChowdeckError(Exception):
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.status = status
+
+
+def local_phone(raw: str) -> str:
+    """Chowdeck wants an 11-digit Nigerian number (0801...), sent with country_code +234."""
+    digits = re.sub(r"\D", "", raw or "")
+    if digits.startswith("234") and len(digits) == 13:
+        digits = "0" + digits[3:]
+    elif len(digits) == 10 and not digits.startswith("0"):
+        digits = "0" + digits
+    if len(digits) != 11 or not digits.startswith("0"):
+        raise DeliveryError("That phone number doesn't look like a Nigerian number.", 400, "bad_phone")
+    return digits
+
+
+def _contact(c: dict) -> dict:
+    return {"name": c["name"], "phone": c["phone"], "country_code": "+234"}
+
+
+class RelayClient:
+    def __init__(self, api_key: str, base_url: str = DEFAULT_BASE_URL, transport: Optional[httpx.AsyncBaseTransport] = None,
+                 timeout: float = 30.0):
+        self._key, self._base, self._transport, self._timeout = api_key, base_url.rstrip("/"), transport, timeout
+
+    async def _call(self, method: str, path: str, body: Optional[dict] = None) -> dict:
+        try:
+            async with httpx.AsyncClient(transport=self._transport, timeout=self._timeout) as client:
+                resp = await client.request(method, f"{self._base}{path}", json=body,
+                                            headers={"Authorization": f"Bearer {self._key}", "Accept": "application/json"})
+        except httpx.HTTPError as e:
+            raise ChowdeckError(f"Couldn't reach Chowdeck: {e}", 0) from e
+        try:
+            data = resp.json()
+        except ValueError:
+            data = {}
+        if resp.status_code >= 400 or str(data.get("status", "success")).lower() not in ("success", "true"):
+            raise ChowdeckError(str(data.get("message") or f"Chowdeck answered {resp.status_code}"), resp.status_code)
+        return data.get("data") or {}
+
+    async def quote(self, pickup: str, dropoff: str) -> dict:
+        data = await self._call("POST", "/relay/delivery/fee",
+                                {"source_address_string": pickup, "destination_address_string": dropoff})
+        return {"fee_id": data["id"], "amount": int(data["total_amount"])}
+
+    async def create(self, fee_id: int, reference: str, item_type: str, pickup_contact: dict, dropoff_contact: dict,
+                     note: str = "", pin: Optional[int] = None) -> dict:
+        body = {"fee_id": fee_id, "reference": reference, "item_type": item_type, "user_action": "sending",
+                "source_contact": _contact(pickup_contact), "destination_contact": _contact(dropoff_contact)}
+        if note:
+            body["customer_delivery_note"] = note[:300]
+        if pin:
+            body["delivery_pin"] = pin
+        data = await self._call("POST", "/relay/delivery", body)
+        return {"reference": data.get("reference") or reference, "tracking_url": data.get("tracking_url", ""),
+                "status": data.get("status", "preparing"), "delivery_pin": data.get("delivery_pin"),
+                "price": data.get("delivery_price")}
+
+    async def get(self, reference: str) -> dict:
+        data = await self._call("GET", f"/relay/delivery/{reference}")
+        return {"reference": reference, "status": data.get("status", ""), "tracking_url": data.get("tracking_url", ""),
+                "driver": data.get("driver") or data.get("rider") or {}}
+
+    async def cancel(self, reference: str, reason: str) -> dict:
+        return await self._call("POST", f"/relay/delivery/{reference}/cancel", {"reason": reason[:300] or "Cancelled"})
+
+    async def wallet_balance(self) -> int:
+        data = await self._call("GET", "/relay/wallet/balance")
+        return int(data.get("balance") or data.get("available_balance") or 0)
+
+
+def default_client() -> RelayClient:
+    from app.core.config import settings
+    key = getattr(settings, "CHOWDECK_API_KEY", "") or ""
+    if not key:
+        raise DeliveryError("Delivery isn't switched on for Uri yet.", 503, "not_configured")
+    return RelayClient(key, getattr(settings, "CHOWDECK_BASE_URL", "") or DEFAULT_BASE_URL)
