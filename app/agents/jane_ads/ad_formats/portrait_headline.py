@@ -16,8 +16,9 @@ would read as theirs.
 """
 from typing import Dict, List, Optional, Tuple
 
-from app.utils.fonts import text_width
+from app.utils.fonts import load_font, text_width
 from ._type import adjust_to_contrast, emphasis_spans, vivid_block, fit_headline, lines_with_emphasis, wrap_words
+from .brand_logo import SIZE_SCALE
 from .legibility import assert_legible
 from .tokens import AdFormatDef, PLACEHOLDER_TOKENS
 from ..layer2_generation import REPRESENTATION_BLOCK
@@ -51,6 +52,13 @@ def scene_prompt(person: str, holding: str, setting: str) -> str:
     )
 
 
+def _ink(text: str, family: str, size: int, weight: int) -> Tuple[int, int]:
+    """How far the letters themselves reach above and below the line they stand on (a font also leaves
+    empty space above its letters, a different amount in every font)."""
+    _, top, _, bottom = load_font(family, size, weight).getbbox(text, anchor="ls")
+    return -int(top), max(0, int(bottom))
+
+
 def build_document(
     photo_url: str,
     headline: str,
@@ -65,12 +73,14 @@ def build_document(
     headline_font: str = DEFAULT_FAMILY,
     brand_color: Optional[str] = None,
     second_color: Optional[str] = None,
+    logo_size: Optional[str] = None,
 ) -> Dict:
     """
     headline: "Fresh Crops for Healthy Living" (<= 3 lines).
     emphasis: the word in the second colour ("Healthy") — must appear in the headline.
     description: one short sentence beside the last line, or None.
     cta_lead / cta_target: the right half of the pill — "Shop from us at:" / "vfarmers.com".
+    logo_size: the Brand Playbook's "small" / "medium" / "large"; the pill grows if the logo needs it.
     """
     t = tokens or PLACEHOLDER_TOKENS
     width, height = canvas_size
@@ -81,14 +91,16 @@ def build_document(
     emph = adjust_to_contrast(second, WASH, 4.5)
     layers: List[Dict] = []
 
-    layers.append({"type": "ai_generated_background", "url": photo_url, "x": 0, "y": 0, "width": width,
-                   "height": height, "fit": "cover", "focus": (0.55, 0.3)})
+    photo = {"type": "ai_generated_background", "url": photo_url, "x": 0, "y": 0, "width": width,
+             "height": height, "fit": "cover", "focus": (0.55, 0.3)}
+    layers.append(photo)
 
     # The frame, inset over the photo.
     fx0, fy0, fx1, fy1 = int(width * 0.085), int(height * 0.1), int(width * 0.915), int(height * 0.86)
     pad = fx0 + 46
 
-    pill_h = 112
+    logo_h = int(72 * SIZE_SCALE.get(str(logo_size or "").strip().lower(), 1.0))
+    pill_h = max(112, logo_h + 40) if brand_logo_url else 112
     pill_y = fy1 - pill_h // 2 + 6
     hw, tr = HEAD_WEIGHT, HEAD_TRACKING
     # A narrow column, as in the reference: the headline stacks into three big lines and
@@ -102,6 +114,8 @@ def build_document(
         head_top = pill_y - 44 - pitch * len(lines)
         if head_top >= lowest_top:
             break
+    # A tall photo is trimmed to the square: the whole head stays in, and the chin above the headline.
+    photo["head_above"] = round((head_top - 24) / height, 3)
     # Description beside the last line when there's room, else under the headline.
     desc_lines: List[str] = []
     desc_size = 30
@@ -171,20 +185,25 @@ def build_document(
                        "width": total_w - left_w + 60, "height": pill_h - 20, "corner_radius": (pill_h - 20) // 2,
                        "fill_color": right_fill})
         tx = px + left_w + 34
-        block_h = (int(lead_size * 1.2) if cta_lead else 0) + target_size
-        ty = pill_y + (pill_h - block_h) // 2 - 4
+        # Centred by the letters themselves, so the space above and below them is the same.
+        target_up, target_down = _ink(cta_target, headline_font, target_size, 700)
+        lead_up, lead_down = _ink(cta_lead, BODY_FAMILY, lead_size, 500) if cta_lead else (0, 0)
+        gap = 11 if cta_lead else 0
+        block_h = lead_up + lead_down + gap + target_up + target_down
+        first = pill_y + (pill_h - block_h) // 2
         if cta_lead:
             layers.append({"type": "text", "content": cta_lead, "font_family": BODY_FAMILY, "font_size": lead_size,
-                           "font_weight": 500, "color": right_ink, "x": tx, "y": ty, "secondary": True})
-            ty += int(lead_size * 1.2)
+                           "font_weight": 500, "color": right_ink, "x": tx, "y": first + lead_up,
+                           "text_align": "ls", "secondary": True})
         layers.append({"type": "text", "content": cta_target, "font_family": headline_font,
                        "font_size": target_size, "font_weight": 700, "tracking": -0.02, "color": right_ink,
-                       "x": tx, "y": ty, "secondary": target_size < 42})
+                       "x": tx, "y": first + block_h - target_down, "text_align": "ls",
+                       "secondary": target_size < 42})
     layers.append({"type": "shape", "shape": "rounded_rect", "x": px, "y": pill_y, "width": left_w,
                    "height": pill_h, "corner_radius": pill_h // 2, "fill_color": left_fill})
     if brand_logo_url:
-        layers.append({"type": "brand_asset", "url": brand_logo_url, "x": px + 40, "y": pill_y + 20,
-                       "width": left_w - 80, "height": pill_h - 40, "tint": left_ink})
+        layers.append({"type": "brand_asset", "url": brand_logo_url, "x": px + 30, "y": pill_y + (pill_h - logo_h) // 2,
+                       "width": left_w - 60, "height": logo_h, "tint": left_ink, "trim": True})
     elif brand_name:
         ns = 40
         while text_width(brand_name, headline_font, ns, 700) > left_w - 60 and ns > 28:
