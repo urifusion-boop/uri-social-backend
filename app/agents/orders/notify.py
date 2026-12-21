@@ -55,8 +55,7 @@ def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay:
                                                     f"Track it here: {payload.get('tracking_url')}.{pin}")
     if kind == "delivery_status":
         status, job = payload.get("status"), payload.get("job_id")
-        text = {"in_transit": f"Your order {n} has been picked up and is on its way. Track it here: {payload.get('tracking_url')}",
-                "cancelled": f"The delivery for order {n} was cancelled. We'll be in touch about a new time."}.get(status, "")
+        text = {"cancelled": f"The delivery for order {n} was cancelled. We'll be in touch about a new time."}.get(status, "")
         return f"{job}:{status}", text
     if kind == "fulfilment_updated":
         # Said once for the whole order, when all of it has got that far. A new try after a failed delivery is news again.

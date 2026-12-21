@@ -138,7 +138,7 @@ def test_booking_charges_the_balance_books_the_rider_and_tells_the_customer():
         assert create["pickup_contact"] == {"name": "Ada Shoes", "phone": "08099998888"}
         assert create["dropoff_contact"] == {"name": "Ada", "phone": "08012345678"}
         fresh = await db[ORDERS].find_one({"_id": order["_id"]})
-        assert fresh["fulfilment_status"] == "processing"
+        assert fresh["fulfilment_status"] == "queued"          # booked isn't moved: picked up is "on the way"
         assert fresh["delivery"]["tracking_url"] == "https://track.example/CD-123"
         note = await db["order_notifications"].find_one({"kind": "delivery_booked"})
         assert "https://track.example/CD-123" in note["text"] and "4821" in note["text"]
@@ -208,8 +208,9 @@ def test_picked_up_tells_the_customer_once():
         await service.book(db, W, order["_id"], "u", FakeRelay())
         for _ in range(2):
             await service.refresh(db, await db[JOBS].find_one({}), FakeRelay(status="in_transit"))
-        notes = await db["order_notifications"].find({"kind": "delivery_status", "text": {"$regex": "on its way"}}).to_list(10)
-        assert len(notes) == 1
+        notes = await db["order_notifications"].find({"text": {"$regex": "on its way"}}).to_list(10)
+        assert len(notes) == 1 and "https://track.example/CD-123" in notes[0]["text"]
+        assert (await db[ORDERS].find_one({"_id": order["_id"]}))["fulfilment_status"] == "on_the_way"
     run(go())
 
 
