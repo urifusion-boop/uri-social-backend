@@ -305,6 +305,15 @@ async def startup_event():
     except Exception as e:
         print(f"⚠️  Warning: Failed to start notification scheduler: {e}")
 
+    # Onebox delivery: indexes, then the rider tracker (asleep until CHOWDECK_API_KEY is set).
+    try:
+        from app.database import get_db
+        from app.agents.delivery import indexes as _delivery_indexes, service as _delivery
+        await _delivery_indexes.ensure_indexes(get_db())
+        asyncio.ensure_future(_delivery.run_tracker(get_db))
+    except Exception as e:
+        print(f"⚠️  Warning: Failed to start delivery tracker: {e}")
+
     # DocumentDB credential refresher — no-op unless DOCDB_SECRET_ARN is set
     # (only where the cluster has AWS-managed password rotation). See
     # app/services/docdb_credential_refresher.py for why this exists.
@@ -454,6 +463,8 @@ app.include_router(orders_router)
 from app.agents.checkout.router import router as checkout_router, settings_router as checkout_settings_router
 app.include_router(checkout_router)
 app.include_router(checkout_settings_router)
+from app.agents.delivery.router import router as delivery_router
+app.include_router(delivery_router)
 from app.agents.jane_ads.growth.router import router as jane_ads_growth_router
 app.include_router(jane_ads_growth_router)
 app.include_router(whatsapp_router)
