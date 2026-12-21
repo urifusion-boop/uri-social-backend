@@ -520,6 +520,20 @@ class DocumentRendererService:
         d.polygon(pts, fill=fill)
 
     @staticmethod
+    def is_badge(logo: Image.Image) -> bool:
+        """A logo that is its own solid shape with detail inside it (white letters in a coloured circle), or
+        that sits on its own coloured card. One flat colour would turn it into a blob."""
+        import numpy as np
+        px = np.asarray(logo.convert("RGBA"), dtype=float)
+        on = px[..., 3] > 128
+        if not on.any():
+            return False
+        rows, cols = np.where(on.any(axis=1))[0], np.where(on.any(axis=0))[0]
+        filled = on[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1].mean()
+        light = px[..., :3][on] @ np.array([0.299, 0.587, 0.114])
+        return bool(on.mean() > 0.92 or (filled > 0.6 and (np.abs(light - np.median(light)) > 60).mean() > 0.04))
+
+    @staticmethod
     async def _render_asset(canvas: Image.Image, layer: Dict[str, Any]):
         """Render brand asset (logo, badge, etc.)"""
         asset_url = layer.get("url")
@@ -530,6 +544,9 @@ class DocumentRendererService:
         asset_image = await DocumentRendererService._fetch_image(asset_url)
         if not asset_image:
             return
+        # A logo saved on a white card (a JPG, a PNG with no see-through part) loses the card.
+        from app.agents.social_media_manager.services.image_content_service import ImageContentService
+        asset_image = ImageContentService.without_white_card(asset_image)
 
         # Get position and size
         x = layer.get("x", 0)
@@ -564,30 +581,14 @@ class DocumentRendererService:
                 x += int((width - fit_w) * layer.get("align_x", 0.5))
                 y += int((height - fit_h) * layer.get("align_y", 0.5))
 
-        # tint: the logo drawn in one colour (white on a brand-colour pill). Only for a logo
-        # with a real transparent background — tinting an opaque logo would paint a solid
-        # block, so that one sits on a small white plate instead.
-        # plate: that same white plate on request, for a logo whose own colours must stay.
-        if layer.get("tint") or layer.get("plate"):
+        # tint: the logo drawn in one colour (white on a brand-colour pill). Only a line or letter mark
+        # can be: a badge, or a logo on its own coloured card, would turn into a solid block, so that is
+        # drawn in its own colours. No plate, box or patch is ever put behind a logo.
+        if layer.get("tint") and not DocumentRendererService.is_badge(asset_image):
             asset_image = asset_image.convert("RGBA")
-            alpha = asset_image.split()[3]
-            clear = sum(alpha.histogram()[:16]) / max(1, asset_image.width * asset_image.height)
-            if clear > 0.08 and not layer.get("plate"):
-                solid = Image.new("RGBA", asset_image.size, DocumentRendererService._hex_to_rgba(layer["tint"]))
-                solid.putalpha(alpha)
-                asset_image = solid
-            else:
-                plate_pad = max(6, asset_image.height // 8)
-                plate = Image.new("RGBA", (asset_image.width + 2 * plate_pad, asset_image.height + 2 * plate_pad),
-                                  (0, 0, 0, 0))
-                ImageDraw.Draw(plate).rounded_rectangle([0, 0, plate.width - 1, plate.height - 1],
-                                                        radius=plate_pad * 2, fill=(255, 255, 255, 255))
-                plate.alpha_composite(asset_image, (plate_pad, plate_pad))
-                scale = min(asset_image.width / plate.width, asset_image.height / plate.height)
-                x += (asset_image.width - round(plate.width * scale)) // 2
-                y += (asset_image.height - round(plate.height * scale)) // 2
-                asset_image = plate.resize((max(1, round(plate.width * scale)), max(1, round(plate.height * scale))),
-                                           Image.Resampling.LANCZOS)
+            solid = Image.new("RGBA", asset_image.size, DocumentRendererService._hex_to_rgba(layer["tint"]))
+            solid.putalpha(asset_image.getchannel("A"))
+            asset_image = solid
 
         # Apply opacity if specified
         opacity = layer.get("opacity", 1.0)
