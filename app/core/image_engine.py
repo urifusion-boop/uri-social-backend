@@ -21,7 +21,8 @@ The logo corner: the app tells the model to keep the Brand Playbook's logo corne
 logo is pasted there afterwards (ImageContentService.build_logo_space_note). Seedream sometimes puts the
 headline there anyway, and the logo then lands on the text. So when the prompt names a logo corner and
 Seedream's picture has something in it, Seedream makes the picture once more; if the corner is still
-not plain, GPT makes it. The logo itself never moves from where the brand put it.
+not plain, GPT makes it. The logo itself never moves from where the brand put it, and nothing is drawn
+behind it: Seedream is told the logo's colour instead, so the background there suits it.
 
 Every picture is recorded (which model made it, how long it took, its cost, why GPT was used) under
 image-lab/engine-log/<day>/ for the page's panel.
@@ -101,21 +102,24 @@ _job: ContextVar[dict] = ContextVar("image_engine_job", default={})
 
 
 @contextmanager
-def job(platform: str | None = None, carousel_id: str | None = None, slide_index: int | None = None):
+def job(platform: str | None = None, carousel_id: str | None = None, slide_index: int | None = None,
+        logo_url: str | None = None):
     """Pictures made inside this block are for this platform / carousel slide."""
     token = _job.set({"platform": (platform or "").strip().lower(), "carousel_id": carousel_id,
-                      "slide_index": slide_index})
+                      "slide_index": slide_index, "logo_url": logo_url})
     try:
         yield
     finally:
         _job.reset(token)
 
 
-def set_job(platform: str | None = None, carousel_id: str | None = None, slide_index: int | None = None) -> None:
+def set_job(platform: str | None = None, carousel_id: str | None = None, slide_index: int | None = None,
+            logo_url: str | None = None) -> None:
     """job() for a coroutine that makes its pictures itself (its own context, so nothing to undo).
     Slide 1's task calls this before its first await, so its carousel is known before any later slide
     asks for it; a later slide made on its own (one slide regenerated) finds no carousel and doesn't wait."""
-    _job.set({"platform": (platform or "").strip().lower(), "carousel_id": carousel_id, "slide_index": slide_index})
+    _job.set({"platform": (platform or "").strip().lower(), "carousel_id": carousel_id, "slide_index": slide_index,
+              "logo_url": logo_url})
     if carousel_id and slide_index == 0:
         with _slides_lock:
             old = _slides.get(carousel_id)
@@ -298,26 +302,124 @@ def logo_spot(prompt: Any):
 TIKTOK_LOGO_TOP = 0.14
 
 
+def _spot_box(w: int, h: int, spot, platform: str = "", gap: float = 0.0, aspect: float = LOGO_ASPECT):
+    """(x, y, width, height) of where the logo goes, with its edge margin and `gap` pixels round it. The
+    area is the one ImageContentService._compute_logo_badge_geometry gives the logo: its size is a share of
+    the picture's width (so on a wide LinkedIn picture it reaches a quarter of the way down)."""
+    position, share = spot
+    logo_w = share * w
+    edge, pad = max(20, w * 0.03), max(5, w * 0.005)
+    box_w = min(w, int(logo_w + 2 * pad + gap + (gap if position.endswith("center") else edge)))
+    box_h = min(h, int(logo_w * aspect + 2 * pad + gap + edge))
+    x = 0 if position.endswith("left") else (w - box_w if position.endswith("right") else (w - box_w) // 2)
+    y = 0 if position.startswith("top") else h - box_h
+    if platform == "tiktok" and position.startswith("top"):
+        y = min(h - box_h, max(0, int(h * TIKTOK_LOGO_TOP - pad - gap)))
+    return x, y, box_w, box_h
+
+
 def logo_spot_busyness(picture: bytes, spot, platform: str = "") -> float:
-    """How much detail is where the logo will go, about 0 for plain background. The area is the one
-    ImageContentService._compute_logo_badge_geometry gives the logo: its size is a share of the picture's
-    width (so on a wide LinkedIn picture it reaches a quarter of the way down), plus the edge margin."""
+    """How much detail is where the logo will go, about 0 for plain background."""
     import cv2
     import numpy as np
     from PIL import Image
 
-    position, share = spot
     grey = np.array(Image.open(io.BytesIO(picture)).convert("L"))
-    h, w = grey.shape
-    logo_w = share * w
-    edge, pad = max(20, w * 0.03), max(5, w * 0.005)
-    box_w = min(w, int(logo_w + 2 * pad + (0 if position.endswith("center") else edge)))
-    box_h = min(h, int(logo_w * LOGO_ASPECT + 2 * pad + edge))
-    x = 0 if position.endswith("left") else (w - box_w if position.endswith("right") else (w - box_w) // 2)
-    y = 0 if position.startswith("top") else h - box_h
-    if platform == "tiktok" and position.startswith("top"):
-        y = min(h - box_h, max(0, int(h * TIKTOK_LOGO_TOP) - int(pad)))
-    return float(cv2.Laplacian(grey[y:y + box_h, x:x + box_w], cv2.CV_64F).var())
+    x, y, w, h = _spot_box(grey.shape[1], grey.shape[0], spot, platform)
+    return float(cv2.Laplacian(grey[y:y + h, x:x + w], cv2.CV_64F).var())
+
+
+# The check above averages over the whole area, so a small sign or a few letters under one part of the logo
+# get lost in the plain rest (a framed sign under the logo scored 79 on 21 Dec 2026). So the area, with a
+# little room round it, is also looked at in 16 parts: the busiest part's share of hard edges. Measured on
+# saved pictures: plain wall 0 to 0.02, cloth, blur and soft light up to 0.23, letters, faces, signs 0.3 to 0.5.
+LOGO_TOUCH = 0.25
+
+
+def logo_spot_touched(picture: bytes, spot, platform: str = "", aspect: float = LOGO_ASPECT) -> float:
+    """How much of the busiest sixteenth of the logo's area is hard edges (0 plain, 0.3 and up something there)."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    grey = np.array(Image.open(io.BytesIO(picture)).convert("L"))
+    width = grey.shape[1]
+    x, y, w, h = _spot_box(width, grey.shape[0], spot, platform, gap=spot[1] * width * 0.12, aspect=aspect)
+    a = cv2.GaussianBlur(grey[y:y + h, x:x + w], (0, 0), max(0.6, width / 1400))
+    step = np.hypot(cv2.Sobel(a, cv2.CV_64F, 1, 0), cv2.Sobel(a, cv2.CV_64F, 0, 1)) / 4 * width / 1080 > 14
+    return float(max(part.mean() for row in np.array_split(step, 4, axis=0) for part in np.array_split(row, 4, axis=1)))
+
+
+_logos: dict[str, tuple[float, Any]] = {}
+
+
+def _logo(url: str | None):
+    """The brand's logo as the app pastes it, or None when it can't be read (the picture is then made
+    without knowing its colour). Kept ten minutes. Blocking."""
+    if not url:
+        return None
+    now = time.monotonic()
+    kept = _logos.get(url)
+    if kept and now - kept[0] < 600:
+        return kept[1]
+    logo = None
+    try:
+        import requests
+        from app.agents.social_media_manager.services.image_content_service import ImageContentService
+        r = requests.get(url, timeout=6)
+        r.raise_for_status()
+        logo = ImageContentService.open_logo(r.content)
+        logo.thumbnail((400, 400))
+    except Exception as e:
+        print(f"[image-engine] logo not readable for its colour: {type(e).__name__}", flush=True)
+    if len(_logos) > 200:
+        _logos.clear()
+    _logos[url] = (now, logo)
+    return logo
+
+
+def logo_colour_note(logo: Any) -> str:
+    """Tells Seedream what colour the logo is, so the background it draws there lets the logo show."""
+    import numpy as np
+    from app.agents.social_media_manager.services.image_content_service import ImageContentService as S
+    a = np.asarray(logo.convert("RGBA"))
+    solid = a[..., 3] > 128
+    if solid.sum() < 10 or solid.mean() > 0.97:        # on its own coloured card: shows on anything
+        return ""
+    r, g, b = (int(v) for v in np.median(a[..., :3][solid], axis=0))
+    tone = "light" if S._contrast((r, g, b), (250, 248, 245)) >= 3 else "dark"
+    return (f"\n\nLOGO COLOUR: the logo added there is mostly #{r:02X}{g:02X}{b:02X} and has no background of its own. "
+            f"Let the scene itself be naturally {tone} and plain in that spot, never close to the logo's colour, "
+            f"so the logo is easy to see. Do not draw a box, patch, panel or logo there.")
+
+
+def logo_shows(picture: bytes, logo: Any, spot, platform: str = "") -> bool:
+    """False when the logo would melt into the picture where the app is going to paste it."""
+    from PIL import Image
+    from app.agents.social_media_manager.services.image_content_service import ImageContentService as S
+    img = Image.open(io.BytesIO(picture)).convert("RGB")
+    x, y, _, _, w, h = S._compute_logo_badge_geometry(img.width, img.height, logo.size, spot[1], spot[0], platform)
+    pad = max(5, int(img.width * 0.005))
+    return S.logo_contrast(img, logo.resize((max(1, w), max(1, h))), x + pad, y + pad) >= S.LOGO_MIN_CONTRAST
+
+
+def try_again_note(spot, faint: bool = False) -> str:
+    """Added to the second try, so Seedream knows what was wrong with its first picture."""
+    where = spot[0].replace("_", " ")
+    what = ("the background there was too close to the logo's own colour" if faint else
+            "something with hard edges (words, a person, an object, a pattern) was there")
+    return (f"\n\nIMPORTANT: an earlier picture was turned down because of its {where} corner: {what}. Compose the "
+            f"scene so that corner, about {round(spot[1] * 100) + 8}% of the width, is one calm, even surface such as "
+            f"open wall, floor, sky or soft shade, blending naturally into the scene.")
+
+
+# Seedream likes to fill a scene with its own lettering: a made-up shop name on a shirt, a sign on the wall.
+WORDS_NOTE = ("\n\nWORDS IN THE PICTURE: the only words anywhere are the ones this brief asks for, plus what is "
+              "already printed on a product in the reference photos. Add no extra line, tagline or small print of "
+              "your own, and no long dashes. Never make up a business, shop, brand or "
+              "person's name, a slogan or a logo. Clothes, aprons and caps are plain, with no name badge. Walls, "
+              "shop fronts, boards, frames, boxes, bags and vehicles carry no lettering: leave signs and posters "
+              "out of the scene instead of writing something on them.")
 
 
 def unpadded(data: bytes) -> bytes:
@@ -479,9 +581,12 @@ def _try_seedream(kwargs: dict, endpoint: str):
     start = time.monotonic()
     j = _job.get()
     spot = logo_spot(kwargs.get("prompt"))
-    prompt = kwargs["prompt"] + trim_note(kwargs.get("size"))
-    spent, tries, busy, banded = 0.0, 0, None, 0
+    prompt = kwargs["prompt"] + trim_note(kwargs.get("size")) + WORDS_NOTE
+    spent, tries, busy, banded, touched, faint, again = 0.0, 0, None, 0, None, False, ""
     try:
+        logo = _logo(j.get("logo_url")) if spot else None
+        if logo is not None:
+            prompt += logo_colour_note(logo)
         images = [unpadded(b) for b in (image_capture._bytes_of(i) for i in _images(kwargs)) if b]
         with _slides_lock:
             c = _slides.get(j.get("carousel_id") or "") if (j.get("slide_index") or 0) > 0 else None
@@ -495,7 +600,7 @@ def _try_seedream(kwargs: dict, endpoint: str):
                 prompt += SLIDE_NOTE
         while True:
             tries += 1
-            out = seedream.generate_sync(prompt, images, kwargs.get("size"), timeout=TIMEOUT)
+            out = seedream.generate_sync(prompt + again, images, kwargs.get("size"), timeout=TIMEOUT)
             spent += seedream.expected_cost(len(images)) if out.get("cost") is None else round(out["cost"] * (1 + seedream.FEE), 4)
             picture = _fit(out["image"], kwargs.get("size"), str(kwargs.get("output_format") or "png"))
             if has_bands(picture):
@@ -511,14 +616,22 @@ def _try_seedream(kwargs: dict, endpoint: str):
             if not spot:
                 break
             busy = round(logo_spot_busyness(picture, spot, j.get("platform") or ""), 1)
-            if busy <= LOGO_BUSY:
-                break
-            print(f"[image-engine] Seedream put something in the {spot[0]} logo corner (busyness {busy}), "
+            touched = round(logo_spot_touched(picture, spot, j.get("platform") or "",
+                                              logo.height / logo.width if logo is not None else LOGO_ASPECT), 2)
+            if busy <= LOGO_BUSY and touched <= LOGO_TOUCH:
+                faint = logo is not None and not logo_shows(picture, logo, spot, j.get("platform") or "")
+                if not faint or tries >= LOGO_TRIES:
+                    break                # a plain spot in a close colour is still a good picture: keep the last one
+                print(f"[image-engine] the logo wouldn't show in the {spot[0]} corner, once more", flush=True)
+                again = try_again_note(spot, faint=True)
+                continue
+            print(f"[image-engine] Seedream put something in the {spot[0]} logo corner (busyness {busy}, touched {touched}), "
                   f"try {tries} of {LOGO_TRIES}", flush=True)
+            again = try_again_note(spot)
             if tries >= LOGO_TRIES:
                 _worked()  # Seedream answered; this isn't a failure for the pause count
                 record({"engine": "gpt", "endpoint": endpoint, "reason": "logo_corner", "tries": tries,
-                        "logo_busyness": busy, "seedream_cost": round(spent, 4),
+                        "logo_busyness": busy, "logo_touched": touched, "seedream_cost": round(spent, 4),
                         "seedream_seconds": round(time.monotonic() - start, 1), "references": len(images)})
                 return None, "logo_corner"
     except Exception as e:
@@ -535,7 +648,8 @@ def _try_seedream(kwargs: dict, endpoint: str):
             **({"platform": j["platform"]} if j.get("platform") else {}),
             **({"slide": j["slide_index"] + 1} if j.get("carousel_id") and j.get("slide_index") is not None else {}),
             **({"banded_tries": banded} if banded else {}),
-            **({"tries": tries} if tries > 1 else {}), **({"logo_busyness": busy} if busy is not None else {})})
+            **({"tries": tries} if tries > 1 else {}), **({"logo_busyness": busy, "logo_touched": touched} if busy is not None else {}),
+            **({"logo_faint": True} if faint else {})})
     return _response(picture), ""
 
 
