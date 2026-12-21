@@ -494,7 +494,7 @@ async def knowledge_sources(db, workspace_id: str, settings: Optional[dict] = No
     profile = await _brand_profile(db, workspace_id)
     name = (profile or {}).get("brand_name") or ""
     return (await instructions.sources(db, workspace_id)
-            + business.sources(await business.load(db, workspace_id), name)
+            + business.sources(await business.for_customers(db, workspace_id), name)
             + faq_sources(await list_knowledge(db, workspace_id))
             + settings_sources(settings or await load_settings(db, workspace_id), name)
             + _profile_facts(profile))

@@ -214,7 +214,7 @@ async def _after_sale(db, order: dict, mine: bool) -> dict:
 
 
 async def view(db, order: dict, key: str = "") -> dict:
-    now, details = utcnow(), await business.load(db, order["business_id"])
+    now, details = utcnow(), await business.for_customers(db, order["business_id"])
     lines = [await _line(db, order, line, now) for line in order["lines"]]
     editable = order["status"] in EDITABLE
     sums = ("subtotal", "discount_total", "fees_total", "tax_total", "total")
@@ -374,7 +374,7 @@ async def save_details(db, token: str, raw: Any, key: str = "") -> tuple[dict, s
     order = await orders.get_by_token(db, token)
     if not _details_open(order):
         raise CheckoutError("This order is already placed. Ask in the chat to change the address.", 409, "placed")
-    options = await _ways(db, order, await business.load(db, order["business_id"]))
+    options = await _ways(db, order, await business.for_customers(db, order["business_id"]))
     customer, delivery = _checked(order, raw, options)
     key = key if knows_customer(order, key) else secrets.token_urlsafe(24)
     changes: dict[str, Any] = {"customer": customer, "delivery": delivery, "details_at": utcnow(), "checkout_key": _hash(key)}
@@ -445,14 +445,14 @@ async def place(db, token: str, expected_total: Any) -> dict:
         raise CheckoutError("Your order is being placed. Give it a moment.", 409, "changed")
     done = await _ask_to_pay(db, done)
     await _tell_team(db, done, f"New order {done['order_number']}", "Placed from the checkout page. "
-                     + ("You'll be told when the payment arrives." if done["due_amount"] and await flow.offered(db, done) else "Confirm the payment when it arrives." if (await _pay(db, done, await business.load(db, done["business_id"])) or {}).get("state") == "ready"
+                     + ("You'll be told when the payment arrives." if done["due_amount"] and await flow.offered(db, done) else "Confirm the payment when it arrives." if (await _pay(db, done, await business.for_customers(db, done["business_id"])) or {}).get("state") == "ready"
                         else "Send the payment details in the chat." if done["due_amount"] else "Nothing to pay."))
     return done
 
 
 async def _ask_to_pay(db, order: dict) -> dict:
     """The page is about to show how to pay: hold the items long enough for that, once."""
-    if order["due_amount"] <= 0 or await _awaiting_shop(db, order) or not _methods(order, await business.load(db, order["business_id"])):
+    if order["due_amount"] <= 0 or await _awaiting_shop(db, order) or not _methods(order, await business.for_customers(db, order["business_id"])):
         return order
     if not await db[PAYMENTS].find_one({"order_id": order["_id"], "status": PENDING}):
         await orders.request_payment(db, order["business_id"], order["_id"], None, ACTOR)
