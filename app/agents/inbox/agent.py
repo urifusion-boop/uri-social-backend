@@ -1404,6 +1404,7 @@ async def suggest(db, workspace_id: str, conversation_id: str, llm: Llm = openai
             "target": target, "classification": cls, "draft": draft, "situation": situation,
             "earlier": earlier, "notes": memory.as_text(remembered), "language": thought["language"],
             "business_name": ctx["business_name"], "banned": compiled["banned"],
+            "link_label": next((s["link_label"] for s in ctx["sources"] if s.get("link_label")), ""),
             "order_confirmed": any(s.get("event") == "order_confirmed" for s in ctx["sources"])}
 
 
@@ -1545,6 +1546,18 @@ async def _stay_out(db, workspace_id: str, conv: dict, message_id: str, settings
 
 async def _answer(db, workspace_id: str, conversation_id: str, message_id: str, llm: Llm, transport) -> dict:
     settings = await load_settings(db, workspace_id)
+    # A tap on "Buy now" is answered straight from the catalog: no model, no waiting.
+    try:
+        tap = await db[MESSAGES].find_one({"_id": ObjectId(message_id), "workspace_id": workspace_id, "button": {"$exists": True}}) \
+            if ObjectId.is_valid(message_id) else None
+        if tap:
+            from app.agents.checkout import chat_buttons
+            chat = await db[CONVERSATIONS].find_one({"_id": ObjectId(conversation_id), "workspace_id": workspace_id})
+            done = await chat_buttons.handle(db, chat, tap, transport) if chat else None
+            if done:
+                return done
+    except Exception as e:                      # Jane still reads the words
+        print(f"[Inbox] tap failed for {conversation_id}: {type(e).__name__}: {e}", flush=True)
     # First of all: is this a chat Jane may speak in? Labels beat rules, instructions and fixed messages.
     if ObjectId.is_valid(conversation_id):
         chat = await db[CONVERSATIONS].find_one({"_id": ObjectId(conversation_id), "workspace_id": workspace_id})
@@ -1912,6 +1925,7 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
             idempotency_key=f"auto:{result['target']['id']}",
             actor_id=AGENT_ACTOR, transport=transport or meta_transport,
             account=account or {}, pictures=draft.get("pictures") or [],
+            extras={"link_label": result["link_label"]} if result.get("link_label") else None,
         )
     except SendRefused as e:
         await onebox.release(db, workspace_id, decision.reservation)

@@ -1,0 +1,182 @@
+"""Buying by tapping, inside the chat: "Buy now" and "Add to bag" under a product, options to pick from, and
+the button to the bag. A tap is answered straight from the catalog, with no AI and no waiting."""
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+from app.agents.catalog import availability
+from app.agents.catalog.items import effective_price, get_item, list_variants
+from app.agents.catalog.models import CatalogError, utcnow
+from app.agents.inbox import rich
+from app.agents.orders import service as orders
+from app.agents.orders.models import EDITABLE, MAX_LINES, ORDERS, OrderError, to_minor
+from app.agents.orders.notify import _money
+from app.core.primary_db import primary
+
+from . import service as checkout
+from .links import checkout_link
+
+SETTINGS = "checkout_chat_settings"
+BUY, ADD = "Buy now", "Add to bag"
+_ID = re.compile(r"^[\w-]{1,64}$")
+
+
+async def switched_on(db, business_id: str) -> bool:
+    return (await db[SETTINGS].find_one({"_id": business_id}) or {}).get("buttons", True)
+
+
+async def switch(db, business_id: str, on: bool, actor: str) -> None:
+    await db[SETTINGS].update_one({"_id": business_id}, {"$set": {"buttons": on, "changed_by": actor, "changed_at": utcnow()}}, upsert=True)
+
+
+# ── what can be bought here ──────────────────────────────────────────────────
+
+async def options(db, business_id: str, item_id: str) -> tuple[Optional[dict], list[dict]]:
+    """The item and what can be bought of it right now: [{variant, price, currency}], one with no variant when it
+    has no options. Empty when it's sold out, has no price, or is sold through the business's own link."""
+    from app.agents.inbox.order_flow import bought_by_link
+    try:
+        item = await get_item(db, business_id, item_id)
+    except CatalogError:
+        return None, []
+    if item["status"] != "active" or bought_by_link(item):
+        return item, []
+    variants = [v for v in await list_variants(db, business_id, item["_id"]) if v["status"] == "active"]
+    out = []
+    for variant in variants or [None]:
+        price, currency = effective_price(item, variant)
+        if price is None:
+            continue
+        try:
+            have = await availability.check(db, business_id, item["_id"], (variant or {}).get("_id"), 1)
+        except CatalogError:
+            continue
+        if have["available"] or have.get("slots"):
+            out.append({"variant": variant, "price": price, "currency": currency})
+    return item, out
+
+
+async def for_pictures(db, conv: dict, pictures: list[dict]) -> dict[int, list[tuple[str, str]]]:
+    """{position: buttons} for the product photos about to be sent, on the last photo of each item."""
+    from app.agents.inbox import labels
+    business_id = conv["workspace_id"]
+    last = {p["item_id"]: i for i, p in enumerate(pictures) if p.get("item_id")}
+    if not last or not await switched_on(db, business_id) or labels.blocks(await labels.quiet(db, business_id, conv), True):
+        return {}
+    out = {}
+    for item_id, i in last.items():
+        if (await options(primary(db), business_id, item_id))[1]:
+            out[i] = [(f"uri:buy:{item_id}", BUY), (f"uri:add:{item_id}", ADD)]
+    return out
+
+
+# ── the bag ──────────────────────────────────────────────────────────────────
+
+async def _bag(db, business_id: str, conversation_id: str) -> Optional[dict]:
+    return await db[ORDERS].find_one({"business_id": business_id, "source": "onebox", "source_ref": conversation_id,
+                                      "status": {"$in": list(EDITABLE)}}, sort=[("created_at", -1)])
+
+
+async def _put(db, conv: dict, item: dict, variant: Optional[dict], more: bool, tap: str) -> dict:
+    """Into the bag this chat already has, or a new one. more: tapping again adds another; "Buy now" twice doesn't."""
+    business_id, cid = conv["workspace_id"], str(conv["_id"])
+    raw = {"catalog_item_id": item["_id"], "variant_id": (variant or {}).get("_id"), "quantity": 1}
+    for _ in range(4):
+        bag = await _bag(db, business_id, cid)
+        if not bag:
+            made = await orders.create_order(db, business_id, {
+                "source": "onebox", "source_ref": cid, "items": [raw],
+                "customer": {"name": conv.get("display_name", ""), "channel": conv.get("platform", "")}}, "jane", idempotency_key=f"tap:{tap}")
+            bag = await orders.send_quote(db, business_id, made["_id"], "jane")
+            return bag
+        if tap in (bag.get("taps") or []):
+            return bag                                          # this very tap, handled before a restart
+        new = await orders._snapshot_line(db, business_id, raw, utcnow())
+        if new["currency"] != bag["currency"]:
+            raise OrderError("One order can't mix currencies.", 409, "mixed_currency")
+        lines = [dict(x) for x in bag["lines"]]
+        same = next((x for x in lines if x["catalog_item_id"] == new["catalog_item_id"] and x.get("variant_id") == new["variant_id"]), None)
+        if same is None:
+            if len(lines) >= MAX_LINES:
+                raise OrderError("The bag is full.", 409, "full")
+            lines.append(new)
+        elif more and same["quantity"] < checkout.MAX_PER_LINE:
+            same["quantity"] += 1
+            same["line_total"] = (same["unit_amount"] or 0) * same["quantity"]
+        try:
+            saved = await checkout._save(db, bag, {"lines": lines, "taps": [*(bag.get("taps") or []), tap][-30:],
+                                                   **checkout._totals(bag, lines, bag["fees_total"])}, EDITABLE)
+        except OrderError:
+            continue                                            # Jane, the team or another tap got there first
+        await orders._log(db, saved, "updated", checkout.ACTOR, {"fields": ["lines"]})
+        return saved if saved["status"] == "awaiting_customer" else await orders.send_quote(db, business_id, saved["_id"], "jane")
+    raise OrderError("The bag just changed.", 409, "changed")
+
+
+# ── a tap ────────────────────────────────────────────────────────────────────
+
+async def handle(db, conv: dict, message: dict, transport=None) -> Optional[dict]:
+    """Answer a tap on one of our buttons. None when it isn't one, so Jane reads the message as usual."""
+    from app.agents.inbox import labels
+    parts = rich.tapped(message.get("button")).split(":")
+    if len(parts) not in (3, 4) or parts[1] not in ("buy", "add") or not all(_ID.match(p) for p in parts[2:]):
+        return None
+    business_id = conv["workspace_id"]
+    if labels.blocks(await labels.quiet(db, business_id, conv), True):
+        return None
+    db = primary(db)
+    action, item_id, variant_id = parts[1], parts[2], parts[3] if len(parts) == 4 else ""
+    item, ways = await options(db, business_id, item_id)
+    tap, extras = str(message["_id"]), {}
+    chosen = next((w for w in ways if (w["variant"] or {}).get("_id", "") == variant_id), None)
+    name = item["name"] if item else "That"
+    if not ways:
+        text = f"Sorry, {name} just sold out. Would you like something similar?" if item else "Sorry, that one isn't for sale any more. What else can I help you find?"
+    elif chosen is None or (not variant_id and chosen["variant"] is not None):
+        # No option picked yet, or the one they picked has gone.
+        gone = "Sorry, that option just sold out. " if variant_id else ""
+        body = f"{gone}Which {name} would you like?"
+        rows = [(f"uri:{action}:{item_id}:{w['variant']['_id']}", w["variant"]["name"], _money(to_minor(w["price"]), w["currency"]))
+                for w in ways if w["variant"]]
+        if not rows:
+            chosen = ways[0]
+        else:
+            listed = "\n".join(f"• {t}, {d}" for _, t, d in rows[:10])
+            tail = "\nThere are more options, just ask." if len(rows) > 10 else ""
+            text, extras = f"{body}\n{listed}{tail}", {"choices": {"body": body + tail, "button": "Choose", "rows": rows[:10]}}
+    if chosen is not None and ways:
+        try:
+            bag = await _put(db, conv, item, chosen["variant"], action == "add", tap)
+        except OrderError as e:
+            print(f"[Checkout] tap not added for {business_id}: {e.reason or e.detail}", flush=True)
+            return None                                         # Jane or the team takes it from the words
+        what = name + (f" ({chosen['variant']['name']})" if chosen["variant"] else "")
+        count = sum(x["quantity"] for x in bag["lines"])
+        total = _money(bag["total"], bag["currency"])
+        text = f"{what} is in your bag. " + (f"You have {count} items, {total} in total." if count > 1 else f"The total is {total}.")
+        link = checkout_link(bag)
+        text += f" You can finish your order here:\n{link}" if link else " Reply yes to confirm."
+        extras = {"link_label": "Check out"}
+        await db[ORDERS].update_one({"_id": bag["_id"]}, {"$set": {"awaiting_at": utcnow()}})      # they are being shown the total now
+        await _lead(db, conv, item)
+    return await _say(db, conv, text, f"tap:{tap}", extras, transport)
+
+
+async def _lead(db, conv: dict, item: dict) -> None:
+    from app.agents.inbox import labels
+    from app.agents.inbox.entities import CONVERSATIONS
+    if not conv.get("lead_stage") and not labels.has(conv, labels.CLIENTS):
+        await db[CONVERSATIONS].update_one({"_id": conv["_id"], "lead_stage": {"$in": [None, ""]}},
+                                           {"$set": {"lead_stage": "new", "lead_interest": item["name"][:200]}})
+
+
+async def _say(db, conv: dict, text: str, key: str, extras: dict, transport) -> dict:
+    from app.agents.inbox.accounts import account_for
+    from app.agents.inbox.labels import AGENT_ACTOR
+    from app.agents.inbox.meta_transport import meta_transport
+    from app.agents.inbox.send import send_reply
+    record = await send_reply(db, conv["workspace_id"], str(conv["_id"]), text, idempotency_key=key, actor_id=AGENT_ACTOR,
+                              transport=transport or meta_transport, account=await account_for(db, conv) or {}, order_update=True, extras=extras)
+    return {"status": "button", "delivery": record.get("delivery")}
+

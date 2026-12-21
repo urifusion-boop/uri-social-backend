@@ -30,7 +30,8 @@ async def list_returns(db, business_id: str, order_id: str = "") -> list[dict]:
     return await db[RETURNS].find(flt).sort("created_at", -1).to_list(200)
 
 
-async def request_return(db, business_id: str, order_id: str, line_id: str, quantity: int, reason: str, actor: str) -> dict:
+async def request_return(db, business_id: str, order_id: str, line_id: str, quantity: int, reason: str, actor: str,
+                         extra: dict | None = None) -> dict:
     order = await service.get_order(db, business_id, order_id)
     line = next((x for x in order["lines"] if x["id"] == line_id), None)
     if not line:
@@ -44,7 +45,7 @@ async def request_return(db, business_id: str, order_id: str, line_id: str, quan
         raise OrderError("That's more than was ordered.", 409, "over_return")
     # Named after its place in line, so two taps at the same moment make one return.
     doc = {"_id": uuid.uuid5(uuid.NAMESPACE_OID, f"{order_id}:{line_id}:{len(before)}").hex, "business_id": business_id, "order_id": order_id, "line_id": line_id, "quantity": quantity,
-           "reason": (reason or "").strip()[:300], "status": "requested", "requested_by": actor, "created_at": utcnow()}
+           "reason": (reason or "").strip()[:300], "status": "requested", "requested_by": actor, "created_at": utcnow(), **(extra or {})}
     try:
         await db[RETURNS].insert_one(doc)
     except DuplicateKeyError:

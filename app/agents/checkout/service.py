@@ -6,6 +6,7 @@ stay in app.agents.orders. Nothing the browser sends is trusted: it can choose q
 where to deliver, never a price."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import re
@@ -20,10 +21,11 @@ from app.agents.catalog import availability
 from app.agents.catalog.items import effective_price, get_item, get_variant
 from app.agents.catalog.models import AWAITING, RESERVATIONS, CatalogError, iso, utcnow
 from app.agents.inbox import business
+from app.agents.checkout import codes
 from app.agents.checkout.payments import flow
 from app.agents.orders import progress, returns, service as orders
 from app.agents.orders.models import (
-    CANCELLED, COMPLETED, CONFIRMED, DELIVERY_FAILED, EDITABLE, EXPIRED, FULFILLED, NOT_STARTED, OPEN, ORDERS, PAID, PAYMENTS, PENDING, QUEUED, REFUNDS, RETURNED,
+    CANCELLED, COMPLETED, CONFIRMED, DELIVERY_FAILED, EDITABLE, EXPIRED, FULFILLED, NOT_STARTED, ON_THE_WAY, OPEN, ORDERS, PAID, PAYMENTS, PENDING, QUEUED, REFUNDS, RETURNED,
     OrderError, to_minor,
 )
 
@@ -178,7 +180,7 @@ def _can_return(line: dict, asked: list[dict]) -> int:
     return max(0, line["quantity"] - sum(r["quantity"] for r in asked if r["line_id"] == line["id"]))
 
 
-async def _after_sale(db, order: dict) -> dict:
+async def _after_sale(db, order: dict, mine: bool) -> dict:
     """Where it has got to, and anything on its way back."""
     paid = await db[PAYMENTS].find_one({"order_id": order["_id"], "status": PAID}, sort=[("created_at", -1)])
     asked = await returns.list_returns(db, order["business_id"], order["_id"])
@@ -192,7 +194,8 @@ async def _after_sale(db, order: dict) -> dict:
         "returnable": {line["id"]: n for line in order["lines"] if live and (n := _can_return(line, asked))},
         "return_reasons": [{"key": k, "label": v} for k, v in RETURN_REASONS.items()],
         "my_returns": [{"id": r["_id"], "item": returns.item_name(order, r), "reason": r.get("reason", ""), "status": r["status"],
-                        "note": r.get("decision_note", ""), "at": iso(r["created_at"])} for r in asked],
+                        "note": r.get("decision_note", ""), "at": iso(r["created_at"]), "wants": r.get("wants", ""),
+                        "photos": r.get("photos", []) if mine else []} for r in asked],
         "refund_pending": sum(r["amount"] for r in refunds),
     }
 
@@ -201,8 +204,9 @@ async def view(db, order: dict, key: str = "") -> dict:
     now, details = utcnow(), await business.load(db, order["business_id"])
     lines = [await _line(db, order, line, now) for line in order["lines"]]
     editable = order["status"] in EDITABLE
-    money = orders.compute_totals(lines, order["fees_total"], order["discount_total"], order["tax_total"]) if editable and not any(
-        line["unit_amount"] is None for line in lines) else {k: order[k] for k in ("subtotal", "discount_total", "fees_total", "tax_total", "total")}
+    sums = ("subtotal", "discount_total", "fees_total", "tax_total", "total")
+    fresh = _totals(order, lines, order["fees_total"]) if editable and not any(line["unit_amount"] is None for line in lines) else order
+    money, code = {k: fresh[k] for k in sums}, fresh.get("code")
     mine, customer, place = knows_customer(order, key), order["customer"], order["delivery"]
     show = (lambda v: v) if mine else _hide
     has_details = bool(order.get("details_at"))
@@ -220,7 +224,9 @@ async def view(db, order: dict, key: str = "") -> dict:
         "delivery_options": _delivery_options(order, details), "needs_address": _needs_address(order),
         "returns": (details.get("returns") or {}).get("policy", ""), "pay": await _pay(db, order, details),
         "payment_due_at": iso(order["payment_due_at"]) if order.get("payment_due_at") else None, "newer": await _newer(db, order),
-        **await _after_sale(db, order),
+        **await _after_sale(db, order, mine),
+        "code": {"code": code["code"], "amount": code["amount"], "min_total": code["min_total"]} if code else None,
+        "cancel": _cancel_way(order), "cancel_request": _asked_to_cancel(order),
     }
 
 
@@ -236,9 +242,52 @@ async def _save(db, order: dict, changes: dict, allowed: tuple) -> dict:
     return won
 
 
-def _totals(order: dict, lines: list[dict], fees: int) -> dict:
-    money = orders.compute_totals(lines, fees, order["discount_total"], order["tax_total"])
-    return {**money, "due_amount": max(0, money["total"] - order["paid_amount"])}
+def _totals(order: dict, lines: list[dict], fees: int, code: Any = "same") -> dict:
+    """The shop's own discount stays as it was; the code's part is worked out again for these lines."""
+    had = order.get("code") or None
+    code = had if code == "same" else code
+    items = sum(line["line_total"] for line in lines)
+    by_shop = min(items, max(0, order["discount_total"] - (had or {}).get("amount", 0)))
+    off = codes.worth(code, items - by_shop)
+    money = orders.compute_totals(lines, fees, by_shop + off, order["tax_total"])
+    return {**money, "due_amount": max(0, money["total"] - order["paid_amount"]),
+            **({"code": {**code, "amount": off} if code else None} if had or code else {})}
+
+
+# ── a discount code ──────────────────────────────────────────────────────────
+
+async def use_code(db, token: str, typed: Any) -> dict:
+    """An empty code takes the one on the order off."""
+    order = await orders.get_by_token(db, token)
+    if order["status"] not in EDITABLE:
+        raise CheckoutError("This order is already placed, so a code can't be added.", 409, "placed")
+    if not codes.tidy(typed):
+        return await _save(db, order, _totals(order, order["lines"], order["fees_total"], None), EDITABLE) if order.get("code") else order
+    if order.get("code_tries", 0) >= codes.MOST_TRIES:
+        raise CheckoutError("Too many tries. Ask for the code in the chat.", 429, "code", {"code": "Too many tries. Ask for the code in the chat."})
+    try:
+        row = await codes.usable(db, order, str(typed))
+    except OrderError as e:
+        await db[ORDERS].update_one({"_id": order["_id"]}, {"$inc": {"code_tries": 1}})
+        raise CheckoutError(e.detail, 422, "code", {"code": e.detail})
+    saved = await _save(db, order, _totals(order, order["lines"], order["fees_total"], codes.held(row)), EDITABLE)
+    await orders._log(db, saved, "updated", ACTOR, {"fields": ["code"]})
+    return saved
+
+
+async def code_still_good(db, order: dict) -> dict:
+    """The order as it can be placed now. A code that ended since is taken off, and the customer sees the new total first."""
+    if not order.get("code"):
+        return order
+    try:
+        await codes.usable(db, order, order["code"]["code"])
+    except OrderError as e:
+        await _save(db, order, _totals(order, order["lines"], order["fees_total"], None), EDITABLE)
+        raise CheckoutError(f"{e.detail} It was taken off, so check the new total.", 409, "price_changed")
+    digits = re.sub(r"\D", "", order["customer"].get("phone", ""))[-10:]
+    money = _totals(order, order["lines"], order["fees_total"])
+    money["code"] = {**money["code"], "phone": digits}
+    return await _save(db, order, money, EDITABLE)
 
 
 async def change_lines(db, token: str, changes: Any) -> dict:
@@ -347,7 +396,7 @@ async def place(db, token: str, expected_total: Any) -> dict:
         raise CheckoutError("Add your details first.", 422, "details")
     if any(line["needs_quote"] for line in order["lines"]):
         raise CheckoutError("The shop is still working out the price.", 409, "needs_quote")
-    order = await _reprice(db, order)
+    order = await code_still_good(db, await _reprice(db, order))
     if expected_total != order["total"]:
         raise CheckoutError("The total changed. Check it before you go on.", 409, "price_changed")
     done = await orders.confirm(db, order["business_id"], order["_id"], True, ACTOR)
@@ -395,6 +444,8 @@ async def ask_return(db, token: str, raw: Any) -> dict:
         raise CheckoutError("Tell the shop why.", 422, "reason", {"reason": "Choose a reason"})
     if raw.get("reason") == "other" and len(note) < 3:
         raise CheckoutError("Tell the shop why.", 422, "reason", {"note": "Say what's wrong"})
+    wants = raw.get("wants") if raw.get("wants") in ("exchange", "refund") else ""
+    photos = await _photos(db, order, raw.get("photos"))
     left = _can_return(line, await returns.list_returns(db, order["business_id"], order["_id"]))
     qty = raw.get("quantity", 1)
     if order["status"] not in (*OPEN, COMPLETED) or not left:
@@ -402,10 +453,93 @@ async def ask_return(db, token: str, raw: Any) -> dict:
     if not isinstance(qty, int) or isinstance(qty, bool) or not 1 <= qty <= left:
         raise CheckoutError(f"Choose between 1 and {left}.", 422, "quantity", {"quantity": f"Choose between 1 and {left}"})
     done = await returns.request_return(db, order["business_id"], order["_id"], line["id"], qty,
-                                        reason if not note else note if raw["reason"] == "other" else f"{reason}. {note}", ACTOR)
+                                        reason if not note else note if raw["reason"] == "other" else f"{reason}. {note}", ACTOR,
+                                        {"wants": wants, "photos": photos})
     await _tell_team(db, order, f"Return asked for {order['order_number']}",
-                     f"{returns.item_name(order, done)}: {done['reason'].rstrip('.')}. Approve or reject it on the order.")
+                     f"{returns.item_name(order, done)}: {done['reason'].rstrip('.')}. {WANTS.get(wants, '')}{'Photos attached. ' if photos else ''}Approve or reject it on the order.")
     return await orders.get_order(db, order["business_id"], order["_id"])
+
+
+# ── photos of what's wrong ───────────────────────────────────────────────────
+
+RETURN_PHOTOS = "order_return_photos"
+PHOTOS_EACH, PHOTOS_PER_ORDER, PHOTO_BYTES = 4, 16, 10 * 1024 * 1024
+WANTS = {"exchange": "They'd like an exchange. ", "refund": "They'd like their money back. "}
+
+
+async def add_photo(db, token: str, data: bytes) -> dict:
+    """Kept as a clean JPEG: the location and phone details inside the original are not saved."""
+    order = await orders.get_by_token(db, token)
+    asked = await returns.list_returns(db, order["business_id"], order["_id"])
+    if order["status"] not in (*OPEN, COMPLETED) or not any(_can_return(line, asked) for line in order["lines"]):
+        raise CheckoutError("There is nothing to return on this order.", 409, "not_returnable")
+    if not data or len(data) > PHOTO_BYTES:
+        raise CheckoutError("Choose a photo smaller than 10 MB.", 422, "photo", {"photos": "Choose a photo smaller than 10 MB"})
+    if await db[RETURN_PHOTOS].count_documents({"order_id": order["_id"]}) >= PHOTOS_PER_ORDER:
+        raise CheckoutError("That's enough photos. Send any others in the chat.", 409, "photo")
+    from app.agents.inbox.pictures import _as_jpeg
+    from app.utils.s3_upload import upload_bytes
+    try:
+        clean = await asyncio.get_running_loop().run_in_executor(None, _as_jpeg, data)
+    except Exception:
+        raise CheckoutError("That file isn't a photo we can open.", 422, "photo", {"photos": "That file isn't a photo we can open"})
+    doc = {"_id": secrets.token_hex(16), "order_id": order["_id"], "business_id": order["business_id"], "at": utcnow(),
+           "url": await upload_bytes(clean, folder=f"order-returns/{order['business_id']}", resource_type="image")}
+    await db[RETURN_PHOTOS].insert_one(doc)
+    return {"id": doc["_id"]}
+
+
+async def _photos(db, order: dict, ids: Any) -> list[str]:
+    """Only photos sent from this order's own page."""
+    ids = [str(i) for i in ids[:PHOTOS_EACH]] if isinstance(ids, list) else []
+    rows = {r["_id"]: r["url"] for r in await db[RETURN_PHOTOS].find({"_id": {"$in": ids}, "order_id": order["_id"]}).to_list(PHOTOS_EACH)} if ids else {}
+    return [rows[i] for i in dict.fromkeys(ids) if i in rows]
+
+
+# ── cancelling ───────────────────────────────────────────────────────────────
+
+CANCEL_REASONS = {"mistake": "I ordered the wrong thing", "slow": "It's taking too long", "other_shop": "I found another one",
+                  "changed": "I changed my mind", "other": "Something else"}
+
+
+def _cancel_way(order: dict) -> str:
+    """"now": it closes at once. "ask": money or work is in it, so the shop decides. "": too late, or already asked."""
+    if order["status"] in EDITABLE:
+        return "now"
+    if order["status"] not in OPEN or (order.get("cancel_request") or {}).get("status") == "asked":
+        return ""
+    if any(line["fulfilment_status"] in (FULFILLED, RETURNED) for line in order["lines"]) or progress.stage(order) in (ON_THE_WAY, DELIVERY_FAILED):
+        return ""
+    untouched = order["status"] == CONFIRMED and order["fulfilment_status"] in (NOT_STARTED, QUEUED)
+    return "now" if untouched and not order["paid_amount"] and not order.get("payment_claimed_at") else "ask"
+
+
+def _asked_to_cancel(order: dict) -> Optional[dict]:
+    asked = order.get("cancel_request")
+    return {"status": asked["status"], "note": asked.get("note", ""), "at": iso(asked["at"])} if asked and order["status"] in OPEN else None
+
+
+async def ask_cancel(db, token: str, raw: Any) -> dict:
+    order, raw = await flow.refresh(db, await orders.get_by_token(db, token)), raw if isinstance(raw, dict) else {}
+    reason = CANCEL_REASONS.get(str(raw.get("reason") or ""))
+    if not reason:
+        raise CheckoutError("Choose a reason.", 422, "reason", {"reason": "Choose a reason"})
+    if order["status"] in (CANCELLED, EXPIRED) or (order.get("cancel_request") or {}).get("status") == "asked":
+        return order                                            # a second tap
+    way = _cancel_way(order)
+    if way == "now" and await db[PAYMENTS].find_one({"order_id": order["_id"], "status": PENDING, "online": {"$exists": True}}):
+        way = "ask"                                             # a payment may be on its way to the shop
+    if not way:
+        raise CheckoutError("It's too late to cancel here. Ask in the chat, or return it once it arrives.", 409, "too_late")
+    if way == "now":
+        done = await orders.cancel(db, order["business_id"], order["_id"], reason, ACTOR, "customer")
+        if done.get("confirmed_at"):
+            await _tell_team(db, done, f"{done['order_number']} was cancelled", f"The customer cancelled it before paying: {reason}.")
+        return done
+    saved = await _save(db, order, {"cancel_request": {"status": "asked", "reason": reason, "at": utcnow()}}, OPEN)
+    await orders._log(db, saved, "cancel_asked", ACTOR, {"reason": reason})
+    await _tell_team(db, saved, f"{saved['order_number']}: the customer wants to cancel", f"{reason}. Cancel it or keep it on the order.")
+    return saved
 
 
 async def _tell_team(db, order: dict, title: str, text: str) -> None:
