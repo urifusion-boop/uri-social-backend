@@ -198,6 +198,27 @@ async def commit(db, business_id: str, reservation_id: str, actor: str = "", ord
     return won
 
 
+async def ensure_held(db, business_id: str, reservation_id: str, actor: str = "", now: Optional[datetime] = None) -> dict:
+    """Before anyone is asked for money: the units are held now and stay held long enough to pay.
+    A hold that lapsed is taken again if the units are still free, else this raises."""
+    now = now or utcnow()
+    until = now + timedelta(minutes=PAYMENT_GRACE_MINUTES)
+    for _ in range(3):                         # an expiry sweep can land between the read and the write
+        res = await get_reservation(db, business_id, reservation_id)
+        if res["status"] == EXPIRED:
+            return await _rehold(db, res, actor, now)
+        if res["status"] in (RELEASED, CANCELLED, DECLINED):
+            raise CatalogError(f"This reservation was {res['status']}.", 409, "not_active")
+        if res["status"] not in ACTIVE_RESERVATION or not res.get("expires_at") or res["expires_at"] >= until:
+            return res
+        kept = await db[RESERVATIONS].find_one_and_update(
+            {"_id": reservation_id, "status": res["status"], "expires_at": res["expires_at"]},
+            {"$set": {"expires_at": until, "updated_at": now}}, return_document=ReturnDocument.AFTER)
+        if kept:
+            return kept
+    raise CatalogError("This item is changing right now. Try again.", 409, "busy")
+
+
 async def _rehold(db, res: dict, actor: str, now: datetime) -> dict:
     """Paid after the hold lapsed: take it again if the units are still free, else say so."""
     item = await get_item(db, res["business_id"], res["item_id"])
