@@ -216,6 +216,9 @@ class Settings(BaseSettings):
     SQUAD_SANDBOX_SECRET_KEY: Optional[str] = None
     SQUAD_SANDBOX_PUBLIC_KEY: Optional[str] = None
 
+    # Chowdeck Relay, for delivery prices on staging. Never books a rider there.
+    CHOWDECK_RELAY_KEY: Optional[str] = None
+
     # Live credentials (for production)
     SQUAD_LIVE_SECRET_KEY: Optional[str] = None
     SQUAD_LIVE_PUBLIC_KEY: Optional[str] = None
