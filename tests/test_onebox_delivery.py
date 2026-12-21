@@ -405,3 +405,32 @@ def test_tracking_moves_every_active_delivery_along():
         assert (await db[ORDERS].find_one({"_id": order["_id"]}))["status"] == "completed"
         assert await service.poll_active(db, FakeRelay(status="success")) == 0
     run(go())
+
+
+def test_a_lost_connection_that_still_booked_a_rider_is_kept_not_refunded():
+    class Flaky(FakeRelay):
+        async def get(self, reference):
+            self.calls.append(("get", reference))
+            return {"reference": reference, "status": "preparing", "tracking_url": "https://track.example/late", "driver": {}}
+
+    async def go():
+        db, order = await setup()
+        relay = Flaky(create_error=chowdeck.ChowdeckError("Couldn't reach Chowdeck: timed out", 0))
+        job = await service.book(db, W, order["_id"], "u", relay)
+        assert job["status"] == "preparing" and job["tracking_url"] == "https://track.example/late"
+        assert await balance.get(db, W) == 500000 - 165000
+        assert relay.calls[-1][0] == "get" and relay.calls[-1][1].startswith("uri-")
+    run(go())
+
+
+def test_a_lost_connection_with_no_booking_on_chowdecks_side_is_refunded():
+    class Gone(FakeRelay):
+        async def get(self, reference):
+            raise chowdeck.ChowdeckError("Delivery not found", 404)
+
+    async def go():
+        db, order = await setup()
+        with pytest.raises(DeliveryError):
+            await service.book(db, W, order["_id"], "u", Gone(create_error=chowdeck.ChowdeckError("timed out", 0)))
+        assert await balance.get(db, W) == 500000
+    run(go())

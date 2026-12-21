@@ -140,15 +140,32 @@ async def book(db, business_id: str, order_id: str, actor: str, relay) -> dict:
         await _end(db, job, {"status": FAILED, "failure": e.reason})
         raise
     pin = random.randint(1000, 9999)
+    our_ref = f"uri-{job['_id']}"
     try:
-        made = await relay.create(fee_id=q["fee_id"], reference=f"uri-{job['_id']}", item_type=s.get("item_type") or DEFAULT_ITEM_TYPE,
+        made = await relay.create(fee_id=q["fee_id"], reference=our_ref, item_type=s.get("item_type") or DEFAULT_ITEM_TYPE,
                                   pickup_contact={"name": s["pickup_name"], "phone": s["pickup_phone"]},
                                   dropoff_contact=dropoff, note=(order.get("delivery") or {}).get("instructions", ""), pin=pin)
     except ChowdeckError as e:
+        made = await _booked_anyway(relay, our_ref) if e.status == 0 else None
+        if made:
+            return await _finish_booking(db, business_id, order_id, actor, job, price, made, pin)
         await balance.credit(db, business_id, price, "refund", f"refund:{job['_id']}", order_id)
         await _end(db, job, {"status": FAILED, "failure": str(e)[:300], "refunded": price})
         raise DeliveryError(f"Chowdeck couldn't book a rider: {e}. You haven't been charged.", 502, "chowdeck_failed") from e
+    return await _finish_booking(db, business_id, order_id, actor, job, price, made, pin)
 
+
+async def _booked_anyway(relay, reference: str) -> Optional[dict]:
+    """The connection dropped mid-booking: Chowdeck may still have booked (and charged Uri for) the rider."""
+    from .chowdeck import ChowdeckError
+    try:
+        found = await relay.get(reference)
+    except ChowdeckError:
+        return None
+    return found if found.get("status") in ACTIVE else None
+
+
+async def _finish_booking(db, business_id: str, order_id: str, actor: str, job: dict, price: int, made: dict, pin: int) -> dict:
     pin_shown = str(made.get("delivery_pin") or pin)
     await db[JOBS].update_one({"_id": job["_id"]}, {"$set": {
         "status": made.get("status") or PREPARING, "chowdeck_reference": made["reference"], "tracking_url": made.get("tracking_url", ""),
