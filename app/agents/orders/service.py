@@ -15,11 +15,11 @@ from app.agents.catalog import events, reservations
 from app.agents.catalog.items import effective_price, get_item, list_variants
 from app.agents.catalog.models import CatalogError, utcnow
 
-from . import notify
+from . import notify, progress
 from .models import (
     AUDIT, AWAITING_CUSTOMER, CANCELLED, COMPLETED, CONFIRMED, COUNTERS, CURRENCY_MISMATCH, DEFAULT_PAYMENT_WINDOW_HOURS, DELIVERY_FAILED, DRAFT, EDITABLE,
-    EXPIRED, FAILED, FULFILLED, IN_PROGRESS, LINE_FULFILMENT, MAX_LINES, NOT_STARTED, ORDERS, OPEN, PARTIALLY_FULFILLED,
-    PARTIALLY_PAID, PARTIALLY_REFUNDED, PAID, PAYMENT_GRACE_MINUTES, PAYMENT_SOURCES, PAYMENTS, PENDING, PROCESSING, QUEUED, REFUNDED, REFUNDS,
+    EXPIRED, FAILED, FULFILLED, IN_PROGRESS, LINE_FULFILMENT, MAX_LINES, NOT_STARTED, ON_THE_WAY, ORDERS, OPEN, PACKED, PARTIALLY_FULFILLED,
+    PARTIALLY_PAID, PARTIALLY_REFUNDED, PAID, PAYMENT_GRACE_MINUTES, PAYMENT_SOURCES, PAYMENTS, PENDING, PROCESSING, QUEUED, REFUNDED, REFUNDS, RETURNED,
     REVIEW, SETTLE_LEASE_SECONDS, SOURCES, STALE_LAPSE_HOURS, UNPAID, OrderError,
     positive_int, to_minor,
 )
@@ -547,47 +547,78 @@ async def add_adjustment(db, business_id: str, order_id: str, kind: str, amount:
 # ── fulfilment ───────────────────────────────────────────────────────────────
 
 def _summarise(lines: list[dict]) -> str:
-    states = [line["fulfilment_status"] for line in lines]
+    states = [FULFILLED if line["fulfilment_status"] == RETURNED else line["fulfilment_status"] for line in lines]
     if all(s == FULFILLED for s in states):
         return FULFILLED
     if any(s == DELIVERY_FAILED for s in states):
         return DELIVERY_FAILED
     if any(s == FULFILLED for s in states):
         return PARTIALLY_FULFILLED
-    if any(s == PROCESSING for s in states):
+    # An order is only as far as its slowest item, so nobody is told "on the way" about half a parcel.
+    if all(s == ON_THE_WAY for s in states):
+        return ON_THE_WAY
+    if all(s in (PACKED, ON_THE_WAY) for s in states):
+        return PACKED
+    if any(s != QUEUED for s in states):
         return PROCESSING
     return QUEUED
 
 
 async def update_fulfilment(db, business_id: str, order_id: str, line_id: str, status: str, actor: str,
                             reference: str = "", note: str = "") -> dict:
+    order = await get_order(db, business_id, order_id)
+    if status in LINE_FULFILMENT and order["status"] in OPEN and not any(x["id"] == line_id for x in order["lines"]):
+        raise OrderError("That line isn't on this order.", 404)
+    return await _fulfil(db, order, [line_id], status, actor, reference, note)
+
+
+async def move_on(db, business_id: str, order_id: str, status: str, actor: str, note: str = "") -> dict:
+    """The whole parcel at once: everything not delivered yet takes this step, and the customer hears once.
+    note: for the customer, such as the rider's name and number."""
+    order = await get_order(db, business_id, order_id)
+    waiting = [x["id"] for x in order["lines"] if x["fulfilment_status"] not in (FULFILLED, RETURNED)]
+    if order["status"] == COMPLETED or not waiting:
+        raise OrderError("Everything on this order is already delivered.", 409, "done")
+    at, steps = progress.stage(order), (NOT_STARTED, QUEUED, PROCESSING, PACKED, ON_THE_WAY, FULFILLED)
+    if status == at:
+        return order                                            # a second tap
+    if status in steps and at in steps and steps.index(status) < steps.index(at):
+        raise OrderError("This order has already moved on. Refresh to see where it is.", 409, "moved_on")
+    return await _fulfil(db, order, waiting, status, actor, "", note)
+
+
+async def _fulfil(db, order: dict, line_ids: list[str], status: str, actor: str, reference: str, note: str) -> dict:
     if status not in LINE_FULFILMENT:
         raise OrderError(f"Status must be one of: {', '.join(LINE_FULFILMENT)}.")
-    order = await get_order(db, business_id, order_id)
     if order["status"] not in OPEN:
         raise OrderError("Only a confirmed order can be fulfilled.", 409, "not_open")
-    line = next((x for x in order["lines"] if x["id"] == line_id), None)
-    if not line:
-        raise OrderError("That line isn't on this order.", 404)
     if status == FULFILLED and order["payment_status"] != PAID:
         raise OrderError("This order hasn't been paid in full, so it can't be marked fulfilled.", 409, "unpaid")
-    if status == FULFILLED and line.get("reservation_id"):
-        try:
-            await reservations.fulfil(db, business_id, line["reservation_id"], actor)
-        except CatalogError as e:
-            raise OrderError(e.detail, e.status, e.reason)
-    line.update(fulfilment_status=status, **({"fulfilment_reference": reference[:120]} if reference else {}),
-                **({"fulfilment_note": note[:300]} if note else {}))
+    before = progress.stage(order)
+    for line in (x for x in order["lines"] if x["id"] in line_ids):
+        if status == FULFILLED and line.get("reservation_id"):
+            try:
+                await reservations.fulfil(db, order["business_id"], line["reservation_id"], actor)
+            except CatalogError as e:
+                raise OrderError(e.detail, e.status, e.reason)
+        line.update(fulfilment_status=status, **({"fulfilment_reference": reference[:120]} if reference else {}),
+                    **({"fulfilment_note": note[:300]} if note else {}))
     summary = _summarise(order["lines"])
     done = summary == FULFILLED and order["payment_status"] == PAID
-    await db[ORDERS].update_one({"_id": order_id}, {"$set": {
-        "lines": order["lines"], "fulfilment_status": summary, "updated_at": utcnow(),
+    now, note, at = utcnow(), " ".join(note.split())[:200], progress.stage(order)
+    change: dict[str, Any] = {"$set": {
+        "lines": order["lines"], "fulfilment_status": summary, "updated_at": now,
         "status": COMPLETED if done else IN_PROGRESS if summary != QUEUED else order["status"],
-        **({"completed_at": utcnow()} if done else {})}})
-    order = await get_order(db, business_id, order_id)
-    await _log(db, order, "fulfilment_updated", actor, {"line_id": line_id, "status": status})
+        **({f"steps.{at}": now} if at != before else {}),
+        **({"delivery_note": note if status == ON_THE_WAY else ""} if status in (ON_THE_WAY, DELIVERY_FAILED) else {}),
+        **({"completed_at": now} if done else {})}}
+    if status == DELIVERY_FAILED and before != DELIVERY_FAILED:
+        change["$inc"] = {"delivery_tries": 1}                   # a second "on the way" is news again
+    await db[ORDERS].update_one({"_id": order["_id"]}, change)
+    order = await get_order(db, order["business_id"], order["_id"])
+    await _log(db, order, "fulfilment_updated", actor, {"line_id": line_ids[0], "status": status, "lines": len(line_ids)})
     if done:
-        await _log(db, order, "completed", actor, {}, f"completed:{order_id}")
+        await _log(db, order, "completed", actor, {}, f"completed:{order['_id']}")
     return order
 
 

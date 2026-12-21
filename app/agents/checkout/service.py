@@ -21,9 +21,9 @@ from app.agents.catalog.items import effective_price, get_item, get_variant
 from app.agents.catalog.models import AWAITING, RESERVATIONS, CatalogError, iso, utcnow
 from app.agents.inbox import business
 from app.agents.checkout.payments import flow
-from app.agents.orders import service as orders
+from app.agents.orders import progress, returns, service as orders
 from app.agents.orders.models import (
-    CANCELLED, CONFIRMED, EDITABLE, EXPIRED, NOT_STARTED, OPEN, ORDERS, PAID, PAYMENTS, PENDING, QUEUED,
+    CANCELLED, COMPLETED, CONFIRMED, DELIVERY_FAILED, EDITABLE, EXPIRED, FULFILLED, NOT_STARTED, OPEN, ORDERS, PAID, PAYMENTS, PENDING, QUEUED, REFUNDS, RETURNED,
     OrderError, to_minor,
 )
 
@@ -167,6 +167,36 @@ async def _newer(db, order: dict) -> str:
     return (row or {}).get("public_token", "")
 
 
+RETURN_REASONS = {"damaged": "It arrived damaged", "wrong": "It's the wrong item", "different": "It's not as described",
+                  "size": "Wrong size or fit", "unwanted": "I changed my mind", "other": "Something else"}
+
+
+def _can_return(line: dict, asked: list[dict]) -> int:
+    """How many of this line the customer may still ask to return. Once the shop has said no, the chat is the place to ask."""
+    if line.get("item_type") not in NEEDS_ADDRESS or line["fulfilment_status"] not in (FULFILLED, RETURNED):
+        return 0
+    return max(0, line["quantity"] - sum(r["quantity"] for r in asked if r["line_id"] == line["id"]))
+
+
+async def _after_sale(db, order: dict) -> dict:
+    """Where it has got to, and anything on its way back."""
+    paid = await db[PAYMENTS].find_one({"order_id": order["_id"], "status": PAID}, sort=[("created_at", -1)])
+    asked = await returns.list_returns(db, order["business_id"], order["_id"])
+    refunds = await db[REFUNDS].find({"order_id": order["_id"], "status": "requested"}).to_list(50)
+    live = order["status"] in (*OPEN, COMPLETED)
+    return {
+        "progress": [{**s, "at": iso(s["at"]) if s["at"] else None} for s in progress.steps(
+            order, (paid or {}).get("paid_at") or (paid or {}).get("created_at"))],
+        "delivery_note": order.get("delivery_note", "") if order["status"] in OPEN else "",
+        "delivery_failed": order["status"] in OPEN and progress.stage(order) == DELIVERY_FAILED,
+        "returnable": {line["id"]: n for line in order["lines"] if live and (n := _can_return(line, asked))},
+        "return_reasons": [{"key": k, "label": v} for k, v in RETURN_REASONS.items()],
+        "my_returns": [{"id": r["_id"], "item": returns.item_name(order, r), "reason": r.get("reason", ""), "status": r["status"],
+                        "note": r.get("decision_note", ""), "at": iso(r["created_at"])} for r in asked],
+        "refund_pending": sum(r["amount"] for r in refunds),
+    }
+
+
 async def view(db, order: dict, key: str = "") -> dict:
     now, details = utcnow(), await business.load(db, order["business_id"])
     lines = [await _line(db, order, line, now) for line in order["lines"]]
@@ -190,6 +220,7 @@ async def view(db, order: dict, key: str = "") -> dict:
         "delivery_options": _delivery_options(order, details), "needs_address": _needs_address(order),
         "returns": (details.get("returns") or {}).get("policy", ""), "pay": await _pay(db, order, details),
         "payment_due_at": iso(order["payment_due_at"]) if order.get("payment_due_at") else None, "newer": await _newer(db, order),
+        **await _after_sale(db, order),
     }
 
 
@@ -351,6 +382,30 @@ async def claim_payment(db, token: str) -> dict:
     await _tell_team(db, won, f"Payment sent for {won['order_number']}?",
                      "The customer says they've paid. Check your account, then record the payment on the order.")
     return won
+
+
+async def ask_return(db, token: str, raw: Any) -> dict:
+    """The customer asks; the shop decides. Nothing goes back on sale and no money moves because of this."""
+    order, raw = await orders.get_by_token(db, token), raw if isinstance(raw, dict) else {}
+    line = next((x for x in order["lines"] if x["id"] == raw.get("line_id")), None)
+    if not line:
+        raise CheckoutError("Choose the item you want to return.", 404, "unknown_line")
+    reason, note = RETURN_REASONS.get(str(raw.get("reason") or "")), re.sub(r"\s+", " ", str(raw.get("note") or "")).strip()[:200]
+    if not reason:
+        raise CheckoutError("Tell the shop why.", 422, "reason", {"reason": "Choose a reason"})
+    if raw.get("reason") == "other" and len(note) < 3:
+        raise CheckoutError("Tell the shop why.", 422, "reason", {"note": "Say what's wrong"})
+    left = _can_return(line, await returns.list_returns(db, order["business_id"], order["_id"]))
+    qty = raw.get("quantity", 1)
+    if order["status"] not in (*OPEN, COMPLETED) or not left:
+        raise CheckoutError("This can't be returned from here. Ask in the chat.", 409, "not_returnable")
+    if not isinstance(qty, int) or isinstance(qty, bool) or not 1 <= qty <= left:
+        raise CheckoutError(f"Choose between 1 and {left}.", 422, "quantity", {"quantity": f"Choose between 1 and {left}"})
+    done = await returns.request_return(db, order["business_id"], order["_id"], line["id"], qty,
+                                        reason if not note else note if raw["reason"] == "other" else f"{reason}. {note}", ACTOR)
+    await _tell_team(db, order, f"Return asked for {order['order_number']}",
+                     f"{returns.item_name(order, done)}: {done['reason'].rstrip('.')}. Approve or reject it on the order.")
+    return await orders.get_order(db, order["business_id"], order["_id"])
 
 
 async def _tell_team(db, order: dict, title: str, text: str) -> None:

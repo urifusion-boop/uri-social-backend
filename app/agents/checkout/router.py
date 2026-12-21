@@ -7,7 +7,7 @@ from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request, Re
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.catalog.router import Ctx, _ctx, _manager
-from app.agents.orders import service as orders
+from app.agents.orders import service as orders, updates
 from app.agents.orders.models import OrderError
 from app.agents.orders.router import _db_ready
 
@@ -78,6 +78,16 @@ async def payment_sent(token: str, response: Response, x_checkout_key: str = Hea
         _fail(e)
 
 
+@router.post("/{token}/returns", status_code=201)
+async def ask_return(token: str, response: Response, body: dict = Body(...), x_checkout_key: str = Header(default=""),
+                     db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    _private(response)
+    try:
+        return await service.view(db, await service.ask_return(db, token, body), x_checkout_key)
+    except OrderError as e:
+        _fail(e)
+
+
 @router.post("/{token}/pay")
 async def pay(token: str, response: Response, body: dict = Body(...), x_checkout_key: str = Header(default=""),
               db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
@@ -130,3 +140,18 @@ async def save_payouts(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: Asy
     except OrderError as e:
         raise HTTPException(status_code=e.status, detail=e.detail)
     return await accounts.view(db, ctx["business_id"], True)
+
+
+@settings_router.get("/order-updates")
+async def order_updates(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    return await updates.view(db, ctx["business_id"], ctx["role"] in ("owner", "manager"))
+
+
+@settings_router.put("/order-updates")
+async def switch_order_updates(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """{on}. Turning it on submits the messages to Meta from the business's own number, so only an owner or manager can."""
+    _manager(ctx)
+    try:
+        return await updates.switch(db, ctx["business_id"], body.get("on") is True, ctx["user_id"])
+    except OrderError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)

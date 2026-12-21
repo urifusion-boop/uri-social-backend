@@ -22,7 +22,8 @@ REFUNDED, PARTIALLY_REFUNDED = "refunded", "partially_refunded"
 NOT_STARTED, QUEUED, PROCESSING, PARTIALLY_FULFILLED, FULFILLED = (
     "not_started", "queued", "processing", "partially_fulfilled", "fulfilled")
 DELIVERY_FAILED, RETURNED = "delivery_failed", "returned"
-LINE_FULFILMENT = (QUEUED, PROCESSING, FULFILLED, DELIVERY_FAILED)
+PACKED, ON_THE_WAY = "packed", "on_the_way"
+LINE_FULFILMENT = (QUEUED, PROCESSING, PACKED, ON_THE_WAY, FULFILLED, DELIVERY_FAILED)
 
 SOURCES = ("onebox", "dashboard", "api")
 PAYMENT_SOURCES = ("provider", "merchant_recorded")

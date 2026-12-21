@@ -18,9 +18,9 @@ import os
 
 from fastapi import Request
 
-from . import notify, returns, service
+from . import notify, progress, returns, service
 from .indexes import ensure_indexes
-from .models import OrderError
+from .models import OPEN, OrderError
 
 router = APIRouter(prefix="/orders", tags=["Orders"])
 
@@ -120,7 +120,9 @@ async def list_orders(q: str = "", status: str = "", payment_status: str = "", f
     await service.expire_due(db, ctx["business_id"])
     out = await service.list_orders(db, ctx["business_id"], q, status, payment_status, fulfilment_status, source, assignee,
                                     source_ref=source_ref, limit=limit, skip=skip)
-    return {"orders": [_clean({k: v for k, v in o.items() if k != "lines"} | {"line_count": len(o["lines"])}) for o in out["orders"]],
+    asked = await returns.waiting(db, ctx["business_id"], [o["_id"] for o in out["orders"]])
+    return {"orders": [_clean({k: v for k, v in o.items() if k != "lines"} | {
+                "line_count": len(o["lines"]), "way": progress.way(o), "return_asked": o["_id"] in asked}) for o in out["orders"]],
             "total": out["total"]}
 
 
@@ -143,7 +145,9 @@ async def get_order(order_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDat
     refunds = await db["order_refunds"].find({"order_id": order_id}).sort("created_at", 1).to_list(100)
     from app.agents.checkout.payments.fee import uri_fee
     online = sum(p["amount"] for p in payments if p.get("source") == "provider" and p["status"] == "paid")
-    return {**order, "payments": _clean(payments), "refunds": _clean(refunds), "uri_fee": uri_fee(order, online)}
+    raw = await service.get_order(db, ctx["business_id"], order_id)
+    return {**order, "way": progress.way(raw), "stage": progress.stage(raw), "next_step": progress.next_step(raw) if raw["status"] in OPEN else "",
+            "payments": _clean(payments), "refunds": _clean(refunds), "uri_fee": uri_fee(order, online)}
 
 
 @router.patch("/{order_id}")
@@ -219,6 +223,17 @@ async def fulfilment(order_id: str, body: dict = Body(...), ctx: Ctx = Depends(_
         return _clean(await service.update_fulfilment(db, ctx["business_id"], order_id, str(body.get("line_id") or ""),
                                                       str(body.get("status") or ""), ctx["user_id"],
                                                       str(body.get("reference") or ""), str(body.get("note") or "")))
+    except OrderError as e:
+        _fail(e)
+
+
+@router.post("/{order_id}/next-step")
+async def next_step(order_id: str, body: dict = Body(...), ctx: Ctx = Depends(_ctx),
+                    db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """The whole order takes one step, and the customer gets one message about it."""
+    try:
+        return _clean(await service.move_on(db, ctx["business_id"], order_id, str(body.get("status") or ""), ctx["user_id"],
+                                            str(body.get("note") or "")))
     except OrderError as e:
         _fail(e)
 
