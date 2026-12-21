@@ -27,6 +27,11 @@ LINE_FULFILMENT = (QUEUED, PROCESSING, FULFILLED, DELIVERY_FAILED)
 SOURCES = ("onebox", "dashboard", "api")
 PAYMENT_SOURCES = ("provider", "merchant_recorded")
 DEFAULT_PAYMENT_WINDOW_HOURS = 48
+PAYMENT_GRACE_MINUTES = 30          # an order never lapses within this long of asking the customer to pay
+SETTLE_LEASE_SECONDS = 60           # how long one worker has to finish applying a payment before another may
+STALE_LAPSE_HOURS = 24              # an order found lapsed later than this closes quietly: the news is too old to send
+REVIEW = "review"                   # money that arrived but can't count towards the order (wrong currency)
+CURRENCY_MISMATCH = "currency_mismatch"
 MAX_LINES = 20
 
 
