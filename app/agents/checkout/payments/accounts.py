@@ -1,0 +1,77 @@
+"""Where a business's online payments go: its own bank account, set up once in the dashboard."""
+from __future__ import annotations
+
+import re
+from typing import Any, Optional
+
+from app.agents.catalog.models import utcnow
+from app.agents.orders.models import OrderError
+
+from . import fee, squad
+from .base import PaymentError, Provider
+
+PAYOUTS = "checkout_payouts"
+# Squad's published bank codes.
+BANKS = {"044": "Access Bank", "063": "Access Bank (Diamond)", "050": "Ecobank", "070": "Fidelity Bank", "011": "First Bank",
+         "214": "FCMB", "00103": "Globus Bank", "058": "GTBank", "030": "Heritage Bank", "082": "Keystone Bank", "50211": "Kuda",
+         "303": "Lotus Bank", "107": "Optimus Bank", "105": "PremiumTrust Bank", "125": "Rubies MFB", "221": "Stanbic IBTC",
+         "232": "Sterling Bank", "032": "Union Bank", "033": "UBA", "215": "Unity Bank", "566": "VFD MFB", "035": "Wema Bank",
+         "057": "Zenith Bank"}
+
+
+async def provider() -> Optional[Provider]:
+    return await squad.current()
+
+
+async def get(db, business_id: str) -> dict:
+    return await db[PAYOUTS].find_one({"workspace_id": business_id}) or {}
+
+
+async def ready(db, business_id: str) -> Optional[tuple[Provider, dict]]:
+    """The payment company and the business's account, when this business takes online payments."""
+    payout = await get(db, business_id)
+    company = await provider() if payout.get("on") else None
+    return (company, payout) if company else None
+
+
+async def view(db, business_id: str, full: bool) -> dict:
+    p, company = await get(db, business_id), await provider()
+    number = p.get("account_number", "")
+    return {"available": company is not None, "test": bool(company and company.test), "on": bool(p.get("on")),
+            "bank_code": p.get("bank_code", ""), "account_name": p.get("account_name", ""),
+            "account_number": number if full else f"•••• {number[-4:]}" if number else "",
+            "linked": bool(p.get("payee")), "problem": p.get("problem", ""), "can_edit": full,
+            "banks": [{"code": c, "name": n} for c, n in sorted(BANKS.items(), key=lambda b: b[1])],
+            "fee_percent": fee.PERCENT, "fee_most": fee.MOST}
+
+
+async def save(db, business_id: str, body: Any, shop: str, actor: str) -> None:
+    body, old, company = body if isinstance(body, dict) else {}, await get(db, business_id), await provider()
+    if company is None:
+        raise OrderError("Online payments aren't available here yet.", 409)
+    if body.get("on") is not True:
+        await db[PAYOUTS].update_one({"workspace_id": business_id}, {"$set": {"on": False, "updated_at": utcnow(), "updated_by": actor}}, upsert=True)
+        return
+    code, number = str(body.get("bank_code") or ""), re.sub(r"\s", "", str(body.get("account_number") or ""))
+    name = re.sub(r"\s+", " ", str(body.get("account_name") or "")).strip()[:120]
+    if code not in BANKS:
+        raise OrderError("Choose your bank.")
+    if not re.fullmatch(r"[0-9]{10}", number):
+        raise OrderError("Enter the 10-digit account number.")
+    if len(name) < 3:
+        raise OrderError("Enter the name on the account.")
+    account = {"bank_code": code, "account_number": number, "account_name": name}
+    payee, problem = old.get("payee", ""), ""
+    if not payee or any(old.get(k) != v for k, v in account.items()):
+        payee = ""
+        try:
+            payee = await company.add_payee(shop, code, BANKS[code], number, name)
+        except PaymentError as e:
+            print(f"[Checkout] payout account for {business_id} not linked: {e}", flush=True)
+            problem = "Squad hasn't linked this account yet."
+            if not company.test:                  # real money is never taken without somewhere of the business's own to send it
+                raise OrderError("Squad couldn't link this account. Check the details and try again.", 502)
+    change = {**account, "at": utcnow(), "by": actor}
+    await db[PAYOUTS].update_one({"workspace_id": business_id}, {
+        "$set": {**account, "on": True, "payee": payee, "problem": problem, "updated_at": utcnow(), "updated_by": actor},
+        "$push": {"history": {"$each": [change], "$slice": -20}}}, upsert=True)
