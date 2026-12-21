@@ -13,6 +13,7 @@ from app.agents.orders.router import _db_ready
 
 from . import chat_buttons, codes, service
 from .payments import accounts, flow
+from .riders import flow as riders, shop as rider_shop
 
 router = APIRouter(prefix="/checkout", tags=["Checkout"])
 settings_router = APIRouter(prefix="/checkout-settings", tags=["Checkout"])
@@ -32,7 +33,8 @@ def _fail(e: OrderError):
 async def show(token: str, response: Response, x_checkout_key: str = Header(default=""), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
     _private(response)
     try:
-        return await service.view(db, await flow.refresh(db, await orders.get_by_token(db, token)), x_checkout_key)
+        await riders.check(db, await flow.refresh(db, await orders.get_by_token(db, token)))
+        return await service.view(db, await orders.get_by_token(db, token), x_checkout_key)
     except OrderError as e:
         _fail(e)
 
@@ -153,6 +155,17 @@ async def squad_webhook(request: Request, db: AsyncIOMotorDatabase = Depends(_db
     return {"response_code": 200, "response_description": "Success"}
 
 
+@router.post("/webhooks/chowdeck")
+async def chowdeck_webhook(request: Request, db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """Like Squad's: never believed, it only makes us ask Chowdeck about a rider we booked."""
+    raw = await request.body()
+    try:
+        await riders.heard(db, json.loads(raw[:200_000] or b"{}"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Malformed event.")
+    return {"status": "ok"}
+
+
 # ── the business's side ──────────────────────────────────────────────────────
 
 @settings_router.get("/payouts")
@@ -169,6 +182,22 @@ async def save_payouts(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: Asy
     except OrderError as e:
         raise HTTPException(status_code=e.status, detail=e.detail)
     return await accounts.view(db, ctx["business_id"], True)
+
+
+@settings_router.get("/riders")
+async def rider_settings(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    return await rider_shop.view(db, ctx["business_id"], ctx["role"] in ("owner", "manager"))
+
+
+@settings_router.put("/riders")
+async def save_rider_settings(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """{on, address, contact_name, contact_phone}: where riders collect from."""
+    _manager(ctx)
+    try:
+        await rider_shop.save(db, ctx["business_id"], body, ctx["user_id"])
+    except OrderError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
+    return await rider_shop.view(db, ctx["business_id"], True)
 
 
 @settings_router.get("/order-updates")

@@ -20,6 +20,8 @@ async def ensure_indexes(db) -> None:
         (PAYMENTS, [("reference", 1)], {"unique": True, "sparse": True, "name": "payment_ref"}),
         (PAYMENTS, [("applied", 1)], {"sparse": True, "name": "payment_applied"}),
         (PAYMENTS, [("online.next_check_at", 1)], {"sparse": True, "name": "payment_online_next"}),
+        (ORDERS, [("rider.next_check_at", 1)], {"sparse": True, "name": "order_rider_next"}),
+        (ORDERS, [("rider.reference", 1)], {"sparse": True, "name": "order_rider_ref"}),
     ]
     for collection, keys, options in spec:
         try:
