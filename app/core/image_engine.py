@@ -371,29 +371,40 @@ def trim_note(size: Any) -> str:
             f"Keep every word, face, product and logo inside the middle area, clear of those edges.")
 
 
-# A letterbox: plain near-white rows across the top AND bottom of a picture that has a real scene in the
-# middle. Seedream draws one when its references carry white or see-through borders.
-BAND_SHARE = 0.08
+# A letterbox: flat white, black or grey bars on two facing edges, each ending in a straight line right
+# across the picture. The line is what tells it from a design: a product on a plain white background also
+# has plain white edges, but there only the product and the words break the white, not the whole width.
+BAND_SHARE = 0.04
+BAND_LINE = 0.6
+
+
+def _bar(a, colour) -> float | None:
+    """The brightness of a flat neutral bar along the top of `a` that ends in a line across it, else None."""
+    import numpy as np
+    h = a.shape[0]
+    level = float(a[: max(4, int(h * BAND_SHARE))].mean())
+    flat = np.abs(a - level).max(axis=1) < 14            # rows that are all one shade
+    end = h if flat.all() else int(flat.argmin())
+    if end < max(4, int(h * BAND_SHARE)) or end > h * 0.45:
+        return None
+    if float(np.abs(colour[:end] - colour[:end].mean(axis=2, keepdims=True)).mean()) > 6:
+        return None                                       # a coloured strip is the brand's design
+    after = a[min(h - 1, end + 6)]                        # just past the edge's soft pixels
+    return level if float((np.abs(after - level) > 14).mean()) >= BAND_LINE else None
 
 
 def has_bands(picture: bytes) -> bool:
     import numpy as np
     from PIL import Image
-    a = np.asarray(Image.open(io.BytesIO(picture)).convert("L"), dtype=np.float32)
-    h, w = a.shape
-    n = max(4, int(h * BAND_SHARE))
-
-    def plain_white(rows):
-        return float(rows.mean()) > 240 and float(rows.std()) < 6
-
-    def plain_white_cols(cols):
-        return float(cols.mean()) > 240 and float(cols.std()) < 6
-
-    m = max(4, int(w * BAND_SHARE))
-    middle = a[h // 3: 2 * h // 3, w // 3: 2 * w // 3]
-    scene = float(middle.std()) > 12
-    return scene and ((plain_white(a[:n]) and plain_white(a[-n:]))
-                      or (plain_white_cols(a[:, :m]) and plain_white_cols(a[:, -m:])))
+    img = Image.open(io.BytesIO(picture)).convert("RGB")
+    img.thumbnail((720, 720))
+    colour = np.asarray(img, dtype=np.float32)
+    a = colour.mean(axis=2)
+    for grey, rgb in ((a, colour), (a.T, colour.transpose(1, 0, 2))):
+        one, two = _bar(grey, rgb), _bar(grey[::-1], rgb[::-1])
+        if one is not None and two is not None and abs(one - two) < 20:
+            return True
+    return False
 
 
 # Carousels: slide 1's Seedream picture is the look every later slide follows (same person, colours,

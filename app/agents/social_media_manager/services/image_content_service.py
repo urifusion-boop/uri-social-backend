@@ -2653,6 +2653,7 @@ rich tonal range, no pure black or pure white."""
     # small soft plate in white or near-black, whichever it stands out from more. Only then: a logo that
     # is already visible is pasted exactly as before, so the brand's look isn't changed.
     LOGO_MIN_CONTRAST = 1.8
+    LOGO_LOST_SHARE = 0.3           # this much of the logo's main colour melting into the picture is too much
 
     @staticmethod
     def _luminance(rgb) -> float:
@@ -2672,7 +2673,8 @@ rich tonal range, no pure black or pure white."""
     def logo_contrast(base_img: Any, logo_img: Any, x: int, y: int) -> float:
         """How well the logo (RGBA, already sized) stands out from the picture under it at (x, y): the
         contrast ratio between the logo's typical colour and the background's (1 = invisible, 21 = black
-        on white). Colourful logos are judged by their most common colour."""
+        on white). Colourful logos are judged by their most common colour, against the background behind
+        each part of it, so a logo lying half on its own colour counts as badly as the half that is lost."""
         import numpy as np
         logo = np.asarray(logo_img.convert("RGBA"), dtype=np.float32)
         under = np.asarray(base_img.convert("RGB").crop((x, y, x + logo_img.width, y + logo_img.height)),
@@ -2680,11 +2682,20 @@ rich tonal range, no pure black or pure white."""
         if under.shape[:2] != logo.shape[:2]:
             return 21.0
         solid = logo[..., 3] > 128
-        if solid.sum() < 10:
+        # A logo file with its own filled-in background brings its own plate; a second one is a frame.
+        if solid.sum() < 10 or solid.mean() > 0.97:
             return 21.0
         logo_rgb = np.median(logo[..., :3][solid], axis=0)
-        back_rgb = np.median(under[solid], axis=0)
-        return ImageContentService._contrast(tuple(logo_rgb), tuple(back_rgb))
+        main = solid & (np.abs(logo[..., :3] - logo_rgb).max(axis=2) < 40)
+        behind = under[main if main.sum() >= 10 else solid] / 255.0
+
+        def light(c):
+            c = np.where(c <= 0.03928, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+            return c @ np.array([0.2126, 0.7152, 0.0722])
+
+        ours, theirs = float(light(logo_rgb / 255.0)), light(behind)
+        ratios = (np.maximum(ours, theirs) + 0.05) / (np.minimum(ours, theirs) + 0.05)
+        return float(np.quantile(ratios, ImageContentService.LOGO_LOST_SHARE))
 
     @staticmethod
     def logo_plate_if_needed(base_img: Any, logo_img: Any, x: int, y: int) -> Any:
