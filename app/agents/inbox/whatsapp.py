@@ -540,11 +540,15 @@ async def send_text(account: dict, to: str, text: str) -> str:
 
 
 async def send_template(account: dict, to: str, name: str, language: str,
-                        params: Optional[list[str]] = None) -> str:
+                        params: Optional[list[str]] = None, link_end: str = "") -> str:
+    """link_end: what goes at the end of the template's button link, for one that has such a button."""
     template: dict[str, Any] = {"name": name, "language": {"code": language}}
     if params:
         template["components"] = [{"type": "body",
                                    "parameters": [{"type": "text", "text": p} for p in params]}]
+    if link_end:
+        template.setdefault("components", []).append({"type": "button", "sub_type": "url", "index": "0",
+                                                      "parameters": [{"type": "text", "text": link_end}]})
     return await _send(account, {"to": to, "type": "template", "template": template})
 
 

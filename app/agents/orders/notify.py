@@ -12,7 +12,9 @@ from pymongo.errors import DuplicateKeyError
 
 from app.agents.catalog.models import utcnow
 
+from . import updates
 from .models import ORDERS
+from .progress import stage, way
 
 NOTIFICATIONS = "order_notifications"
 
@@ -45,10 +47,19 @@ def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay:
         return f"over:{payload.get('payment_id')}", (f"We received {_money(payload.get('extra', 0), cur)} more than you owed for order {n}. "
                                                      "We'll send the extra back to you.")
     if kind == "fulfilment_updated":
-        status = payload.get("status")
-        text = {"processing": f"Your order {n} is being prepared.", "fulfilled": f"Your order {n} is complete. Thank you!",
+        # Said once for the whole order, when all of it has got that far. A new try after a failed delivery is news again.
+        status, pickup = payload.get("status"), way(order) == "pickup"
+        if status != stage(order):
+            return "", ""
+        had = sum(x["fulfilment_status"] in ("fulfilled", "returned") for x in order["lines"]) if status != "fulfilled" else 0
+        your = f"The rest of your order {n}" if had else f"Your order {n}"
+        rider = f"\n{order['delivery_note']}" if order.get("delivery_note") else ""
+        text = {"processing": f"{your} is being prepared.",
+                "packed": f"{your} is ready. You can come and pick it up." if pickup else f"{your} is packed and will be on its way soon.",
+                "on_the_way": f"{your} is on its way! Please keep your phone close so the rider can reach you.{rider}",
+                "fulfilled": f"Your order {n} is complete. Thank you! If anything isn't right, just tell us here.",
                 "delivery_failed": f"There was a problem delivering order {n}. We'll be in touch to sort it out."}.get(status, "")
-        return f"{payload.get('line_id')}:{status}", text
+        return f"{status}:{order.get('delivery_tries', 0)}:{had}", text
     if kind == "cancelled" and payload.get("requested_by") == "system" and not order["paid_amount"]:
         if not asked_to_pay:
             return "", ""
@@ -62,8 +73,14 @@ def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay:
                                                    f" ({_money(order['due_amount'], cur)} still due).")
     if kind == "refund_status_changed" and payload.get("status") == "completed":
         return f"refund:{payload.get('refund_id')}", f"Your refund of {_money(payload.get('amount', 0), cur)} for order {n} has been sent."
-    if kind == "return_status_changed" and payload.get("status") in ("approved", "rejected", "resolved"):
-        return f"return:{payload.get('return_id')}:{payload.get('status')}", f"Update on your return for order {n}: {payload['status']}."
+    if kind == "return_status_changed":
+        what, note = payload.get("item") or "your item", f"\n{payload['note']}" if payload.get("note") else ""
+        text = {"approved": f"Your return for order {n} is approved ({what}).{note or ' Reply here and we will arrange it with you.'}",
+                "rejected": f"We couldn't accept the return for order {n} ({what}).{note or ' Reply here if you want to talk about it.'}",
+                "received": f"We've received your return for order {n} ({what}). We'll check it and message you.",
+                "resolved": f"Your return for order {n} is complete ({what}). If a refund is due, we'll message you when it's sent.",
+                }.get(payload.get("status"), "")
+        return f"return:{payload.get('return_id')}:{payload.get('status')}", text
     return "", ""
 
 
@@ -102,8 +119,11 @@ async def maybe(db, order_id: str, kind: str, actor: str, payload: dict, transpo
     except DuplicateKeyError:
         return None
     if not conv:
-        return await _finish(db, note, "no_channel")
+        return await _finish(db, note, "sent:email" if await _emailed(db, order, text) else "no_channel")
     try:
+        from app.agents.inbox.send import reply_window_open
+        if conv.get("kind") != "comment" and not reply_window_open(conv):
+            return await _finish(db, note, await _late(db, order, conv, kind, payload, text, note["dedupe"]))
         from app.agents.inbox.accounts import account_for
         from app.agents.inbox.meta_transport import meta_transport
         from app.agents.inbox.agent import AGENT_ACTOR
@@ -114,6 +134,33 @@ async def maybe(db, order_id: str, kind: str, actor: str, payload: dict, transpo
         return await _finish(db, note, "sent" if record.get("delivery") == "accepted" else f"not_sent:{record.get('failure_reason') or record.get('delivery')}")
     except Exception as e:                      # a message that can't go (closed window, bad token) never breaks the order
         return await _finish(db, note, f"not_sent:{str(e)[:120]}")
+
+
+async def _emailed(db, order: dict, text: str) -> bool:
+    try:
+        return await updates.by_email(db, order, text)
+    except Exception as e:
+        print(f"[Orders] email for {order['order_number']} failed: {type(e).__name__}: {e}", flush=True)
+        return False
+
+
+async def _late(db, order: dict, conv: dict, kind: str, payload: dict, text: str, dedupe: str) -> str:
+    """More than 24 hours since the customer wrote: the approved WhatsApp message, else email, else say so."""
+    from app.agents.inbox import labels
+    from app.agents.inbox.accounts import account_for
+    why = await labels.quiet(db, order["business_id"], conv)
+    if labels.blocks(why, True):
+        return f"not_sent:{why['text']}"
+    if conv.get("platform") == "whatsapp":
+        try:
+            amount = _money(payload["amount"], order["currency"]) if payload.get("amount") else ""
+            record = await updates.by_whatsapp(db, order, conv, await account_for(db, conv) or {}, updates.which(kind, order, payload),
+                                               amount, dedupe)
+            if record and record.get("delivery") in ("accepted", "unknown"):      # unknown may have arrived: never say it twice
+                return "sent" if record["delivery"] == "accepted" else "not_sent:unknown"
+        except Exception as e:
+            print(f"[Orders] approved message for {order['order_number']} failed: {type(e).__name__}: {e}", flush=True)
+    return "sent:email" if await _emailed(db, order, text) else "not_sent:window_closed"
 
 
 async def _asked_to_pay(db, order: dict) -> bool:

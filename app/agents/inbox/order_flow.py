@@ -5,16 +5,19 @@ been sent, and every price comes from the catalog, never from the model."""
 from __future__ import annotations
 
 import json
+import re
+from datetime import timedelta
 from typing import Awaitable, Callable, Optional
 
 from app.agents.catalog import ai_tools
 from app.agents.catalog.items import list_variants
-from app.agents.catalog.models import CatalogError
+from app.agents.catalog.models import CatalogError, utcnow
 from app.agents.checkout.links import ASKS, checkout_link
 from app.agents.checkout.payments.flow import chat_details
 from app.agents.orders import service
 from app.agents.orders.indexes import ensure_indexes
-from app.agents.orders.models import AWAITING_CUSTOMER, CONFIRMED, DRAFT, ORDERS, OrderError
+from app.agents.orders.models import AWAITING_CUSTOMER, COMPLETED, CONFIRMED, DRAFT, FULFILLED, IN_PROGRESS, ORDERS, OrderError
+from app.agents.orders.progress import in_words, stage, way
 
 from .business import wants_to_pay
 
@@ -150,6 +153,33 @@ async def _accept(db, workspace_id: str, order: dict) -> list[dict]:
                     + "Do not say it is paid.", event="order_confirmed", link=link, pay=pay)]
 
 
+_ABOUT_ORDER = re.compile(r"\b(order(ed)?|package|parcel|deliver(y|ed|ies)?|rider|dispatch|track(ing)?|arriv\w*|reach(ed)?|ship\w*|pick ?up|"
+                          r"return|refund|exchange|damaged|broken|wrong (item|size|colou?r|one)|waybill|where is (it|my)|not (seen|received|gotten)|"
+                          r"(haven't|never|yet to) (seen|receiv\w+|gotten|get))\b", re.I)
+_BACK = re.compile(r"\b(return|refund|exchange|damaged|broken|wrong (item|size|colou?r|one))\b", re.I)
+RECENT = timedelta(days=30)
+
+
+async def _bought(db, workspace_id: str, conversation_id: str, text: str) -> list[dict]:
+    """The order they already paid for or that is being delivered, when that is what they are asking about."""
+    if not _ABOUT_ORDER.search(text or ""):
+        return []
+    order = await db[ORDERS].find_one(
+        {"business_id": workspace_id, "source": "onebox", "source_ref": conversation_id, "updated_at": {"$gte": utcnow() - RECENT},
+         "$or": [{"status": {"$in": [IN_PROGRESS, COMPLETED]}}, {"status": CONFIRMED, "payment_status": "paid"}]}, sort=[("created_at", -1)])
+    if not order:
+        return []
+    link = checkout_link(order)
+    says = (f"THE CUSTOMER'S ORDER {order['order_number']}: {_text(order)} Where it is now: {in_words(order)}. Say only this about where it is. "
+            "Never guess a time, a day or where the rider is; if they need more than this, say the team will check and reply here. ")
+    if order.get("delivery_note") and order["status"] != COMPLETED:
+        says += f"The shop's note about the delivery, which you may pass on: {order['delivery_note']}. "
+    if _BACK.search(text):
+        says += ("Never approve or promise a return, exchange or refund: the team decides. " + (
+            "They can ask for the return on their order page and see the answer there. " if link and stage(order) == FULFILLED and way(order) != "service" else ""))
+    return [_source(says + ("Their order link is added under your message automatically; never write it yourself." if link else ""), link=link)]
+
+
 async def step(db, workspace_id: str, conv: dict, conversation_id: str, text: str, history: list[dict],
                message_id: str, llm: Llm) -> list[dict]:
     """Sources describing what just happened to the customer's order, for the reply to state faithfully."""
@@ -160,8 +190,9 @@ async def step(db, workspace_id: str, conv: dict, conversation_id: str, text: st
         candidates = [i["name"] for i in await ai_tools.search(db, workspace_id, f"{recent} {text}", 5)]
     except CatalogError:
         candidates = []
+    bought = await _bought(db, workspace_id, conversation_id, text) if not order else []
     if not candidates and not order:
-        return []
+        return bought
     data = await llm(_SYSTEM, json.dumps({
         "message": text, "recent_conversation": [{"from": m["direction"], "text": m["text"]} for m in history[-6:]],
         "CATALOG_ITEMS": candidates, "OPEN_ORDER": _text(order) if order and order["status"] in (AWAITING_CUSTOMER, CONFIRMED) else None,
@@ -190,6 +221,8 @@ async def step(db, workspace_id: str, conv: dict, conversation_id: str, text: st
         pay = await chat_details(db, order) if wants_to_pay(text) else ""
         return [_source(f"ORDER {order['order_number']} is confirmed, payment status: {order['payment_status']}. {PAY_ADDED if pay else ''}"
                         + (" Their order link is added under your message automatically; never write it yourself." if link else ""), link=link, pay=pay)]
+    if bought:
+        return bought
     if intent == "accept":
         return [_source("NO ORDER EXISTS for this conversation yet, so there is nothing to confirm. Never say an order is placed, "
                         "confirmed or being processed; ask the customer exactly what they want to order.")]
