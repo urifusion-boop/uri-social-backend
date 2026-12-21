@@ -342,7 +342,10 @@ def _job_catalog_expire():
         await flow.sweep(db)                      # before closing anything: the money may already be here
         from app.agents.checkout.riders import flow as riders
         await riders.sweep(db)
+        from app.agents.checkout import fees
+        await fees.sweep(db)
         expired = await orders.expire_due(db)
+        events.subscribe(fees.heard_event)
         delivered = await events.dispatch_pending(db)
         if released or expired or delivered["delivered"] or delivered["failed"]:
             print(f"📦 Catalog: released {released} expired reservation(s), {expired} unpaid order(s) expired, events {delivered}")

@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from app.agents.catalog.models import utcnow
-from app.agents.checkout import links
+from app.agents.checkout import fees, links
 from app.agents.checkout.payments import accounts, fee, flow, squad
 from app.agents.checkout.router import settings_router
 from app.agents.inbox import business, order_flow
@@ -71,6 +71,7 @@ def env(checkout_env, monkeypatch):
     async def current():
         return squad.Squad("sandbox_sk_x", httpx.MockTransport(e.squad))
     monkeypatch.setattr(squad, "current", current)
+    monkeypatch.setattr(fees.settings, "URI_FEES_FROM", "2020-01-01")
     monkeypatch.setattr(flow, "LOOK_AGAIN", timedelta(0))
     return e
 
@@ -309,7 +310,7 @@ def test_the_fee_is_on_items_capped_and_given_back(subtotal, discount, delivery,
     total = subtotal - discount + delivery
     order = {"subtotal": subtotal, "discount_total": discount, "total": total, "paid_amount": total, "refunded_amount": refunded, "currency": "NGN"}
     assert fee.uri_fee(order, total) == want
-    assert fee.uri_fee(order, 0) == 0                                    # money the shop collected itself carries none
+    assert fee.uri_fee(order, 0) == 0
 
 
 # ── in the chat ──────────────────────────────────────────────────────────────

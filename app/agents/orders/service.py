@@ -35,6 +35,12 @@ async def _log(db, order: dict, kind: str, actor: str, payload: Optional[dict] =
     await events.emit(db, order["business_id"], f"order.{kind}", {"order_id": order["_id"], **(payload or {})},
                       dedupe_key=dedupe or f"{kind}:{order['_id']}:{uuid.uuid4().hex[:8]}")
     if order["_id"] != "export":
+        from app.agents.checkout import fees
+        if kind in fees.TRIGGERS:
+            try:
+                await fees.sync(db, order["business_id"], order["_id"])
+            except Exception as e:                  # the outbox does it again
+                print(f"[Fees] {order['order_number']} not counted yet: {type(e).__name__}: {e}", flush=True)
         try:
             await notify.maybe(db, order["_id"], kind, actor, payload or {}, _transport)
         except Exception as e:
