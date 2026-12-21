@@ -30,13 +30,13 @@ async def meta_transport(conv: dict, account: dict, text: str) -> str:
     """
     if conv.get("platform") == Platform.WHATSAPP.value:
         from .whatsapp import send_text
-        return await send_text(account, conv.get("external_thread_id") or "", text)
+        return await send_text(account, conv.get("external_thread_id") or "", text, *([conv["_extras"]] if conv.get("_extras") else []))
 
     token = account.get("access_token") or ""
     if not token:
         raise Exception("no access token for this channel account")
 
-    base = _graph_base()
+    base, card = _graph_base(), None
 
     if conv.get("kind") == Kind.COMMENT.value:
         target = conv.get("_reply_to") or ""
@@ -54,9 +54,11 @@ async def meta_transport(conv: dict, account: dict, text: str) -> str:
         if not (page_id and recipient):
             raise Exception("missing page id or recipient for a direct message")
         url = f"{base}/{page_id}/messages"
+        from . import rich
+        card = rich.meta(conv.get("platform") or "", text, conv.get("_extras") or {})
         payload = {
             "recipient": {"id": recipient},
-            "message": {"text": text},
+            "message": card or {"text": text},
             # RESPONSE marks this as a reply inside the 24-hour window, which is the
             # only kind of free-form send we make.
             "messaging_type": "RESPONSE",
@@ -66,6 +68,9 @@ async def meta_transport(conv: dict, account: dict, text: str) -> str:
     try:
         async with httpx.AsyncClient(timeout=TIMEOUT) as client:
             r = await client.post(url, json=payload)
+            if card and 400 <= r.status_code < 500:         # Meta won't take the button: the words go on their own
+                print(f"[Inbox] sent without its button: {r.text[:200]}", flush=True)
+                r = await client.post(url, json={**payload, "message": {"text": text}})
     except (httpx.TimeoutException, httpx.TransportError) as e:
         raise ProviderTimeout(str(e)) from e
 

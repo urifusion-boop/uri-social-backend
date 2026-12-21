@@ -68,6 +68,9 @@ def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay:
     if kind == "cancelled" and payload.get("requested_by") != "customer":
         due = f" Your refund of {_money(order['paid_amount'], cur)} will be handled by the team." if order["paid_amount"] else ""
         return "", f"Order {n} has been cancelled.{due}"
+    if kind == "cancel_declined":
+        return f"{(order.get('cancel_request') or {}).get('at')}", (
+            f"We couldn't cancel order {n}, so it's still going ahead." + (f"\n{payload['note']}" if payload.get("note") else " Reply here if you want to talk about it."))
     if kind == "adjusted" and order["status"] in ("confirmed", "in_progress"):
         return f"rev:{payload.get('revision')}", (f"Order {n} was updated: the new total is {_money(order['total'], cur)}"
                                                    f" ({_money(order['due_amount'], cur)} still due).")

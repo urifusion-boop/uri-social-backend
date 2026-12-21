@@ -654,6 +654,18 @@ async def cancel(db, business_id: str, order_id: str, reason: str, actor: str, r
     return order
 
 
+async def keep(db, business_id: str, order_id: str, note: str, actor: str) -> dict:
+    """The customer asked to cancel and the business is going ahead with it. They are told why."""
+    note = " ".join((note or "").split())[:300]
+    won = await db[ORDERS].find_one_and_update(
+        {"_id": order_id, "business_id": business_id, "status": {"$in": list(OPEN)}, "cancel_request.status": "asked"},
+        {"$set": {"cancel_request.status": "declined", "cancel_request.note": note, "updated_at": utcnow()}}, return_document=ReturnDocument.AFTER)
+    if not won:
+        raise OrderError("Nobody is waiting for an answer on this order.", 409, "not_asked")
+    await _log(db, won, "cancel_declined", actor, {"note": note})
+    return won
+
+
 async def request_refund(db, business_id: str, order_id: str, amount: int, reason: str, actor: str) -> dict:
     """A request only. The order's payment position changes when the provider confirms the refund."""
     order = await get_order(db, business_id, order_id)

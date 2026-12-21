@@ -45,10 +45,10 @@ def _text(order: dict) -> str:
     return f"{lines}{fee}. Total {ai_tools.money(order['total'] / 100, order['currency'])}."
 
 
-def _source(text: str, label: str = "Order", event: str = "", link: str = "", pay: str = "") -> dict:
+def _source(text: str, label: str = "Order", event: str = "", link: str = "", pay: str = "", button: str = "") -> dict:
     return {"id": SOURCE_ID, "label": f"Catalog · {label}", "text": text, "approved": True, "price_or_stock": False,
             **({"event": event} if event else {}), **({"checkout_link": link} if link else {}),
-            **({"pay_details": pay} if pay else {})}
+            **({"pay_details": pay} if pay else {}), **({"link_label": button} if link and button else {})}
 
 
 async def open_order(db, workspace_id: str, conversation_id: str) -> Optional[dict]:
@@ -134,11 +134,14 @@ async def _start(db, workspace_id: str, conv: dict, conversation_id: str, entrie
                     + (("Read this back to the customer. Their checkout link is added under your message automatically, so never write a link "
                         "yourself: say they can finish the order there, or reply yes here to confirm. ") if link else
                        "Read this back to the customer and ask them to reply yes to confirm. ")
-                    + "Do not say it is booked or reserved.", link=link)] + extra
+                    + "Do not say it is booked or reserved.", link=link, button="Check out")] + extra
 
 
 async def _accept(db, workspace_id: str, order: dict) -> list[dict]:
     try:
+        if order.get("code"):
+            from app.agents.checkout.service import code_still_good
+            order = await code_still_good(db, order)
         done = await service.confirm(db, workspace_id, order["_id"], True, ACTOR)
     except OrderError as e:
         return [_source(f"ORDER {order['order_number']} COULD NOT BE CONFIRMED: {e.detail} Nothing is reserved. "
@@ -215,7 +218,7 @@ async def step(db, workspace_id: str, conv: dict, conversation_id: str, text: st
     if order and order["status"] == AWAITING_CUSTOMER:
         link = checkout_link(order) if ASKS.search(text) else ""
         return [_source(f"OPEN ORDER {order['order_number']} awaiting the customer's yes: {_text(order)}"
-                        + (" Their checkout link is added under your message automatically; never write it yourself." if link else ""), link=link)]
+                        + (" Their checkout link is added under your message automatically; never write it yourself." if link else ""), link=link, button="Check out")]
     if order and order["status"] == CONFIRMED:
         link = checkout_link(order) if ASKS.search(text) else ""
         pay = await chat_details(db, order) if wants_to_pay(text) else ""
