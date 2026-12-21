@@ -1,0 +1,367 @@
+"""Checkout: the page a customer opens from the chat to finish an order. No account and no password; the
+order's private link is the only way in.
+
+The page shows and changes an order that already exists, so prices, stock holds, payments and expiry all
+stay in app.agents.orders. Nothing the browser sends is trusted: it can choose quantities, times and
+where to deliver, never a price."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import re
+import secrets
+from datetime import datetime
+from typing import Any, Optional
+
+from bson import ObjectId
+from pymongo import ReturnDocument
+
+from app.agents.catalog import availability
+from app.agents.catalog.items import effective_price, get_item, get_variant
+from app.agents.catalog.models import AWAITING, RESERVATIONS, CatalogError, iso, utcnow
+from app.agents.inbox import business
+from app.agents.orders import service as orders
+from app.agents.orders.models import (
+    CANCELLED, CONFIRMED, EDITABLE, EXPIRED, NOT_STARTED, OPEN, ORDERS, PAID, PAYMENTS, PENDING, QUEUED,
+    OrderError, to_minor,
+)
+
+ACTOR = "customer:checkout"
+MAX_PER_LINE = 50
+TIMED = ("capacity", "schedule")
+NEEDS_ADDRESS = ("physical", "made_to_order")
+_EMAIL = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]{2,}$")
+
+
+class CheckoutError(OrderError):
+    """fields: {name: what to fix}, shown beside each box."""
+
+    def __init__(self, detail: str, status: int = 400, reason: str = "", fields: Optional[dict] = None):
+        super().__init__(detail, status, reason)
+        self.fields = fields or {}
+
+
+# ── who is looking ───────────────────────────────────────────────────────────
+
+def _hash(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def knows_customer(order: dict, key: str) -> bool:
+    """The browser that typed the address sees it again. Anyone else the link was forwarded to doesn't."""
+    saved = order.get("checkout_key") or ""
+    return bool(saved and key) and hmac.compare_digest(saved, _hash(key))
+
+
+def _hide(value: str, keep: int = 4) -> str:
+    return f"•••• {value[-keep:]}" if len(value) > keep else ("••••" if value else "")
+
+
+# ── what the page shows ──────────────────────────────────────────────────────
+
+async def _shop(db, workspace_id: str) -> dict:
+    from app.agents.inbox.agent import _brand_profile
+    profile = await _brand_profile(db, workspace_id) or {}
+    logo = str(profile.get("logo_url") or "")
+    return {"name": str(profile.get("brand_name") or "").strip() or "The shop",
+            "logo": logo if logo.startswith(("https://", "http://")) else ""}
+
+
+async def _line(db, order: dict, line: dict, now: datetime) -> dict:
+    """One line as it stands this minute. `problem` is why it can't be bought yet, empty when it can."""
+    out: dict[str, Any] = {
+        "id": line["id"], "name": line["snapshot"]["name"], "variant": line["snapshot"].get("variant", ""), "quantity": line["quantity"],
+        "unit_amount": line["unit_amount"], "line_total": line["line_total"], "image": "", "item_type": line.get("item_type", ""),
+        "start_at": iso(line["start_at"]) if isinstance(line.get("start_at"), datetime) else line.get("start_at"),
+        "fulfilment_status": line["fulfilment_status"], "max_quantity": MAX_PER_LINE, "problem": "", "was_amount": None}
+    try:
+        item = await get_item(db, order["business_id"], line["catalog_item_id"])
+    except CatalogError:
+        return {**out, "problem": "gone"} if order["status"] in EDITABLE else out
+    out["image"] = next((u for u in item.get("images") or [] if u.startswith(("https://", "http://"))), "")
+    out["timezone"] = (item.get("availability_config") or {}).get("timezone") or "Africa/Lagos"
+    if order["status"] not in EDITABLE:
+        return out
+    if line["needs_quote"]:
+        return {**out, "problem": "needs_quote"}
+    try:
+        variant = await get_variant(db, order["business_id"], item["_id"], line["variant_id"]) if line.get("variant_id") else None
+        have = await availability.check(db, order["business_id"], item["_id"], line.get("variant_id"), line["quantity"], line.get("start_at"), now=now)
+    except CatalogError:
+        return {**out, "problem": "gone"}
+    price = to_minor(effective_price(item, variant)[0])
+    if price is not None and price != line["unit_amount"]:
+        out.update(was_amount=line["unit_amount"], unit_amount=price, line_total=price * line["quantity"])
+    left = have.get("available_quantity")
+    if left is not None:
+        out["max_quantity"] = max(0, min(MAX_PER_LINE, left))
+    if item["availability_type"] in TIMED:
+        out["needs_time"] = True
+        if not line.get("start_at"):
+            out["slots"] = [{"start_at": s["start_at"], "remaining": s["remaining"]} for s in have.get("slots", [])]
+            return {**out, "max_quantity": MAX_PER_LINE, "problem": "pick_time" if out["slots"] else "no_times"}
+        if not have["available"]:
+            other = await availability.check(db, order["business_id"], item["_id"], line.get("variant_id"), line["quantity"], now=now)
+            out["slots"] = [{"start_at": s["start_at"], "remaining": s["remaining"]} for s in other.get("slots", [])]
+            return {**out, "max_quantity": MAX_PER_LINE, "problem": "pick_time" if out["slots"] else "no_times"}
+    if not have["available"]:
+        out["problem"] = ("not_enough" if left else "gone" if have.get("reason") in ("not_for_sale", "unknown_variant") else "sold_out")
+    return out
+
+
+def _needs_address(order: dict) -> bool:
+    return any(line.get("item_type") in NEEDS_ADDRESS for line in order["lines"])
+
+
+def _delivery_fee(order: dict) -> int:
+    """What the shop charges to deliver this order, remembered while the customer looks at pickup."""
+    return order.get("delivery_fee", order["fees_total"])
+
+
+def _delivery_options(order: dict, details: dict) -> list[dict]:
+    if not _needs_address(order):
+        return []
+    info = details.get("delivery") or {}
+    options = [{"method": "delivery", "fee": _delivery_fee(order), "areas": info.get("areas", ""), "fees": info.get("fees", ""),
+                "time": info.get("time", "")}]
+    if info.get("pickup"):
+        options.append({"method": "pickup", "fee": 0, "where": info["pickup"]})
+    return options
+
+
+async def _awaiting_shop(db, order: dict) -> bool:
+    """Something here is only sold once the shop has said yes, so nobody is asked to pay yet."""
+    ids = [line["reservation_id"] for line in order["lines"] if line.get("reservation_id")]
+    return bool(ids) and bool(await db[RESERVATIONS].find_one({"_id": {"$in": ids}, "status": AWAITING}))
+
+
+def _methods(order: dict, details: dict) -> list[dict]:
+    """The shop's own ways to be paid, in this order's currency."""
+    ready = [m for m in (details.get("payments") or {}).get("methods") or []
+             if business.method_ready(m) and (m.get("currency") or order["currency"]) == order["currency"]]
+    return sorted(ready, key=lambda m: not m.get("preferred"))
+
+
+async def _pay(db, order: dict, details: dict) -> Optional[dict]:
+    if order["status"] not in OPEN or order["due_amount"] <= 0 or order["payment_status"] == PAID:
+        return None
+    if await _awaiting_shop(db, order):
+        return {"state": "shop_first", "methods": [], "note": "", "reference": ""}
+    methods = _methods(order, details)
+    note = (details.get("payments") or {}).get("note", "")
+    asked = await db[PAYMENTS].find_one({"order_id": order["_id"], "status": PENDING}, sort=[("created_at", -1)])
+    return {"state": "claimed" if order.get("payment_claimed_at") else "ready" if methods or note else "shop_sends",
+            "methods": methods, "note": note, "reference": order["order_number"] if asked or methods else ""}
+
+
+async def _newer(db, order: dict) -> str:
+    """When Jane replaced this order, the link in the older message leads to the one that counts."""
+    if order["status"] not in (CANCELLED, EXPIRED) or order["source"] != "onebox" or not order.get("source_ref"):
+        return ""
+    row = await db[ORDERS].find_one({"business_id": order["business_id"], "source": "onebox", "source_ref": order["source_ref"],
+                                     "created_at": {"$gt": order["created_at"]}, "status": {"$nin": [CANCELLED, EXPIRED]}},
+                                    sort=[("created_at", -1)])
+    return (row or {}).get("public_token", "")
+
+
+async def view(db, order: dict, key: str = "") -> dict:
+    now, details = utcnow(), await business.load(db, order["business_id"])
+    lines = [await _line(db, order, line, now) for line in order["lines"]]
+    editable = order["status"] in EDITABLE
+    money = orders.compute_totals(lines, order["fees_total"], order["discount_total"], order["tax_total"]) if editable and not any(
+        line["unit_amount"] is None for line in lines) else {k: order[k] for k in ("subtotal", "discount_total", "fees_total", "tax_total", "total")}
+    mine, customer, place = knows_customer(order, key), order["customer"], order["delivery"]
+    show = (lambda v: v) if mine else _hide
+    has_details = bool(order.get("details_at"))
+    return {
+        "shop": await _shop(db, order["business_id"]), "channel": customer.get("channel", ""), "order_number": order["order_number"],
+        "status": order["status"], "payment_status": order["payment_status"], "fulfilment_status": order["fulfilment_status"],
+        "currency": order["currency"], **money, "paid_amount": order["paid_amount"],
+        "due_amount": max(0, money["total"] - order["paid_amount"]), "refunded_amount": order.get("refunded_amount", 0),
+        "lines": lines, "editable": editable, "can_place": editable and not any(line["problem"] for line in lines),
+        "details_editable": _details_open(order), "has_details": has_details, "mine": mine,
+        "customer": {"name": customer.get("name", "") if mine or not has_details else customer.get("name", "").split(" ")[0],
+                     "phone": show(customer.get("phone", "")), "email": customer.get("email", "") if mine else ("••••" if customer.get("email") else "")},
+        "delivery": {"method": place.get("method", ""), "address": place.get("address", "") if mine else ("••••" if place.get("address") else ""),
+                     "landmark": place.get("instructions", "") if mine else ""},
+        "delivery_options": _delivery_options(order, details), "needs_address": _needs_address(order),
+        "returns": (details.get("returns") or {}).get("policy", ""), "pay": await _pay(db, order, details),
+        "payment_due_at": iso(order["payment_due_at"]) if order.get("payment_due_at") else None, "newer": await _newer(db, order),
+    }
+
+
+# ── changing the bag ─────────────────────────────────────────────────────────
+
+async def _save(db, order: dict, changes: dict, allowed: tuple) -> dict:
+    """Only if nobody (Jane, the team, another tab) changed the order since it was read."""
+    won = await db[ORDERS].find_one_and_update(
+        {"_id": order["_id"], "status": {"$in": list(allowed)}, "updated_at": order["updated_at"]},
+        {"$set": {**changes, "updated_at": utcnow()}}, return_document=ReturnDocument.AFTER)
+    if not won:
+        raise CheckoutError("Your order just changed. Here is the latest.", 409, "changed")
+    return won
+
+
+def _totals(order: dict, lines: list[dict], fees: int) -> dict:
+    money = orders.compute_totals(lines, fees, order["discount_total"], order["tax_total"])
+    return {**money, "due_amount": max(0, money["total"] - order["paid_amount"])}
+
+
+async def change_lines(db, token: str, changes: Any) -> dict:
+    """[{id, quantity}] or [{id, start_at}]. Quantity 0 takes the line out."""
+    order = await orders.get_by_token(db, token)
+    if order["status"] not in EDITABLE:
+        raise CheckoutError("This order is already placed, so the items can't be changed here. Ask in the chat.", 409, "placed")
+    wanted = {str(c.get("id")): c for c in changes or [] if isinstance(c, dict)} if isinstance(changes, list) else {}
+    if not wanted or not set(wanted) <= {line["id"] for line in order["lines"]}:
+        raise CheckoutError("That item isn't in your bag.", 404, "unknown_line")
+    lines = []
+    for line in order["lines"]:
+        change = wanted.get(line["id"], {})
+        if "quantity" in change:
+            qty = change["quantity"]
+            if not isinstance(qty, int) or isinstance(qty, bool) or not 0 <= qty <= MAX_PER_LINE:
+                raise CheckoutError(f"Choose between 0 and {MAX_PER_LINE}.")
+            if qty == 0:
+                continue
+            line = {**line, "quantity": qty, "line_total": (line["unit_amount"] or 0) * qty}
+        if change.get("start_at"):
+            slot = await availability.check(db, order["business_id"], line["catalog_item_id"], line.get("variant_id"), line["quantity"],
+                                            change["start_at"])
+            if not slot["available"]:
+                raise CheckoutError("That time was just taken. Pick another one.", 409, "slot_taken")
+            line = {**line, "start_at": slot.get("start_at") or change["start_at"], "end_at": slot.get("end_at")}
+        lines.append(line)
+    if not lines:
+        return await orders.cancel(db, order["business_id"], order["_id"], "Customer emptied the bag", ACTOR, "customer")
+    saved = await _save(db, order, {"lines": lines, **_totals(order, lines, order["fees_total"])}, EDITABLE)
+    await orders._log(db, saved, "updated", ACTOR, {"fields": ["lines"]})
+    return saved
+
+
+# ── who it is for and where it goes ──────────────────────────────────────────
+
+def _details_open(order: dict) -> bool:
+    """Until the shop starts on it, a customer who confirmed in the chat can still say where to deliver."""
+    return order["status"] in EDITABLE or (order["status"] == CONFIRMED and order["fulfilment_status"] in (NOT_STARTED, QUEUED)
+                                           and not order.get("details_at"))
+
+
+def _checked(order: dict, raw: Any, options: list[dict]) -> tuple[dict, dict]:
+    raw = raw if isinstance(raw, dict) else {}
+    get = lambda k, n: re.sub(r"\s+", " ", str(raw.get(k) or "")).strip()[:n]
+    name, phone, email, address, landmark = get("name", 120), get("phone", 30), get("email", 120), get("address", 300), get("landmark", 300)
+    bad: dict[str, str] = {}
+    if len(name) < 2:
+        bad["name"] = "Enter your name"
+    if not 7 <= len(re.sub(r"\D", "", phone)) <= 15 or re.search(r"[^\d+()\-. ]", phone):
+        bad["phone"] = "Enter a full phone number"
+    if email and not _EMAIL.match(email):
+        bad["email"] = "Check this email address"
+    method = ""
+    if options:
+        method = get("method", 20)
+        if method not in {o["method"] for o in options}:
+            bad["method"] = "Choose how to get it"
+        elif method == "delivery" and len(address) < 6:
+            bad["address"] = "Enter the full address"
+    if bad:
+        raise CheckoutError("Check the boxes marked below.", 422, "details", bad)
+    where = {"method": method, "recipient": name, "phone": phone, **({"address": address, "instructions": landmark} if method == "delivery" else {})}
+    return {**order["customer"], "name": name, "phone": phone, "email": email}, {k: v for k, v in where.items() if v}
+
+
+async def save_details(db, token: str, raw: Any, key: str = "") -> tuple[dict, str]:
+    """Returns the order and the key that lets this browser see the details again."""
+    order = await orders.get_by_token(db, token)
+    if not _details_open(order):
+        raise CheckoutError("This order is already placed. Ask in the chat to change the address.", 409, "placed")
+    options = _delivery_options(order, await business.load(db, order["business_id"]))
+    customer, delivery = _checked(order, raw, options)
+    key = key if knows_customer(order, key) else secrets.token_urlsafe(24)
+    changes: dict[str, Any] = {"customer": customer, "delivery": delivery, "details_at": utcnow(), "checkout_key": _hash(key)}
+    if order["status"] in EDITABLE and options:
+        fee = _delivery_fee(order)
+        changes.update(delivery_fee=fee, **_totals(order, order["lines"], 0 if delivery["method"] == "pickup" else fee))
+        changes["fees_total"] = 0 if delivery["method"] == "pickup" else fee
+    saved = await _save(db, order, changes, (*EDITABLE, CONFIRMED))
+    await orders._log(db, saved, "updated", ACTOR, {"fields": ["customer", "delivery"]})
+    return saved, key
+
+
+# ── placing it ───────────────────────────────────────────────────────────────
+
+async def _reprice(db, order: dict) -> dict:
+    """The catalog's price now, saved on the order. A price the shop quoted by hand stays as quoted."""
+    lines, moved = [], False
+    for line in order["lines"]:
+        fresh = await orders._snapshot_line(db, order["business_id"], line, utcnow())
+        if fresh["unit_amount"] is not None and fresh["unit_amount"] != line["unit_amount"]:
+            line, moved = {**line, "unit_amount": fresh["unit_amount"], "line_total": fresh["unit_amount"] * line["quantity"]}, True
+        lines.append(line)
+    return await _save(db, order, {"lines": lines, **_totals(order, lines, order["fees_total"])}, EDITABLE) if moved else order
+
+
+async def place(db, token: str, expected_total: Any) -> dict:
+    """The customer's own yes. They agree to the exact total on their screen, or are shown the new one first."""
+    order = await orders.get_by_token(db, token)
+    if order["status"] in OPEN:
+        return await _ask_to_pay(db, order)           # a second tap, or a page left open
+    if order["status"] not in EDITABLE:
+        raise CheckoutError("This order is closed. Ask in the chat to start a new one.", 409, "closed")
+    if not order.get("details_at"):
+        raise CheckoutError("Add your details first.", 422, "details")
+    if any(line["needs_quote"] for line in order["lines"]):
+        raise CheckoutError("The shop is still working out the price.", 409, "needs_quote")
+    order = await _reprice(db, order)
+    if expected_total != order["total"]:
+        raise CheckoutError("The total changed. Check it before you go on.", 409, "price_changed")
+    done = await orders.confirm(db, order["business_id"], order["_id"], True, ACTOR)
+    if done["status"] == "confirming":
+        raise CheckoutError("Your order is being placed. Give it a moment.", 409, "changed")
+    done = await _ask_to_pay(db, done)
+    await _tell_team(db, done, f"New order {done['order_number']}", "Placed from the checkout page. "
+                     + ("Confirm the payment when it arrives." if (await _pay(db, done, await business.load(db, done["business_id"])) or {}).get("state") == "ready"
+                        else "Send the payment details in the chat." if done["due_amount"] else "Nothing to pay."))
+    return done
+
+
+async def _ask_to_pay(db, order: dict) -> dict:
+    """The page is about to show how to pay: hold the items long enough for that, once."""
+    if order["due_amount"] <= 0 or await _awaiting_shop(db, order) or not _methods(order, await business.load(db, order["business_id"])):
+        return order
+    if not await db[PAYMENTS].find_one({"order_id": order["_id"], "status": PENDING}):
+        await orders.request_payment(db, order["business_id"], order["_id"], None, ACTOR)
+    return await orders.get_order(db, order["business_id"], order["_id"])
+
+
+async def claim_payment(db, token: str) -> dict:
+    """"I've sent it." Tells the shop to look; it never marks anything paid."""
+    order = await orders.get_by_token(db, token)
+    if order["status"] not in OPEN or order["due_amount"] <= 0:
+        raise CheckoutError("There is nothing to pay on this order.", 409, "nothing_due")
+    won = await db[ORDERS].find_one_and_update({"_id": order["_id"], "payment_claimed_at": None}, {"$set": {"payment_claimed_at": utcnow()}},
+                                               return_document=ReturnDocument.AFTER)
+    if not won:
+        return order
+    await orders._log(db, won, "payment_claimed", ACTOR, {"amount": won["due_amount"]})
+    await _tell_team(db, won, f"Payment sent for {won['order_number']}?",
+                     "The customer says they've paid. Check your account, then record the payment on the order.")
+    return won
+
+
+async def _tell_team(db, order: dict, title: str, text: str) -> None:
+    """The chat comes back to the top for the team, and the owner's bell rings. Never breaks the order."""
+    ref = order.get("source_ref") or ""
+    if order.get("source") != "onebox" or not ObjectId.is_valid(ref):
+        return
+    try:
+        from app.agents.inbox.agent import notify_needs_reply
+        from app.agents.inbox.entities import CONVERSATIONS
+        conv = await db[CONVERSATIONS].find_one_and_update(
+            {"_id": ObjectId(ref), "workspace_id": order["business_id"]},
+            {"$set": {"needs_human": True, "handoff_reason": f"{title}. {text}"}}, return_document=ReturnDocument.AFTER)
+        if conv:
+            await notify_needs_reply(db, order["business_id"], conv, title, text, email=False)
+    except Exception as e:
+        print(f"[Checkout] alert for {order['order_number']} failed: {type(e).__name__}: {e}", flush=True)
