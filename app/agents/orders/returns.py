@@ -5,6 +5,8 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
+from pymongo.errors import DuplicateKeyError
+
 from app.agents.catalog import reservations, stock
 from app.agents.catalog.models import utcnow
 
@@ -12,6 +14,7 @@ from . import service
 from .models import FULFILLED, ORDERS, RETURNED, OrderError, positive_int
 
 RETURNS = "order_returns"
+COUNTED = ("requested", "approved", "received", "resolved")
 DISPOSITIONS = ("restock", "damaged", "write_off")
 
 
@@ -35,15 +38,33 @@ async def request_return(db, business_id: str, order_id: str, line_id: str, quan
     if line["fulfilment_status"] not in (FULFILLED, RETURNED):
         raise OrderError("Only something that was delivered can be returned.", 409, "not_fulfilled")
     quantity = positive_int(quantity, "Quantity")
-    taken = sum(r["quantity"] for r in await db[RETURNS].find(
-        {"order_id": order_id, "line_id": line_id, "status": {"$in": ["requested", "approved", "received", "resolved"]}}).to_list(100))
+    before = await db[RETURNS].find({"order_id": order_id, "line_id": line_id}).to_list(100)
+    taken = sum(r["quantity"] for r in before if r["status"] in COUNTED)
     if quantity + taken > line["quantity"]:
         raise OrderError("That's more than was ordered.", 409, "over_return")
-    doc = {"_id": uuid.uuid4().hex, "business_id": business_id, "order_id": order_id, "line_id": line_id, "quantity": quantity,
+    # Named after its place in line, so two taps at the same moment make one return.
+    doc = {"_id": uuid.uuid5(uuid.NAMESPACE_OID, f"{order_id}:{line_id}:{len(before)}").hex, "business_id": business_id, "order_id": order_id, "line_id": line_id, "quantity": quantity,
            "reason": (reason or "").strip()[:300], "status": "requested", "requested_by": actor, "created_at": utcnow()}
-    await db[RETURNS].insert_one(doc)
+    try:
+        await db[RETURNS].insert_one(doc)
+    except DuplicateKeyError:
+        raise OrderError("A return for this item was just asked for.", 409, "already_asked")
     await service._log(db, order, "return_status_changed", actor, {"status": "requested", "return_id": doc["_id"]})
     return doc
+
+
+def item_name(order: dict, ret: dict) -> str:
+    line = next((x for x in order["lines"] if x["id"] == ret["line_id"]), None)
+    if not line:
+        return ""
+    name = " ".join(x for x in (line["snapshot"]["name"], line["snapshot"].get("variant") or "") if x)
+    return f"{ret['quantity']} x {name}" if ret["quantity"] > 1 else name
+
+
+async def waiting(db, business_id: str, order_ids: list[str]) -> set[str]:
+    """Which of these orders have a return nobody has answered yet."""
+    rows = await db[RETURNS].find({"business_id": business_id, "order_id": {"$in": order_ids}, "status": "requested"}).to_list(500)
+    return {r["order_id"] for r in rows}
 
 
 async def _move(db, ret: dict, frm: str, to: str, actor: str, extra: dict) -> dict:
@@ -52,13 +73,14 @@ async def _move(db, ret: dict, frm: str, to: str, actor: str, extra: dict) -> di
     if not won:
         raise OrderError(f"This return is {ret['status']}.", 409)
     order = await service.get_order(db, ret["business_id"], ret["order_id"])
-    await service._log(db, order, "return_status_changed", actor, {"status": to, "return_id": ret["_id"]})
+    await service._log(db, order, "return_status_changed", actor, {
+        "status": to, "return_id": ret["_id"], "item": item_name(order, won), "note": won.get("decision_note", "") if to in ("approved", "rejected") else ""})
     return won
 
 
 async def decide(db, business_id: str, return_id: str, approve: bool, note: str, actor: str) -> dict:
     ret = await get_return(db, business_id, return_id)
-    return await _move(db, ret, "requested", "approved" if approve else "rejected", actor, {"decision_note": (note or "")[:300]})
+    return await _move(db, ret, "requested", "approved" if approve else "rejected", actor, {"decision_note": " ".join((note or "").split())[:300]})
 
 
 async def receive(db, business_id: str, return_id: str, actor: str) -> dict:
