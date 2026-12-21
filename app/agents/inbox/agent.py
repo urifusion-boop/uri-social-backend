@@ -1361,6 +1361,8 @@ async def suggest(db, workspace_id: str, conversation_id: str, llm: Llm = openai
                           language_preference=conv.get("reply_language") or "")
     cls, situation, compiled, draft, brand_voice = (thought["classification"], thought["situation"],
                                                     thought["compiled"], thought["draft"], thought["brand_voice"])
+    from app.agents.checkout.links import add_link
+    draft["text"] = add_link(draft["text"], ctx["sources"])      # after the checks: Jane never types the order's link
 
     record = {
         "workspace_id": workspace_id, "conversation_id": conversation_id,

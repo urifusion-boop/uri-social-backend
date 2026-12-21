@@ -28,7 +28,7 @@ router = APIRouter(prefix="/orders", tags=["Orders"])
 def _db(db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> AsyncIOMotorDatabase:
     return primary(db)
 
-_INTERNAL = {"idem_scope", "number_scope", "idempotency_key"}
+_INTERNAL = {"idem_scope", "number_scope", "idempotency_key", "checkout_key"}
 
 
 def _clean(value: Any) -> Any:
@@ -115,11 +115,11 @@ async def create_order(body: dict = Body(...), idempotency_key: str = Header(def
 
 @router.get("")
 async def list_orders(q: str = "", status: str = "", payment_status: str = "", fulfilment_status: str = "", source: str = "",
-                      assignee: str = "", limit: int = Query(50, le=200), skip: int = 0, ctx: Ctx = Depends(_ctx),
+                      assignee: str = "", source_ref: str = "", limit: int = Query(50, le=200), skip: int = 0, ctx: Ctx = Depends(_ctx),
                       db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
     await service.expire_due(db, ctx["business_id"])
     out = await service.list_orders(db, ctx["business_id"], q, status, payment_status, fulfilment_status, source, assignee,
-                                    limit=limit, skip=skip)
+                                    source_ref=source_ref, limit=limit, skip=skip)
     return {"orders": [_clean({k: v for k, v in o.items() if k != "lines"} | {"line_count": len(o["lines"])}) for o in out["orders"]],
             "total": out["total"]}
 

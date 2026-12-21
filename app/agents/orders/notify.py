@@ -28,6 +28,11 @@ def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay:
     asked_to_pay: whether anyone from the business asked the customer to pay. An order that ran out
     of time without that is the business's miss, not the customer's: they are not told it was cancelled."""
     n, cur = order["order_number"], order["currency"]
+    if kind == "confirmed" and actor == "customer:checkout":
+        from app.agents.checkout.links import checkout_link
+        link = checkout_link(order)
+        return "", (f"Thank you! Your order {n} is in. Total {_money(order['total'], cur)}."
+                    + (f" You can see it any time here:\n{link}" if link else ""))
     if kind == "confirmed" and actor != "jane":
         return "", f"Your order {n} is confirmed. Total {_money(order['total'], cur)}. We'll send payment details shortly."
     if kind == "payment_status_changed":

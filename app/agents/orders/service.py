@@ -266,7 +266,7 @@ async def confirm(db, business_id: str, order_id: str, customer_accepted: Any, a
         lines = order["lines"]
         for line in lines:
             fresh = await _snapshot_line(db, business_id, {**line, "item_id": line["catalog_item_id"]}, now)
-            if fresh["unit_amount"] != line["unit_amount"]:
+            if fresh["unit_amount"] is not None and fresh["unit_amount"] != line["unit_amount"]:     # None: the shop quoted this one by hand
                 raise OrderError("A price changed since this order was prepared. Review and send it again.", 409, "price_changed")
             line["snapshot"] = fresh["snapshot"]
         made = await _reserve_all(db, order, actor)
@@ -694,12 +694,12 @@ async def expire_due(db, business_id: Optional[str] = None, now: Optional[dateti
 # ── reading ──────────────────────────────────────────────────────────────────
 
 async def list_orders(db, business_id: str, q: str = "", status: str = "", payment_status: str = "", fulfilment_status: str = "",
-                      source: str = "", assignee: str = "", customer_phone: str = "", limit: int = 50, skip: int = 0) -> dict:
+                      source: str = "", assignee: str = "", customer_phone: str = "", source_ref: str = "", limit: int = 50, skip: int = 0) -> dict:
     flt: dict[str, Any] = {"business_id": business_id}
     for key, value in (("status", status), ("payment_status", payment_status), ("fulfilment_status", fulfilment_status),
-                       ("source", source), ("assignee", assignee), ("customer.phone", customer_phone)):
+                       ("source", source), ("assignee", assignee), ("customer.phone", customer_phone), ("source_ref", source_ref)):
         if value:
-            flt[key] = {"$in": value.split(",")} if key != "customer.phone" else value
+            flt[key] = {"$in": value.split(",")} if key not in ("customer.phone", "source_ref") else value
     if q:
         import re
         rx = {"$regex": re.escape(q.strip()), "$options": "i"}
