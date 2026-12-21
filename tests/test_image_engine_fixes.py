@@ -1,5 +1,5 @@
 """Seedream review fixes (Dec 2026): TikTok logo check, trimmed edges, Edit Image on GPT, white bands,
-carousel slides following slide 1, slide wording, logo plate, caption dashes. No network, no credit."""
+carousel slides following slide 1, slide wording, the logo, caption dashes. No network, no credit."""
 import base64
 import io
 import os
@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageDraw
 
-from app.core import image_engine as eng
+from app.core import image_engine as eng, seedream
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -166,16 +166,89 @@ def test_slide_prompt_never_says_this_slide_or_doubles_punctuation():
     assert slide_text({"headline": "A", "body": "B"}) == "A B"
 
 
-# 6. Logo plate only when the logo disappears
-def test_logo_plate_only_when_the_logo_blends_in():
-    from app.agents.social_media_manager.services.image_content_service import ImageContentService as S
-    logo = Image.new("RGBA", (80, 40), (0, 0, 0, 0))
-    ImageDraw.Draw(logo).rectangle([5, 5, 75, 35], outline=(233, 30, 99, 255), width=6)
-    pink = Image.new("RGBA", (400, 400), (236, 64, 122, 255))
-    white = Image.new("RGBA", (400, 400), (255, 255, 255, 255))
-    assert S.logo_plate_if_needed(white, logo, 300, 20) is white
-    plated = S.logo_plate_if_needed(pink, logo, 300, 20)
-    assert plated is not pink and plated.getpixel((300 - 2, 20 - 2))[:3] != (236, 64, 122)
+# 6. Nothing is ever drawn behind the logo; the picture suits the logo instead
+def _S():
+    from app.agents.social_media_manager.services.image_content_service import ImageContentService
+    return ImageContentService
+
+
+def _paste(monkeypatch, logo, colour):
+    import requests
+    monkeypatch.setattr(requests, "get", lambda *a, **k: type("R", (), {
+        "content": png(logo), "raise_for_status": lambda self: None})())
+    base = base64.b64encode(png(Image.new("RGB", (1000, 1000), colour))).decode()
+    out, box = _S()._overlay_logo(base, "http://x/logo.png", "top_right", "large", return_geometry=True)
+    return Image.open(io.BytesIO(base64.b64decode(out))).convert("RGB"), box
+
+
+def _far(px, colour):
+    return max(abs(a - b) for a, b in zip(px, colour)) > 25
+
+
+@pytest.mark.parametrize("card", [(0, 0, 0, 0), (255, 255, 255, 255)])          # see-through, or saved on white
+@pytest.mark.parametrize("colour", [(236, 64, 122), (120, 70, 40), (20, 20, 20)])
+def test_no_box_or_patch_behind_the_logo(monkeypatch, card, colour):
+    logo = Image.new("RGBA", (300, 200), card)
+    ImageDraw.Draw(logo).rectangle([40, 40, 260, 160], outline=(200, 20, 100, 255), width=14)
+    img, b = _paste(monkeypatch, logo, colour)
+    cx, cy = b["x"] + b["width"] // 2, b["y"] + b["height"] // 2
+    assert not _far(img.getpixel((cx, cy)), colour), "the hole in the logo shows the picture"
+    for x, y in ((b["x"] - 6, cy), (b["x"] + b["width"] + 6, cy), (cx, b["y"] - 6), (cx, b["y"] + b["height"] + 6)):
+        assert not _far(img.getpixel((x, y)), colour)
+
+
+def test_a_badge_keeps_its_white_letters_and_a_coloured_card_stays():
+    badge = Image.new("RGBA", (300, 200), (255, 255, 255, 255))
+    d = ImageDraw.Draw(badge)
+    d.ellipse([20, 10, 280, 190], fill=(200, 20, 100, 255))
+    d.rectangle([110, 80, 190, 120], fill=(255, 255, 255, 255))
+    out = _S().without_white_card(badge)
+    assert out.getpixel((150, 100)) == (255, 255, 255, 255) and out.getpixel((2, 2))[3] == 0
+    card = Image.new("RGBA", (300, 200), (200, 20, 100, 255))
+    assert _S().without_white_card(card) is card
+    blank = Image.new("RGBA", (300, 200), (255, 255, 255, 255))
+    assert _S().without_white_card(blank) is blank
+
+
+def test_a_small_sign_under_the_logo_counts_as_something_there():
+    img = Image.new("RGB", (1728, 912), (150, 100, 70))
+    assert eng.logo_spot_touched(png(img), ("bottom_right", 0.08)) < 0.05
+    d = ImageDraw.Draw(img)
+    for k in range(6):
+        d.text((1570, 760 + k * 12), "Good design fits", fill=(20, 20, 20))
+    assert eng.logo_spot_touched(png(img), ("bottom_right", 0.08)) > eng.LOGO_TOUCH
+
+
+def _made(monkeypatch, pictures, logo):
+    asked = []
+
+    def fake(prompt, images, size, timeout=0):
+        asked.append(prompt)
+        return {"image": png(pictures[len(asked) - 1]), "cost": 0.02}
+    rows = []
+    monkeypatch.setattr(seedream, "key_now", lambda: "k")
+    monkeypatch.setattr(seedream, "generate_sync", fake)
+    monkeypatch.setattr(eng, "record", rows.append)
+    monkeypatch.setattr(eng, "_logo", lambda url: logo)
+    prompt = "A post" + _S().build_logo_space_note({"logo_url": "x", "logo_position": "top_left", "logo_size": "large"})
+    with eng.job("instagram", logo_url="http://x/logo.png"):
+        made, why = eng._try_seedream({"prompt": prompt, "size": "1024x1024"}, "generate")
+    return made, asked, rows
+
+
+def test_a_logo_that_would_not_show_gets_a_new_picture_not_a_patch(monkeypatch):
+    logo = Image.new("RGBA", (120, 60), (0, 0, 0, 0))
+    ImageDraw.Draw(logo).rounded_rectangle([0, 0, 119, 59], 24, fill=(233, 30, 99, 255))
+    pink, cream = (Image.new("RGB", (1024, 1024), c) for c in ((236, 64, 122), (250, 244, 235)))
+    made, asked, rows = _made(monkeypatch, [pink, cream], logo)
+    assert made is not None and len(asked) == 2 and "logo_faint" not in rows[-1]
+    assert "#E91E63" in asked[0] and "naturally light" in asked[0]
+    assert "Never make up a business" in asked[0]
+    assert "turned down" not in asked[0] and "top left corner: the background there was too close" in asked[1]
+    made, asked, rows = _made(monkeypatch, [pink, pink], logo)
+    assert made is not None and len(asked) == 2 and rows[-1]["logo_faint"]       # kept, never patched
+    made, asked, rows = _made(monkeypatch, [pink], None)                          # logo unreadable: as before
+    assert made is not None and "LOGO COLOUR" not in asked[0]
 
 
 # 9. Captions
@@ -212,16 +285,12 @@ def test_the_brands_own_coloured_strips_are_a_design():
     assert not eng.has_bands(_boxed((190, 30, 80)))
 
 
-def test_a_logo_half_on_its_own_colour_gets_a_plate_and_a_badge_on_white_does_not():
-    from app.agents.social_media_manager.services.image_content_service import ImageContentService as S
+def test_a_logo_half_on_its_own_colour_counts_as_lost():
     logo = Image.new("RGBA", (120, 60), (0, 0, 0, 0))
     ImageDraw.Draw(logo).rounded_rectangle([0, 0, 119, 59], 24, fill=(233, 30, 99, 255))
-    half = Image.new("RGBA", (400, 400), (255, 255, 255, 255))
-    half.paste((236, 64, 122, 255), (200, 0, 400, 400))
-    assert S.logo_plate_if_needed(half, logo, 140, 20) is not half
-    ImageDraw.Draw(logo).rectangle([20, 20, 100, 40], fill=(255, 255, 255, 255))      # white letters in the badge
-    white = Image.new("RGBA", (400, 400), (255, 255, 255, 255))
-    assert S.logo_plate_if_needed(white, logo, 20, 20) is white
+    half = Image.new("RGB", (400, 400), (255, 255, 255))
+    half.paste((236, 64, 122), (200, 0, 400, 400))
+    assert _S().logo_contrast(half, logo, 140, 20) < _S().LOGO_MIN_CONTRAST < _S().logo_contrast(half, logo, 20, 20)
 
 
 @pytest.mark.parametrize("before,after", [
@@ -232,11 +301,3 @@ def test_a_logo_half_on_its_own_colour_gets_a_plate_and_a_badge_on_white_does_no
 def test_ranges_links_and_sign_offs_keep_their_meaning(before, after):
     from app.agents.social_media_manager.services.caption_validator_service import CaptionValidatorService as C
     assert C.without_dashes(before) == after
-
-
-def test_a_logo_with_its_own_background_never_gets_a_frame():
-    from app.agents.social_media_manager.services.image_content_service import ImageContentService as S
-    logo = Image.new("RGBA", (120, 80), (255, 255, 255, 255))
-    ImageDraw.Draw(logo).rectangle([20, 20, 100, 60], outline=(200, 20, 100, 255), width=6)
-    white = Image.new("RGBA", (400, 400), (255, 255, 255, 255))
-    assert S.logo_plate_if_needed(white, logo, 20, 20) is white
