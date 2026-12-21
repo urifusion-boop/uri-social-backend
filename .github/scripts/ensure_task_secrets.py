@@ -56,6 +56,9 @@ REQUIRED = {
     # Signs the provider's payment webhook (POST /orders/webhooks/payments, HMAC-SHA256 over the raw
     # body). Without it the endpoint answers 503; the SSM parameter must EXIST before this line ships.
     "ORDERS_PAYMENT_WEBHOOK_SECRET": f"{SSM_PREFIX}/ORDERS_PAYMENT_WEBHOOK_SECRET",
+    # Onebox delivery (app/agents/delivery): Uri's Chowdeck Relay key. Staging holds the TEST-mode key, so
+    # bookings here send no real rider. Empty = delivery stays off. The parameter exists (created 2026-12-21).
+    "CHOWDECK_API_KEY": f"{SSM_PREFIX}/CHOWDECK_API_KEY",
 }
 
 
