@@ -7,6 +7,7 @@ from typing import Optional, Protocol
 
 CARD, TRANSFER, USSD = "card", "transfer", "ussd"
 METHODS = (CARD, TRANSFER, USSD)
+ANY = "any"              # the payment company's page offers all of them
 
 PAID, FAILED, WAITING, RETURNED = "paid", "failed", "waiting", "returned"
 

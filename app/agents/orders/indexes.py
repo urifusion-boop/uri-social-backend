@@ -22,6 +22,10 @@ async def ensure_indexes(db) -> None:
         (PAYMENTS, [("online.next_check_at", 1)], {"sparse": True, "name": "payment_online_next"}),
         (ORDERS, [("rider.next_check_at", 1)], {"sparse": True, "name": "order_rider_next"}),
         (ORDERS, [("rider.reference", 1)], {"sparse": True, "name": "order_rider_ref"}),
+        ("uri_fees", [("business_id", 1), ("at", -1)], {"name": "fee_recent"}),
+        ("uri_fee_accounts", [("balance", 1)], {"name": "fee_balance"}),
+        ("uri_fee_payments", [("business_id", 1), ("created_at", -1)], {"name": "fee_payins"}),
+        ("uri_fee_payments", [("online.next_check_at", 1)], {"sparse": True, "name": "fee_payins_next"}),
     ]
     for collection, keys, options in spec:
         try:

@@ -15,7 +15,7 @@ import httpx
 from app.agents.catalog.models import utcnow
 from app.core.config import settings
 
-from .base import FAILED, PAID, RETURNED, TRANSFER, WAITING, Ask, Offer, PaymentError, Verdict
+from .base import ANY, FAILED, METHODS, PAID, RETURNED, TRANSFER, WAITING, Ask, Offer, PaymentError, Verdict
 
 TEST_URL = "https://sandbox-api-d.squadco.com"
 KEY_PARAM = "/uri/social-backend/dev/SQUAD_SANDBOX_SECRET_KEY"
@@ -88,7 +88,7 @@ class Squad:
     async def _page(self, ask: Ask) -> Offer:
         data = await self._post("/transaction/initiate", {
             "email": ask.email, "amount": ask.amount, "currency": ask.currency, "initiate_type": "inline",
-            "transaction_ref": ask.reference, "payment_channels": [ask.method], "pass_charge": False,
+            "transaction_ref": ask.reference, "payment_channels": list(METHODS) if ask.method == ANY else [ask.method], "pass_charge": False,
             **({"customer_name": ask.name} if ask.name else {}), **({"callback_url": ask.return_url} if ask.return_url else {}),
             **({"sub_merchant_id": ask.payee} if ask.payee else {})})
         url = str(data.get("checkout_url") or "")

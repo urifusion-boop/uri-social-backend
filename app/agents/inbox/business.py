@@ -138,6 +138,15 @@ async def load(db, workspace_id: str) -> dict:
     return details
 
 
+async def for_customers(db, workspace_id: str) -> dict:
+    """What customers may be told, by Jane or on the order page. The shop's own bank details go while direct payment is off."""
+    from app.agents.checkout import fees
+    details = await load(db, workspace_id)
+    if not await fees.direct_allowed(db, workspace_id):
+        details["payments"].update(methods=[], note="")
+    return details
+
+
 async def save(db, workspace_id: str, raw: dict, actor_id: str = "") -> dict:
     """Saves the sections sent; a section left out keeps what it had."""
     current = await load(db, workspace_id)

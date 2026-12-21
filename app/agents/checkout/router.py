@@ -11,7 +11,7 @@ from app.agents.orders import service as orders, updates
 from app.agents.orders.models import OrderError
 from app.agents.orders.router import _db_ready
 
-from . import chat_buttons, codes, service
+from . import chat_buttons, codes, fees, service
 from .payments import accounts, flow
 from .riders import flow as riders, shop as rider_shop
 
@@ -149,7 +149,9 @@ async def squad_webhook(request: Request, db: AsyncIOMotorDatabase = Depends(_db
     """Unsigned on purpose: the message is never believed, it only makes us ask Squad about a payment we started."""
     raw = await request.body()
     try:
-        await flow.heard(db, json.loads(raw[:100_000] or b"{}"))
+        event = json.loads(raw[:100_000] or b"{}")
+        await flow.heard(db, event)
+        await fees.heard(db, event)
     except ValueError:
         raise HTTPException(status_code=400, detail="Malformed event.")
     return {"response_code": 200, "response_description": "Success"}
@@ -182,6 +184,22 @@ async def save_payouts(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: Asy
     except OrderError as e:
         raise HTTPException(status_code=e.status, detail=e.detail)
     return await accounts.view(db, ctx["business_id"], True)
+
+
+@settings_router.get("/fees")
+async def uri_fees(before: str = "", ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """What the business owes Uri, newest line first. before: the `next` of the page above."""
+    _manager(ctx)
+    return await fees.statement(db, ctx["business_id"], True, before)
+
+
+@settings_router.post("/fees/pay")
+async def pay_uri_fees(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    _manager(ctx)
+    try:
+        return {"url": await fees.pay(db, ctx["business_id"], ctx["user_id"])}
+    except OrderError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
 
 
 @settings_router.get("/riders")

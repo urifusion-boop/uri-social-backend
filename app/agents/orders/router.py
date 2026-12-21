@@ -146,11 +146,10 @@ async def get_order(order_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDat
         _fail(e)
     payments = await db["order_payments"].find({"order_id": order_id}).sort("created_at", 1).to_list(100)
     refunds = await db["order_refunds"].find({"order_id": order_id}).sort("created_at", 1).to_list(100)
-    from app.agents.checkout.payments.fee import uri_fee
-    online = sum(p["amount"] for p in payments if p.get("source") == "provider" and p["status"] == "paid")
+    from app.agents.checkout.fees import on_sale
     raw = await service.get_order(db, ctx["business_id"], order_id)
     return {**order, "way": progress.way(raw), "stage": progress.stage(raw), "next_step": progress.next_step(raw) if raw["status"] in OPEN else "",
-            "payments": _clean(payments), "refunds": _clean(refunds), "uri_fee": uri_fee(order, online), **riders.for_team(raw)}
+            "payments": _clean(payments), "refunds": _clean(refunds), "uri_fee": on_sale(raw), **riders.for_team(raw)}
 
 
 @router.patch("/{order_id}")
