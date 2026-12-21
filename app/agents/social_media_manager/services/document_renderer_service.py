@@ -135,8 +135,11 @@ class DocumentRendererService:
         # stretching, for a photo whose shape doesn't match its box; without it the
         # image is stretched exactly as before.
         if layer.get("fit") == "cover":
-            bg_image = ImageOps.fit(bg_image, (width, height), Image.Resampling.LANCZOS,
-                                    centering=tuple(layer.get("focus", (0.5, 0.5))))
+            focus = tuple(layer.get("focus", (0.5, 0.5)))
+            if layer.get("head_above"):
+                bg_image = DocumentRendererService._cover_with_head(bg_image, width, height, focus, layer["head_above"])
+            else:
+                bg_image = ImageOps.fit(bg_image, (width, height), Image.Resampling.LANCZOS, centering=focus)
         else:
             bg_image = bg_image.resize((width, height), Image.Resampling.LANCZOS)
 
@@ -272,6 +275,55 @@ class DocumentRendererService:
             box.paste(front.convert("RGB"), at)
             return box.convert("RGBA")
         return DocumentRendererService._carry_edges_on(front.convert("RGB"), width, height).convert("RGBA")
+
+    @staticmethod
+    def _main_face(photo: Image.Image):
+        """(top, bottom) of the largest face in the photo as shares of its height, forehead to chin, or None.
+        OpenCV's own small face finder (YuNet, MIT licence, app/assets/models) on this server: the photo is
+        sent nowhere."""
+        try:
+            import cv2
+            import numpy as np
+            from pathlib import Path
+            model = Path(__file__).resolve().parents[3] / "assets" / "models" / "face_detection_yunet_2023mar.onnx"
+            small = photo.convert("RGB")
+            small.thumbnail((640, 640))
+            finder = cv2.FaceDetectorYN.create(str(model), "", small.size, 0.6)
+            faces = finder.detect(np.asarray(small)[:, :, ::-1].copy())[1]
+            if faces is None or not len(faces):
+                return None
+            _, y, _, h = max(faces, key=lambda f: f[2] * f[3])[:4]
+            return max(0.0, float(y) / small.height), min(1.0, float(y + h) / small.height)
+        except Exception as e:
+            print(f"[renderer] face check failed: {type(e).__name__}: {e}", flush=True)
+            return None
+
+    @staticmethod
+    def _cover_with_head(photo: Image.Image, width: int, height: int, focus, chin_above: float) -> Image.Image:
+        """A photo taller than its box, filling it with the person's whole head in (hair included) and the chin
+        above `chin_above` (a share of the box's height, where the words start). A close-up whose head is too
+        big for that is shown a little smaller, its own side edges carried on. With no face found, more of the
+        top is kept than `focus` asks for. A photo already about the box's shape is cropped as before."""
+        shown = photo.width * height / width / photo.height      # share of the photo's height that fits
+        if shown > 0.99:
+            return ImageOps.fit(photo, (width, height), Image.Resampling.LANCZOS, centering=focus)
+        spare = 1 - shown
+        face = DocumentRendererService._main_face(photo)
+        if not face:
+            return ImageOps.fit(photo, (width, height), Image.Resampling.LANCZOS,
+                                centering=(focus[0], min(focus[1], 0.15)))
+        top, chin = face
+        hair = max(0.0, top - 0.5 * (chin - top))                # where the hair starts, about
+        if chin - hair <= chin_above * shown:                    # the head fits: only choose where to cut
+            cut = min(max(focus[1] * spare, chin - chin_above * shown), hair, spare)
+            return ImageOps.fit(photo, (width, height), Image.Resampling.LANCZOS, centering=(focus[0], cut / spare))
+        shown = min(1.0, (chin - hair) / chin_above, shown / 0.65)  # never narrower than 65% of the box
+        cut = min(hair, 1 - shown)
+        part = photo.convert("RGB").crop((0, round(cut * photo.height), photo.width, round((cut + shown) * photo.height)))
+        part = part.resize((min(width, round(part.width * height / part.height)), height), Image.Resampling.LANCZOS)
+        if part.width >= width:
+            return part
+        return DocumentRendererService._carry_edges_on(part, width, height)
 
     @staticmethod
     def _above_the_shoulders(photo: Image.Image, keep_top: float) -> float:

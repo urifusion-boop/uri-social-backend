@@ -3009,7 +3009,7 @@ async def _build_portrait_headline(business_name: str, category: str, descriptio
             scene, content["headline"], content["emphasis"], content["description"],
             content["cta_lead"] if target else None, target, canvas_size=_CANVAS_SIZE, tokens=tokens,
             brand_logo_url=brand_logo_url, brand_name=business_name, headline_font=style["headline_font"],
-            brand_color=main, second_color=second,
+            brand_color=main, second_color=second, logo_size=(brand_context or {}).get("logo_size"),
         )
     except Exception as e:
         print(f"[VSG01] Portrait + Headline build failed: {e}", flush=True)
