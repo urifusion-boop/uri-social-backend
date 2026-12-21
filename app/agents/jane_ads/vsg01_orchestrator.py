@@ -1216,7 +1216,7 @@ async def _logo_colours(url: str, ground: str) -> dict:
     look = await _logo_look(url, ground)
     if look == "tint":
         return {"tint": max(("#FFFFFF", "#17141A"), key=lambda c: contrast_ratio(c, ground))}
-    return {"plate": True} if look == "plate" else {}
+    return {}
 
 
 def _keep_photo_shapes(document: dict) -> None:
@@ -1274,9 +1274,9 @@ async def _image_bytes(url: str) -> bytes:
 
 
 async def _logo_look(url: Optional[str], ground: str) -> str:
-    """How the brand's logo is drawn on a colour so it can be read: "as_is" in its own colours, "tint" in
-    one colour (a line or letter mark that would sink into the ground), or "plate" on a small light
-    plate (a badge with its own detail, which one colour would turn into a blob)."""
+    """How the brand's logo is drawn on a colour so it can be read: "as_is" in its own colours, or "tint"
+    in one colour (a line or letter mark that would sink into the ground). A badge, or a logo on its own
+    coloured card, is always drawn as it is. Nothing is ever put behind it."""
     if not url:
         return "as_is"
     try:
@@ -1284,21 +1284,16 @@ async def _logo_look(url: Optional[str], ground: str) -> str:
         import numpy as np
         from PIL import Image
         from .ad_formats.brand_tokens import contrast_ratio
-        im = Image.open(_io.BytesIO(await _image_bytes(url))).convert("RGBA")
+        from app.agents.social_media_manager.services.document_renderer_service import DocumentRendererService
+        from app.agents.social_media_manager.services.image_content_service import ImageContentService
+        im = ImageContentService.without_white_card(Image.open(_io.BytesIO(await _image_bytes(url))).convert("RGBA"))
         im.thumbnail((200, 200))
         px = np.asarray(im, dtype=float)
         solid = px[..., 3] > 128
-        if not solid.any():
+        if not solid.any() or DocumentRendererService.is_badge(im):
             return "as_is"
-        marks = px[..., :3][solid]
-        if solid.mean() > 0.92:  # an opaque file brings its own background
-            return "plate" if contrast_ratio(ground, "#FFFFFF") > 1.5 else "as_is"
-        typical = "#%02X%02X%02X" % tuple(int(c) for c in np.median(marks, axis=0))
-        if contrast_ratio(typical, ground) >= 3:
-            return "as_is"
-        light = marks @ np.array([0.299, 0.587, 0.114])
-        detail = (np.abs(light - np.median(light)) > 60).mean()
-        return "plate" if detail > 0.15 else "tint"
+        typical = "#%02X%02X%02X" % tuple(int(c) for c in np.median(px[..., :3][solid], axis=0))
+        return "as_is" if contrast_ratio(typical, ground) >= 3 else "tint"
     except Exception as e:
         print(f"[VSG01] logo check failed: {e}", flush=True)
         return "as_is"

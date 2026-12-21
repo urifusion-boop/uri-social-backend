@@ -177,14 +177,46 @@ def test_the_logo_can_always_be_read(marks, ground, look):
         assert asyncio.run(REAL_LOOK("u", ground)) == look
 
 
-def test_a_badge_logo_keeps_its_detail_on_a_plate():
+def test_a_badge_logo_keeps_its_detail_with_nothing_behind_it():
     logo = Image.new("RGBA", (200, 200), (0, 0, 0, 0))
     logo.paste((160, 25, 95, 255), (20, 20, 180, 180))
     logo.paste((255, 255, 255, 255), (50, 50, 120, 150))
     buf = io.BytesIO()
     logo.save(buf, "PNG")
     with patch.object(v, "_image_bytes", new=AsyncMock(return_value=buf.getvalue())):
-        assert asyncio.run(REAL_LOOK("u", "#A31961")) == "plate"
+        assert asyncio.run(REAL_LOOK("u", "#A31961")) == "as_is"
+
+
+def _logo_on(kind):
+    from PIL import ImageDraw
+    logo = Image.new("RGBA", (300, 200), {"see-through": (0, 0, 0, 0), "saved on white": (255, 255, 255, 255),
+                                          "badge on white": (255, 255, 255, 255),
+                                          "coloured card": (200, 20, 100, 255)}[kind])
+    d = ImageDraw.Draw(logo)
+    if kind == "badge on white":
+        d.ellipse([20, 10, 280, 190], fill=(200, 20, 100, 255))
+        d.rectangle([110, 80, 190, 120], fill=(255, 255, 255, 255))
+    elif kind == "coloured card":
+        d.rectangle([110, 80, 190, 120], fill=(255, 255, 255, 255))
+    else:
+        d.rectangle([40, 40, 260, 160], outline=(200, 20, 100, 255), width=14)
+    return logo
+
+
+@pytest.mark.parametrize("extra", [{}, {"tint": "#FFFFFF"}, {"plate": True}])
+@pytest.mark.parametrize("kind", ["see-through", "saved on white", "badge on white", "coloured card"])
+def test_no_white_patch_behind_the_logo_in_any_ad(kind, extra):
+    ground = (40, 60, 120, 255)
+    canvas = Image.new("RGBA", (400, 300), ground)
+    with patch.object(R, "_fetch_image", new=AsyncMock(return_value=_logo_on(kind))):
+        asyncio.run(R._render_asset(canvas, {"url": "u", "x": 50, "y": 50, "width": 300, "height": 200, **extra}))
+    corners = {canvas.getpixel(p) for p in ((52, 52), (347, 52), (52, 247), (347, 247), (30, 150), (370, 150))}
+    if kind == "coloured card":
+        assert (200, 20, 100, 255) in corners and (255, 255, 255, 255) not in corners
+    else:
+        assert corners == {ground}
+    middle = canvas.getpixel((200, 150))
+    assert middle == (ground if kind in ("see-through", "saved on white") else (255, 255, 255, 255))
 
 
 def test_when_it_cannot_fit_the_ad_is_still_made_whole():
