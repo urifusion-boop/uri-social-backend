@@ -36,6 +36,9 @@ def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay:
         if order["payment_status"] == "partially_paid":
             return f"part:{order['paid_amount']}", (f"We've received {_money(order['paid_amount'], cur)} for order {n}. "
                                                     f"The balance of {_money(order['due_amount'], cur)} is still due.")
+    if kind == "payment_overpaid":
+        return f"over:{payload.get('payment_id')}", (f"We received {_money(payload.get('extra', 0), cur)} more than you owed for order {n}. "
+                                                     "We'll send the extra back to you.")
     if kind == "fulfilment_updated":
         status = payload.get("status")
         text = {"processing": f"Your order {n} is being prepared.", "fulfilled": f"Your order {n} is complete. Thank you!",
@@ -71,6 +74,8 @@ async def _channel(db, order: dict) -> tuple[Optional[dict], Optional[dict]]:
 async def maybe(db, order_id: str, kind: str, actor: str, payload: dict, transport=None) -> Optional[dict]:
     order = await db[ORDERS].find_one({"_id": order_id})
     if not order:
+        return None
+    if payload.get("quiet"):
         return None
     asked = True
     if kind == "cancelled" and payload.get("requested_by") == "system" and not order["paid_amount"]:

@@ -77,8 +77,12 @@ async def payment_webhook(request: Request, x_uri_signature: str = Header(defaul
         biz, kind, order_id = str(event["business_id"]), str(event["type"]), str(event["order_id"])
         actor = f"provider:{str(event.get('provider') or 'psp')[:30]}"
         if kind == "payment.succeeded":
+            currency = str(event["currency"])          # money without a currency can't be checked, so it isn't accepted
+            if len(currency.strip()) != 3:
+                raise ValueError("currency")
             order = await service.record_payment(db, biz, order_id, event["amount"], "provider", actor, reference=str(event.get("reference") or ""),
-                                                 transaction_id=str(event.get("transaction_id") or ""), method=str(event.get("method") or ""))
+                                                 transaction_id=str(event.get("transaction_id") or ""), method=str(event.get("method") or ""),
+                                                 currency=currency)
         elif kind == "payment.failed":
             order = await service.mark_payment_failed(db, biz, order_id, str(event.get("reference") or ""), actor)
         elif kind == "refund.completed":

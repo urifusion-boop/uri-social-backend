@@ -17,9 +17,10 @@ from app.agents.catalog.models import CatalogError, utcnow
 
 from . import notify
 from .models import (
-    AUDIT, AWAITING_CUSTOMER, CANCELLED, COMPLETED, CONFIRMED, COUNTERS, DEFAULT_PAYMENT_WINDOW_HOURS, DELIVERY_FAILED, DRAFT, EDITABLE,
+    AUDIT, AWAITING_CUSTOMER, CANCELLED, COMPLETED, CONFIRMED, COUNTERS, CURRENCY_MISMATCH, DEFAULT_PAYMENT_WINDOW_HOURS, DELIVERY_FAILED, DRAFT, EDITABLE,
     EXPIRED, FAILED, FULFILLED, IN_PROGRESS, LINE_FULFILMENT, MAX_LINES, NOT_STARTED, ORDERS, OPEN, PARTIALLY_FULFILLED,
-    PARTIALLY_PAID, PARTIALLY_REFUNDED, PAID, PAYMENT_SOURCES, PAYMENTS, PENDING, PROCESSING, QUEUED, REFUNDED, REFUNDS, SOURCES, UNPAID, OrderError,
+    PARTIALLY_PAID, PARTIALLY_REFUNDED, PAID, PAYMENT_GRACE_MINUTES, PAYMENT_SOURCES, PAYMENTS, PENDING, PROCESSING, QUEUED, REFUNDED, REFUNDS,
+    REVIEW, SETTLE_LEASE_SECONDS, SOURCES, STALE_LAPSE_HOURS, UNPAID, OrderError,
     positive_int, to_minor,
 )
 
@@ -302,6 +303,7 @@ async def request_payment(db, business_id: str, order_id: str, amount: Optional[
     amount = due if amount is None else positive_int(amount, "Amount")
     if amount > due:
         raise OrderError("That's more than the balance due.", 409, "over_balance")
+    await _hold_for_payment(db, order, actor)
     count = await db[PAYMENTS].count_documents({"order_id": order_id}) + 1
     pay = {"_id": uuid.uuid4().hex, "business_id": business_id, "order_id": order_id, "reference": f"{order['order_number']}-P{count}-{_tag(business_id)}",
            "amount": amount, "currency": order["currency"], "status": PENDING, "source": "", "requested_by": actor,
@@ -309,61 +311,155 @@ async def request_payment(db, business_id: str, order_id: str, amount: Optional[
     await db[PAYMENTS].insert_one(pay)
     if order["payment_status"] == UNPAID:
         await db[ORDERS].update_one({"_id": order_id, "payment_status": UNPAID}, {"$set": {"payment_status": PENDING}})
+    await db[ORDERS].update_one({"_id": order_id, "payment_due_at": {"$lt": utcnow() + timedelta(minutes=PAYMENT_GRACE_MINUTES)}},
+                                {"$set": {"payment_due_at": utcnow() + timedelta(minutes=PAYMENT_GRACE_MINUTES)}})
     await _log(db, order, "payment_requested", actor, {"reference": pay["reference"], "amount": amount})
     return pay
 
 
+async def _hold_for_payment(db, order: dict, actor: str) -> None:
+    """Nobody is asked to pay for something that has since been sold: each line's hold is still good, or taken again."""
+    for line in order["lines"]:
+        if not line.get("reservation_id"):
+            continue
+        try:
+            await reservations.ensure_held(db, order["business_id"], line["reservation_id"], actor)
+        except CatalogError as e:
+            if e.reason == "busy":
+                raise OrderError(e.detail, 409, "busy")
+            raise OrderError(f"{line['snapshot']['name']} is no longer available, so payment can't be requested. "
+                             "Change the order or cancel it.", 409, "sold_out")
+
+
 async def record_payment(db, business_id: str, order_id: str, amount: int, source: str, actor: str, reference: str = "",
-                         transaction_id: str = "", method: str = "", note: str = "") -> dict:
-    """Only a provider event or a permitted merchant entry lands here; a chat message or screenshot never does."""
+                         transaction_id: str = "", method: str = "", note: str = "", currency: str = "") -> dict:
+    """Only a provider event or a permitted merchant entry lands here; a chat message or screenshot never does.
+
+    Money a provider says it has taken is always written down, even when it is too much, too late or in the
+    wrong currency: refusing the event would leave the customer out of pocket with nothing on the order."""
     if source not in PAYMENT_SOURCES:
         raise OrderError("Payment must come from the provider or be recorded by the business.", 400, "bad_source")
     amount = positive_int(amount, "Amount")
     order = await get_order(db, business_id, order_id)
-    late = source == "provider" and order["status"] in (CANCELLED, EXPIRED)
-    if order["status"] not in OPEN and not late:
+    verified = source == "provider"
+    if order["status"] not in OPEN and not (verified and order["status"] in (CANCELLED, EXPIRED, COMPLETED)):
         raise OrderError("This order isn't open for payment.", 409, "not_open")
+    reference = (reference or "").strip()[:120]
     key = (transaction_id or "").strip()[:120]
+    if verified and not key:
+        if not reference:
+            raise OrderError("A provider payment needs a transaction id or a reference.", 400, "no_transaction")
+        key = f"ref:{reference}"[:120]           # still countable once
     if key:
         again = await db[PAYMENTS].find_one({"txn_scope": f"{business_id}:{key}"})
         if again:
-            return await get_order(db, business_id, order_id)
+            return await _settle(db, again, actor)
     due = order["total"] - order["paid_amount"]
-    if amount > due and not late:
+    if not verified and amount > due:
         await _log(db, order, "payment_mismatch", actor, {"amount": amount, "due": due, "reference": reference})
         raise OrderError("That payment is more than the balance due and needs a manual review.", 409, "payment_mismatch")
-    pay = await db[PAYMENTS].find_one({"order_id": order_id, "reference": reference, "status": PENDING}) if reference else None
-    fields = {"status": PAID, "source": source, "amount": amount, "method": method[:40], "note": note[:300],
-              "confirmed_by": actor, "confirmed_at": utcnow(), "transaction_id": key,
-              **({"txn_scope": f"{business_id}:{key}"} if key else {})}
+    paid_in = (currency or order["currency"]).strip().upper()
+    foreign = paid_in != order["currency"].upper()
+    now = utcnow()
+    fields = {"status": REVIEW if foreign else PAID, "source": source, "amount": amount, "currency": paid_in, "method": method[:40],
+              "note": note[:300], "confirmed_by": actor, "confirmed_at": now, "transaction_id": key,
+              "applied": False, "settling_at": now, **({"txn_scope": f"{business_id}:{key}"} if key else {})}
+    pay = await _write_payment(db, order, reference, fields)
+    return await _settle(db, pay, actor, mine=True) if pay else await get_order(db, business_id, order_id)
+
+
+async def _write_payment(db, order: dict, reference: str, fields: dict) -> Optional[dict]:
+    """Saves the money against the request it answers, or on its own line when that request was already used.
+    None when this very transaction was saved by someone else a moment ago."""
     try:
-        if pay:
-            await db[PAYMENTS].update_one({"_id": pay["_id"], "status": PENDING}, {"$set": fields})
-        else:
-            await db[PAYMENTS].insert_one({"_id": uuid.uuid4().hex, "business_id": business_id, "order_id": order_id,
-                                           "reference": reference or f"{order['order_number']}-M{uuid.uuid4().hex[:6]}",
-                                           "currency": order["currency"], "created_at": utcnow(), **fields})
+        if reference:
+            # A card that failed and then went through on the same reference is one payment, not a stranger.
+            pay = await db[PAYMENTS].find_one_and_update(
+                {"order_id": order["_id"], "reference": reference, "status": {"$in": [PENDING, FAILED]}},
+                {"$set": fields}, return_document=ReturnDocument.AFTER)
+            if pay:
+                return pay
+            if await db[PAYMENTS].find_one({"reference": reference}):
+                fields = {**fields, "provider_reference": reference}
+                reference = f"{reference}-{uuid.uuid4().hex[:6]}"
+        pay = {"_id": uuid.uuid4().hex, "business_id": order["business_id"], "order_id": order["_id"],
+               "reference": reference or f"{order['order_number']}-M{uuid.uuid4().hex[:6]}", "created_at": utcnow(), **fields}
+        await db[PAYMENTS].insert_one(pay)
+        return pay
     except DuplicateKeyError:
-        return await get_order(db, business_id, order_id)
-    order = await _recompute_payment(db, order, actor)
-    if late:
-        # The customer paid for an order that was already cancelled: keep the record and owe them the money back.
-        await db[ORDERS].update_one({"_id": order_id}, {"$set": {"refund_due": True}})
-        order = await get_order(db, business_id, order_id)
-        await _log(db, order, "payment_after_cancel", actor, {"amount": amount, "status": order["status"]})
-        return order
-    await _log(db, order, "payment_status_changed", actor, {"payment_status": order["payment_status"], "amount": amount,
-                                                           "source": source})
-    return await _commit_if_paid(db, order, actor)
+        if fields.get("txn_scope") and await db[PAYMENTS].find_one({"txn_scope": fields["txn_scope"]}):
+            return None
+        raise
+
+
+async def _settle(db, pay: dict, actor: str, mine: bool = False, now: Optional[datetime] = None) -> dict:
+    """Carries a saved payment through to the order: balance, stock, messages. Safe to call again, so a
+    crash halfway is finished by the provider's retry or by the sweep. One worker at a time."""
+    now = now or utcnow()
+    if not mine:
+        if pay.get("applied") is not False:
+            return await get_order(db, pay["business_id"], pay["order_id"])
+        pay = await db[PAYMENTS].find_one_and_update(
+            {"_id": pay["_id"], "applied": False, "settling_at": {"$lte": now - timedelta(seconds=SETTLE_LEASE_SECONDS)}},
+            {"$set": {"settling_at": now}}, return_document=ReturnDocument.AFTER) or {**pay, "busy": True}
+        if pay.get("busy"):
+            return await get_order(db, pay["business_id"], pay["order_id"])
+    order = await get_order(db, pay["business_id"], pay["order_id"])
+    amount = pay["amount"]
+    if pay["status"] == REVIEW:
+        await db[ORDERS].update_one({"_id": order["_id"]}, {"$addToSet": {"exception_flags": {"line_id": "", "reason": CURRENCY_MISMATCH}}})
+        await _log(db, order, "needs_attention", actor, {"reason": CURRENCY_MISMATCH, "amount": amount, "currency": pay["currency"],
+                                                         "expected": order["currency"], "reference": pay["reference"]})
+    else:
+        before = order.get("overpaid_amount", 0)
+        order = await _recompute_payment(db, order, actor)
+        if order["status"] in (CANCELLED, EXPIRED):
+            # The customer paid for an order that was already closed: keep the record and owe them the money back.
+            await db[ORDERS].update_one({"_id": order["_id"]}, {"$set": {"refund_due": True}})
+            await _log(db, order, "payment_after_cancel", actor, {"amount": amount, "status": order["status"]})
+        else:
+            await _log(db, order, "payment_status_changed", actor, {"payment_status": order["payment_status"], "amount": amount,
+                                                                   "source": pay["source"]})
+            extra = order["overpaid_amount"] - before
+            if extra > 0:
+                await _log(db, order, "payment_overpaid", actor, {"extra": extra, "payment_id": pay["_id"]})
+            await _commit_if_paid(db, order, actor)
+    await db[PAYMENTS].update_one({"_id": pay["_id"]}, {"$set": {"applied": True, "applied_at": utcnow()}})
+    return await get_order(db, order["business_id"], order["_id"])
+
+
+async def settle_unfinished(db, business_id: Optional[str] = None, now: Optional[datetime] = None) -> int:
+    """Payments that were saved but never reached their order, because the app stopped in between."""
+    now = now or utcnow()
+    flt: dict[str, Any] = {"applied": False, "settling_at": {"$lte": now - timedelta(seconds=SETTLE_LEASE_SECONDS)}}
+    if business_id:
+        flt["business_id"] = business_id
+    done = 0
+    for pay in await db[PAYMENTS].find(flt).to_list(200):
+        try:
+            await _settle(db, pay, "system", now=now)
+            done += 1
+        except Exception as e:                   # one bad order never holds up the rest
+            print(f"[Orders] payment {pay['_id']} could not be applied: {type(e).__name__}: {e}", flush=True)
+    return done
 
 
 async def _recompute_payment(db, order: dict, actor: str) -> dict:
+    """The balance always comes from the saved payments, so running it twice changes nothing."""
     paid = sum(p["amount"] for p in await db[PAYMENTS].find({"order_id": order["_id"], "status": PAID}).to_list(500))
-    status = PAID if paid >= order["total"] else PARTIALLY_PAID if paid else order["payment_status"]
-    if status == PAID:
+    refunded = order.get("refunded_amount", 0)
+    kept, total = paid - refunded, order["total"]
+    if refunded and kept < total:
+        status = REFUNDED if kept <= 0 else PARTIALLY_REFUNDED
+    else:
+        status = PAID if paid >= total else PARTIALLY_PAID if paid else order["payment_status"]
+    if paid >= total:
         await db[PAYMENTS].update_many({"order_id": order["_id"], "status": PENDING}, {"$set": {"status": "closed", "closed_at": utcnow()}})
-    await db[ORDERS].update_one({"_id": order["_id"]}, {"$set": {"paid_amount": paid, "due_amount": order["total"] - paid,
-                                                                  "payment_status": status, "updated_at": utcnow()}})
+    over = max(0, kept - total) if order["status"] not in (CANCELLED, EXPIRED) else 0
+    await db[ORDERS].update_one({"_id": order["_id"]}, {"$set": {
+        "paid_amount": paid, "due_amount": max(0, total - paid), "payment_status": status, "overpaid_amount": over,
+        **({"refund_due": True} if over else {"refund_due": False} if order.get("overpaid_amount") and order["status"] not in (CANCELLED, EXPIRED) else {}),
+        "updated_at": utcnow()}})
     return await get_order(db, order["business_id"], order["_id"])
 
 
@@ -398,9 +494,12 @@ async def _commit_if_paid(db, order: dict, actor: str) -> dict:
                 await reservations.commit(db, order["business_id"], line["reservation_id"], actor, order["_id"])
         except CatalogError as e:
             flags.append({"line_id": line["id"], "reason": e.reason or e.detail})
-    if flags:
+    had = order.get("exception_flags") or []
+    flags = [f for f in had if not f.get("line_id")] + flags          # a flag about the payment itself is not a line's to clear
+    if flags != had:
         await db[ORDERS].update_one({"_id": order["_id"]}, {"$set": {"exception_flags": flags}})
-        await _log(db, order, "needs_attention", actor, {"flags": flags})
+        if flags:
+            await _log(db, order, "needs_attention", actor, {"flags": flags})
     return await get_order(db, order["business_id"], order["_id"])
 
 
@@ -431,11 +530,13 @@ async def add_adjustment(db, business_id: str, order_id: str, kind: str, amount:
                 "before": {"total": order["total"], "fees_total": order["fees_total"], "discount_total": order["discount_total"]},
                 "after": {"total": totals["total"], "fees_total": fees, "discount_total": totals["discount_total"]},
                 "customer_acceptance_needed": order["status"] in OPEN and totals["total"] > order["total"]}
-    await db[ORDERS].update_one({"_id": order_id}, {"$set": {**totals, "fees_total": fees, "due_amount": totals["total"] - order["paid_amount"],
+    await db[ORDERS].update_one({"_id": order_id}, {"$set": {**totals, "fees_total": fees, "due_amount": max(0, totals["total"] - order["paid_amount"]),
                                                              "updated_at": utcnow()},
                                                     "$push": {"adjustments": entry, "revisions": revision}})
     order = await get_order(db, business_id, order_id)
     await _log(db, order, "adjusted", actor, {"kind": kind, "amount": amount, "reason": entry["reason"], "revision": revision["number"]})
+    if order.get("overpaid_amount"):
+        order = await _recompute_payment(db, order, actor)          # the new total changes how much extra is owed back
     if order["status"] in OPEN and order["paid_amount"] >= order["total"] and order["payment_status"] not in (PAID, REFUNDED, PARTIALLY_REFUNDED):
         order = await _recompute_payment(db, order, actor)
         order = await _commit_if_paid(db, order, actor)
@@ -491,25 +592,30 @@ async def update_fulfilment(db, business_id: str, order_id: str, line_id: str, s
 
 # ── cancellation and refunds ─────────────────────────────────────────────────
 
+async def _release_lines(db, order: dict, reason: str, actor: str) -> tuple[list, list]:
+    released, kept = [], []
+    for line in order["lines"]:
+        if not line.get("reservation_id"):
+            continue
+        try:
+            await reservations.release(db, order["business_id"], line["reservation_id"], reason or "Order cancelled", actor)
+            released.append(line["id"])
+        except CatalogError:
+            kept.append(line["id"])
+    return released, kept
+
+
 async def cancel(db, business_id: str, order_id: str, reason: str, actor: str, requested_by: str = "merchant") -> dict:
     order = await get_order(db, business_id, order_id)
     if order["status"] in (CANCELLED, EXPIRED):
         return order
     if order["status"] == COMPLETED:
         raise OrderError("A completed order can't be cancelled. Request a refund instead.", 409, "completed")
-    released, kept = [], []
-    for line in order["lines"]:
-        if not line.get("reservation_id"):
-            continue
-        try:
-            await reservations.release(db, business_id, line["reservation_id"], reason or "Order cancelled", actor)
-            released.append(line["id"])
-        except CatalogError:
-            kept.append(line["id"])
-    paid = order["paid_amount"]
+    released, kept = await _release_lines(db, order, reason, actor)
+    paid = (await get_order(db, business_id, order_id))["paid_amount"]
     await db[ORDERS].update_one({"_id": order_id}, {"$set": {
         "status": CANCELLED, "cancelled_at": utcnow(), "cancel_reason": reason[:300], "cancelled_by": actor,
-        "cancel_requested_by": requested_by, "refund_due": paid > 0, "updated_at": utcnow()}})
+        "cancel_requested_by": requested_by, "refund_due": paid > 0, "overpaid_amount": 0, "updated_at": utcnow()}})
     order = await get_order(db, business_id, order_id)
     await _log(db, order, "cancelled", actor, {"reason": reason[:300], "released": released, "fulfilled_kept": kept,
                                                 "refund_due": paid, "requested_by": requested_by}, f"cancelled:{order_id}")
@@ -541,9 +647,14 @@ async def complete_refund(db, business_id: str, order_id: str, refund_id: str, p
         return order
     refunded = order.get("refunded_amount", 0) + won["amount"]
     full = refunded >= order["paid_amount"]
+    closed, kept = order["status"] in (CANCELLED, EXPIRED), order["paid_amount"] - refunded
+    over = 0 if closed else max(0, kept - order["total"])
+    if not closed and not full and kept >= order["total"]:
+        status, owed = PAID, over > 0             # only the extra went back; the order itself is still paid for
+    else:
+        status, owed = REFUNDED if full else PARTIALLY_REFUNDED, not full and closed and order.get("refund_due", False)
     await db[ORDERS].update_one({"_id": order_id}, {"$set": {
-        "refunded_amount": refunded, "payment_status": REFUNDED if full else PARTIALLY_REFUNDED,
-        "refund_due": not full and order.get("refund_due", False), "updated_at": utcnow()}})
+        "refunded_amount": refunded, "payment_status": status, "refund_due": owed, "overpaid_amount": over, "updated_at": utcnow()}})
     order = await get_order(db, business_id, order_id)
     await _log(db, order, "refund_status_changed", actor, {"status": "completed", "amount": won["amount"], "refund_id": refund_id},
                f"refund:{refund_id}")
@@ -551,15 +662,31 @@ async def complete_refund(db, business_id: str, order_id: str, refund_id: str, p
 
 
 async def expire_due(db, business_id: Optional[str] = None, now: Optional[datetime] = None) -> int:
-    """Unpaid orders past their payment window are cancelled and their holds returned."""
+    """Orders nobody paid for within their window are closed and their holds returned, whether or not a
+    payment was asked for. Closing and paying race for the same record, so only one of them wins."""
     now = now or utcnow()
-    flt: dict[str, Any] = {"status": CONFIRMED, "payment_status": {"$in": [UNPAID]}, "payment_due_at": {"$lte": now, "$ne": None}}
+    await settle_unfinished(db, business_id, now)
+    unpaid = {"$in": [UNPAID, PENDING]}
+    flt: dict[str, Any] = {"status": CONFIRMED, "payment_status": unpaid, "payment_due_at": {"$lte": now, "$ne": None}}
     if business_id:
         flt["business_id"] = business_id
-    count = 0
+    count, reason = 0, "Payment window ended"
     for order in await db[ORDERS].find(flt).to_list(200):
-        await cancel(db, order["business_id"], order["_id"], "Payment window ended", "system", "system")
-        await db[ORDERS].update_one({"_id": order["_id"]}, {"$set": {"status": EXPIRED}})
+        if await db[PAYMENTS].find_one({"order_id": order["_id"], "status": PAID}):
+            order = await _recompute_payment(db, order, "system")      # the money is here; only the order hadn't heard
+            await _commit_if_paid(db, order, "system")
+            continue
+        won = await db[ORDERS].find_one_and_update(
+            {"_id": order["_id"], "status": CONFIRMED, "payment_status": unpaid, "payment_due_at": {"$lte": now}},
+            {"$set": {"status": EXPIRED, "cancelled_at": utcnow(), "cancel_reason": reason, "cancelled_by": "system",
+                      "cancel_requested_by": "system", "refund_due": False, "updated_at": utcnow()}},
+            return_document=ReturnDocument.AFTER)
+        if not won:
+            continue
+        released, kept = await _release_lines(db, won, reason, "system")
+        await _log(db, won, "cancelled", "system", {
+            "reason": reason, "released": released, "fulfilled_kept": kept, "refund_due": 0, "requested_by": "system",
+            "quiet": order["payment_due_at"] < now - timedelta(hours=STALE_LAPSE_HOURS)}, f"cancelled:{won['_id']}")
         count += 1
     return count
 

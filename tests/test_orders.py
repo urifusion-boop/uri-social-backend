@@ -224,7 +224,7 @@ def _hook(env, event, secret="s3cret", sign=True):
     import hashlib
     import hmac
     import json
-    raw = json.dumps(event).encode()
+    raw = json.dumps({"currency": "NGN", **event}).encode()
     sig = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest() if sign else "sha256=bad"
     return env.post("/orders/webhooks/payments", content=raw, headers={"x-uri-signature": sig, "content-type": "application/json"})
 
