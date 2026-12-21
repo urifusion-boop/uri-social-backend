@@ -20,6 +20,7 @@ from app.agents.catalog import availability
 from app.agents.catalog.items import effective_price, get_item, get_variant
 from app.agents.catalog.models import AWAITING, RESERVATIONS, CatalogError, iso, utcnow
 from app.agents.inbox import business
+from app.agents.checkout.payments import flow
 from app.agents.orders import service as orders
 from app.agents.orders.models import (
     CANCELLED, CONFIRMED, EDITABLE, EXPIRED, NOT_STARTED, OPEN, ORDERS, PAID, PAYMENTS, PENDING, QUEUED,
@@ -149,8 +150,10 @@ async def _pay(db, order: dict, details: dict) -> Optional[dict]:
         return {"state": "shop_first", "methods": [], "note": "", "reference": ""}
     methods = _methods(order, details)
     note = (details.get("payments") or {}).get("note", "")
+    online = await flow.offered(db, order)
     asked = await db[PAYMENTS].find_one({"order_id": order["_id"], "status": PENDING}, sort=[("created_at", -1)])
-    return {"state": "claimed" if order.get("payment_claimed_at") else "ready" if methods or note else "shop_sends",
+    return {"state": "claimed" if order.get("payment_claimed_at") else "ready" if online or methods or note else "shop_sends",
+            "online": online,
             "methods": methods, "note": note, "reference": order["order_number"] if asked or methods else ""}
 
 
@@ -321,7 +324,7 @@ async def place(db, token: str, expected_total: Any) -> dict:
         raise CheckoutError("Your order is being placed. Give it a moment.", 409, "changed")
     done = await _ask_to_pay(db, done)
     await _tell_team(db, done, f"New order {done['order_number']}", "Placed from the checkout page. "
-                     + ("Confirm the payment when it arrives." if (await _pay(db, done, await business.load(db, done["business_id"])) or {}).get("state") == "ready"
+                     + ("You'll be told when the payment arrives." if done["due_amount"] and await flow.offered(db, done) else "Confirm the payment when it arrives." if (await _pay(db, done, await business.load(db, done["business_id"])) or {}).get("state") == "ready"
                         else "Send the payment details in the chat." if done["due_amount"] else "Nothing to pay."))
     return done
 

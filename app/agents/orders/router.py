@@ -141,7 +141,9 @@ async def get_order(order_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDat
         _fail(e)
     payments = await db["order_payments"].find({"order_id": order_id}).sort("created_at", 1).to_list(100)
     refunds = await db["order_refunds"].find({"order_id": order_id}).sort("created_at", 1).to_list(100)
-    return {**order, "payments": _clean(payments), "refunds": _clean(refunds)}
+    from app.agents.checkout.payments.fee import uri_fee
+    online = sum(p["amount"] for p in payments if p.get("source") == "provider" and p["status"] == "paid")
+    return {**order, "payments": _clean(payments), "refunds": _clean(refunds), "uri_fee": uri_fee(order, online)}
 
 
 @router.patch("/{order_id}")

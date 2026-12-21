@@ -11,13 +11,18 @@ from app.agents.catalog import ai_tools
 from app.agents.catalog.items import list_variants
 from app.agents.catalog.models import CatalogError
 from app.agents.checkout.links import ASKS, checkout_link
+from app.agents.checkout.payments.flow import chat_details
 from app.agents.orders import service
 from app.agents.orders.indexes import ensure_indexes
 from app.agents.orders.models import AWAITING_CUSTOMER, CONFIRMED, DRAFT, ORDERS, OrderError
 
+from .business import wants_to_pay
+
 Llm = Callable[[str, str], Awaitable[dict]]
 SOURCE_ID = "catalog:order"
 ACTOR = "jane"
+PAY_ADDED = ("The account number, bank and exact amount for this order are added under your message automatically, so say they can pay "
+             "with the details below. Never write an account number, bank or amount to transfer yourself, and don't give any other account. ")
 
 _SYSTEM = """You read the customer's latest message in a sales chat and say whether they want to place an order.
 Reply with JSON: {"intent": "none"|"order"|"accept"|"decline", "items": [{"name": str, "quantity": int, "option": str}]}
@@ -37,9 +42,10 @@ def _text(order: dict) -> str:
     return f"{lines}{fee}. Total {ai_tools.money(order['total'] / 100, order['currency'])}."
 
 
-def _source(text: str, label: str = "Order", event: str = "", link: str = "") -> dict:
+def _source(text: str, label: str = "Order", event: str = "", link: str = "", pay: str = "") -> dict:
     return {"id": SOURCE_ID, "label": f"Catalog · {label}", "text": text, "approved": True, "price_or_stock": False,
-            **({"event": event} if event else {}), **({"checkout_link": link} if link else {})}
+            **({"event": event} if event else {}), **({"checkout_link": link} if link else {}),
+            **({"pay_details": pay} if pay else {})}
 
 
 async def open_order(db, workspace_id: str, conversation_id: str) -> Optional[dict]:
@@ -134,14 +140,14 @@ async def _accept(db, workspace_id: str, order: dict) -> list[dict]:
     except OrderError as e:
         return [_source(f"ORDER {order['order_number']} COULD NOT BE CONFIRMED: {e.detail} Nothing is reserved. "
                         "Apologise, offer alternatives, and say the team will follow up. Do not say it is booked.")]
-    link = checkout_link(done)
+    link, pay = checkout_link(done), await chat_details(db, done)
     return [_source(f"ORDER {done['order_number']} CONFIRMED and the items are held for the customer: {_text(done)} "
                     "Payment has NOT been received yet. Thank them, say the order is confirmed, then give the next step: "
-                    "if a link source is where customers sign up or pay for this, share it; either way say the team "
-                    "will send the payment details here. "
+                    + (PAY_ADDED if pay else "if a link source is where customers sign up or pay for this, share it; either way say the team "
+                       "will send the payment details here. ")
                     + ("Their order link is added under your message automatically, so never write it yourself: say that is where they "
                        "add their name and delivery address. " if link else "")
-                    + "Do not say it is paid.", event="order_confirmed", link=link)]
+                    + "Do not say it is paid.", event="order_confirmed", link=link, pay=pay)]
 
 
 async def step(db, workspace_id: str, conv: dict, conversation_id: str, text: str, history: list[dict],
@@ -181,8 +187,9 @@ async def step(db, workspace_id: str, conv: dict, conversation_id: str, text: st
                         + (" Their checkout link is added under your message automatically; never write it yourself." if link else ""), link=link)]
     if order and order["status"] == CONFIRMED:
         link = checkout_link(order) if ASKS.search(text) else ""
-        return [_source(f"ORDER {order['order_number']} is confirmed, payment status: {order['payment_status']}."
-                        + (" Their order link is added under your message automatically; never write it yourself." if link else ""), link=link)]
+        pay = await chat_details(db, order) if wants_to_pay(text) else ""
+        return [_source(f"ORDER {order['order_number']} is confirmed, payment status: {order['payment_status']}. {PAY_ADDED if pay else ''}"
+                        + (" Their order link is added under your message automatically; never write it yourself." if link else ""), link=link, pay=pay)]
     if intent == "accept":
         return [_source("NO ORDER EXISTS for this conversation yet, so there is nothing to confirm. Never say an order is placed, "
                         "confirmed or being processed; ask the customer exactly what they want to order.")]

@@ -95,7 +95,7 @@ def _clean_payments(raw: Any) -> dict:
 
 
 # What a section needs before it counts as set up. A note alone ("We only take cash on delivery") counts.
-_NEEDS = {"payments": lambda s: any(method_ready(m) for m in s.get("methods") or []) or bool(s.get("note")),
+_NEEDS = {"payments": lambda s: any(method_ready(m) for m in s.get("methods") or []) or bool(s.get("note") or s.get("online")),
           "delivery": lambda s: bool(s.get("areas") or s.get("fees") or s.get("pickup")),
           "orders": lambda s: any(s.values()),
           "returns": lambda s: bool(s.get("policy")),
@@ -131,7 +131,11 @@ def _clean(section: str, raw: Any) -> dict:
 
 async def load(db, workspace_id: str) -> dict:
     doc = await db[DETAILS].find_one({"workspace_id": workspace_id}) or {}
-    return {section: _clean(section, doc.get(section)) for section in FIELDS}
+    details = {section: _clean(section, doc.get(section)) for section in FIELDS}
+    from app.agents.checkout.payments import accounts
+    if await accounts.ready(db, workspace_id):
+        details["payments"]["online"] = True
+    return details
 
 
 async def save(db, workspace_id: str, raw: dict, actor_id: str = "") -> dict:
@@ -163,6 +167,9 @@ def sources(details: dict, business: str = "") -> list[dict]:
         lines = [f"- {describe_method(m)}" + (" (preferred)" if m.get("preferred") and len(ready) > 1 else "")
                  for m in ready]
         text = f"How to pay {who}:"
+        if p.get("online"):
+            text += ("\n- Online by card, bank transfer or USSD, once they have an order: the link and account number are added to the chat "
+                     "automatically. Without an order yet, ask what they want to buy; never make up an account number or link.")
         if lines:
             text += "\n" + "\n".join(lines)
         if p.get("note"):
