@@ -54,6 +54,9 @@ def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay:
         had = sum(x["fulfilment_status"] in ("fulfilled", "returned") for x in order["lines"]) if status != "fulfilled" else 0
         your = f"The rest of your order {n}" if had else f"Your order {n}"
         rider = f"\n{order['delivery_note']}" if order.get("delivery_note") else ""
+        if status == "on_the_way":
+            from app.agents.checkout.riders.flow import code_line
+            rider += f"\n{code}" if (code := code_line(order)) else ""
         text = {"processing": f"{your} is being prepared.",
                 "packed": f"{your} is ready. You can come and pick it up." if pickup else f"{your} is packed and will be on its way soon.",
                 "on_the_way": f"{your} is on its way! Please keep your phone close so the rider can reach you.{rider}",
