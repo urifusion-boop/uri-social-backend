@@ -2775,10 +2775,9 @@ rich tonal range, no pure black or pure white."""
             'visible through floor-to-ceiling windows, warm afternoon side-light'
         )
     
-    # A logo the same colour as the picture behind it disappears (a pink logo on a pink background: seen on
-    # staging, Dec 2026). When the logo's own colours barely stand out from what is under it, it gets a
-    # small soft plate in white or near-black, whichever it stands out from more. Only then: a logo that
-    # is already visible is pasted exactly as before, so the brand's look isn't changed.
+    # A logo the same colour as the picture behind it disappears (a pink logo on a pink background). The
+    # picture is what changes: image_engine tells Seedream the logo's colour and has it draw the picture
+    # again when the logo wouldn't show. Nothing (no box, plate, patch or glow) is ever drawn behind the logo.
     LOGO_MIN_CONTRAST = 1.8
     LOGO_LOST_SHARE = 0.3           # this much of the logo's main colour melting into the picture is too much
 
@@ -2809,7 +2808,7 @@ rich tonal range, no pure black or pure white."""
         if under.shape[:2] != logo.shape[:2]:
             return 21.0
         solid = logo[..., 3] > 128
-        # A logo file with its own filled-in background brings its own plate; a second one is a frame.
+        # A logo on its own coloured card shows on anything.
         if solid.sum() < 10 or solid.mean() > 0.97:
             return 21.0
         logo_rgb = np.median(logo[..., :3][solid], axis=0)
@@ -2825,27 +2824,56 @@ rich tonal range, no pure black or pure white."""
         return float(np.quantile(ratios, ImageContentService.LOGO_LOST_SHARE))
 
     @staticmethod
-    def logo_plate_if_needed(base_img: Any, logo_img: Any, x: int, y: int) -> Any:
-        """base_img with a soft plate drawn behind where the logo will go, if the logo wouldn't stand
-        out; otherwise base_img unchanged. Returns the (RGBA) image to paste the logo onto."""
+    def without_white_card(logo_img: Any) -> Any:
+        """The logo without the white card it was saved on (a JPG, or a PNG with no see-through part), so it
+        never lands on a post as a white box. Only plain white all round the edge is taken off: a logo on a
+        coloured card is the brand's design, and so is white inside a solid badge. Anything else, or a logo
+        that would be left with nothing, comes back unchanged."""
         try:
+            import cv2
             import numpy as np
-            from PIL import Image, ImageDraw
-            if ImageContentService.logo_contrast(base_img, logo_img, x, y) >= ImageContentService.LOGO_MIN_CONTRAST:
-                return base_img
-            logo = np.asarray(logo_img.convert("RGBA"), dtype=np.float32)
-            logo_rgb = tuple(np.median(logo[..., :3][logo[..., 3] > 128], axis=0))
-            white, dark = (255, 255, 255), (17, 17, 17)
-            plate = white if ImageContentService._contrast(logo_rgb, white) >= ImageContentService._contrast(logo_rgb, dark) else dark
-            pad = max(6, int(min(logo_img.width, logo_img.height) * 0.18))
-            box = (x - pad, y - pad, x + logo_img.width + pad, y + logo_img.height + pad)
-            layer = Image.new("RGBA", base_img.size, (0, 0, 0, 0))
-            ImageDraw.Draw(layer).rounded_rectangle(box, radius=pad, fill=plate + (225,))
-            print(f"🎨 Logo blends into its background: soft {'white' if plate == white else 'dark'} plate added")
-            return Image.alpha_composite(base_img.convert("RGBA"), layer)
+            from PIL import Image
+            a = np.array(logo_img.convert("RGBA"))
+            if min(a.shape[:2]) < 8 or (a[..., 3] < 250).mean() > 0.01:
+                return logo_img
+            rgb = a[..., :3].astype(np.float32)
+            low = rgb.min(axis=2)
+            edge = np.concatenate([low[0], low[-1], low[:, 0], low[:, -1]])
+            if (edge >= 244).mean() < 0.98:
+                return logo_img
+            ink = (low < 225).astype(np.uint8)
+            if ink.mean() < 0.005:
+                return logo_img
+            # How see-through each pixel is, and its colour with the white taken back out (soft edges).
+            alpha = np.clip((250.0 - low) / 110.0, 0, 1)
+            colour = np.where(alpha[..., None] > 0.02,
+                              (rgb - 255.0 * (1 - alpha[..., None])) / np.maximum(alpha[..., None], 0.02), rgb)
+            # White inside a solid badge stays: the mark's outline, filled in, is mostly ink already.
+            for outline in cv2.findContours(ink, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]:
+                x, y, w, h = cv2.boundingRect(outline)
+                if w * h < 0.25 * ink.size:
+                    continue
+                inside = np.zeros_like(ink)
+                cv2.drawContours(inside, [outline], -1, 1, cv2.FILLED)
+                if ink[inside > 0].mean() > 0.6:
+                    alpha = np.where(inside > 0, 1.0, alpha)
+                    colour = np.where(inside[..., None] > 0, rgb, colour)
+            out = np.dstack([np.clip(colour, 0, 255), alpha * 255]).round().astype(np.uint8)
+            return Image.fromarray(out, "RGBA")
         except Exception as e:
-            print(f"⚠️ Logo contrast check failed ({e}); logo pasted as is")
-            return base_img
+            print(f"⚠️ Logo background check failed ({e}); logo used as is")
+            return logo_img
+
+    @staticmethod
+    def open_logo(data: bytes) -> Any:
+        """The logo file as it goes on a picture: see-through, no white card, no empty margin round it.
+        Reads only the alpha channel's bounding box, so colour values hiding under fully transparent pixels
+        don't count as content."""
+        import io
+        from PIL import Image
+        logo = ImageContentService.without_white_card(Image.open(io.BytesIO(data)).convert("RGBA"))
+        box = logo.getchannel("A").getbbox()
+        return logo.crop(box) if box and box != (0, 0, logo.width, logo.height) else logo
 
     @staticmethod
     async def composite_logo_at_position(
@@ -2873,10 +2901,9 @@ rich tonal range, no pure black or pure white."""
             logo_resp.raise_for_status()
 
         base_img = Image.open(io.BytesIO(bg_resp.content)).convert("RGBA")
-        logo_img = Image.open(io.BytesIO(logo_resp.content)).convert("RGBA")
+        logo_img = ImageContentService.open_logo(logo_resp.content)
         logo_img = logo_img.resize((max(1, int(width)), max(1, int(height))), Image.LANCZOS)
 
-        base_img = ImageContentService.logo_plate_if_needed(base_img, logo_img, int(x), int(y))
         base_img.paste(logo_img, (int(x), int(y)), logo_img)
 
         buf = io.BytesIO()
@@ -3017,8 +3044,6 @@ rich tonal range, no pure black or pure white."""
             # Download logo
             resp = _req.get(logo_url, timeout=10)
             resp.raise_for_status()
-            logo_img = Image.open(io.BytesIO(resp.content)).convert("RGBA")
-
             # Crop out any transparent padding baked into the logo file itself
             # before sizing it — a logo exported with extra breathing room
             # around the actual mark (common from Canva/Figma-style exports)
@@ -3028,9 +3053,8 @@ rich tonal range, no pure black or pure white."""
             # channel's bounding box (not all RGBA bands) avoids being thrown
             # off by non-zero RGB values hiding under fully transparent
             # pixels, which a plain getbbox() on the whole image would catch.
-            content_bbox = logo_img.split()[-1].getbbox()
-            if content_bbox and content_bbox != (0, 0, logo_img.width, logo_img.height):
-                logo_img = logo_img.crop(content_bbox)
+            # A white card the logo was saved on goes too (see without_white_card).
+            logo_img = ImageContentService.open_logo(resp.content)
 
             # Resize logo based on user preference or keep default at 8%
             # User can set logo_size: "small" (8%), "medium" (12%), "large" (16%)
@@ -3049,7 +3073,6 @@ rich tonal range, no pure black or pure white."""
             # Paste logo directly on image (no shadow, no badge background)
             logo_x = bx + badge_pad_inner
             logo_y = by + badge_pad_inner
-            base_img = ImageContentService.logo_plate_if_needed(base_img, logo_img, logo_x, logo_y)
             base_img.paste(logo_img, (logo_x, logo_y), logo_img)
 
             buf = io.BytesIO()
