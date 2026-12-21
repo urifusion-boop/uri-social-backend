@@ -184,3 +184,59 @@ def test_captions_lose_their_dashes():
     assert C.without_dashes("a conversation—or cost you a sale") == "a conversation, or cost you a sale"
     assert C.without_dashes("Mon–Fri 9–5, ₦5,000 – ₦8,000") == "Mon to Fri 9 to 5, ₦5,000 to ₦8,000"
     assert C.without_dashes("a 2-day follow-up") == "a 2-day follow-up"
+
+
+# Second check (21 Dec 2026): harder cases for the bands, the logo and the captions
+def _boxed(colour, side=False):
+    noise = Image.effect_noise((540, 540), 90).convert("RGB")
+    img = Image.new("RGB", (900, 540) if side else (540, 900), colour)
+    img.paste(noise, (180, 0) if side else (0, 180))
+    return png(img)
+
+
+@pytest.mark.parametrize("colour", [(255, 255, 255), (0, 0, 0), (225, 225, 225)])
+def test_bars_of_any_neutral_shade_are_caught(colour):
+    assert eng.has_bands(_boxed(colour)) and eng.has_bands(_boxed(colour, side=True))
+
+
+@pytest.mark.parametrize("background", [(255, 255, 255), (248, 246, 243)])
+def test_a_product_on_a_plain_white_background_is_a_design(background):
+    img = Image.new("RGB", (1080, 1350), background)
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([300, 430, 780, 980], 40, fill=(190, 40, 80))
+    d.rectangle([80, 1100, 600, 1160], fill=(20, 20, 20))
+    assert not eng.has_bands(png(img))
+
+
+def test_the_brands_own_coloured_strips_are_a_design():
+    assert not eng.has_bands(_boxed((190, 30, 80)))
+
+
+def test_a_logo_half_on_its_own_colour_gets_a_plate_and_a_badge_on_white_does_not():
+    from app.agents.social_media_manager.services.image_content_service import ImageContentService as S
+    logo = Image.new("RGBA", (120, 60), (0, 0, 0, 0))
+    ImageDraw.Draw(logo).rounded_rectangle([0, 0, 119, 59], 24, fill=(233, 30, 99, 255))
+    half = Image.new("RGBA", (400, 400), (255, 255, 255, 255))
+    half.paste((236, 64, 122, 255), (200, 0, 400, 400))
+    assert S.logo_plate_if_needed(half, logo, 140, 20) is not half
+    ImageDraw.Draw(logo).rectangle([20, 20, 100, 40], fill=(255, 255, 255, 255))      # white letters in the badge
+    white = Image.new("RGBA", (400, 400), (255, 255, 255, 255))
+    assert S.logo_plate_if_needed(white, logo, 20, 20) is white
+
+
+@pytest.mark.parametrize("before,after", [
+    ("Open 9am–5pm, Monday–Friday", "Open 9am to 5pm, Monday to Friday"),
+    ("Jan – Mar", "Jan to Mar"), ("Really fast. — Uri", "Really fast. Uri"),
+    ("See https://uri.com/a–b — today", "See https://uri.com/a–b, today"),
+    ("Save 10%–20%", "Save 10% to 20%"), ("Lagos — Abuja", "Lagos, Abuja")])
+def test_ranges_links_and_sign_offs_keep_their_meaning(before, after):
+    from app.agents.social_media_manager.services.caption_validator_service import CaptionValidatorService as C
+    assert C.without_dashes(before) == after
+
+
+def test_a_logo_with_its_own_background_never_gets_a_frame():
+    from app.agents.social_media_manager.services.image_content_service import ImageContentService as S
+    logo = Image.new("RGBA", (120, 80), (255, 255, 255, 255))
+    ImageDraw.Draw(logo).rectangle([20, 20, 100, 60], outline=(200, 20, 100, 255), width=6)
+    white = Image.new("RGBA", (400, 400), (255, 255, 255, 255))
+    assert S.logo_plate_if_needed(white, logo, 20, 20) is white
