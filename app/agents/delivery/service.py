@@ -15,7 +15,7 @@ from pymongo.errors import DuplicateKeyError
 
 from app.agents.catalog.models import utcnow
 from app.agents.orders import service as orders
-from app.agents.orders.models import DELIVERY_FAILED, FULFILLED, OPEN, ORDERS, PAID, QUEUED, PROCESSING, OrderError
+from app.agents.orders.models import DELIVERY_FAILED, FULFILLED, ON_THE_WAY, OPEN, ORDERS, PAID, OrderError
 
 from . import balance
 from .chowdeck import local_phone
@@ -173,7 +173,7 @@ async def _finish_booking(db, business_id: str, order_id: str, actor: str, job: 
     await db[ORDERS].update_one({"_id": order_id}, {"$set": {
         "delivery.provider": "chowdeck", "delivery.job_id": job["_id"], "delivery.tracking_url": made.get("tracking_url", ""),
         "delivery.pin": pin_shown}})
-    order = await orders.fulfil_all(db, business_id, order_id, PROCESSING, actor, made["reference"], via="delivery")
+    order = await orders.get_order(db, business_id, order_id)
     await orders._log(db, order, "delivery_booked", actor, {"job_id": job["_id"], "tracking_url": made.get("tracking_url", ""),
                                                             "pin": pin_shown, "price": price}, f"delivery_booked:{job['_id']}")
     return await db[JOBS].find_one({"_id": job["_id"]})
@@ -200,20 +200,28 @@ async def refresh(db, job: dict, relay) -> dict:
     if not order:
         return job
     biz, oid = job["business_id"], job["order_id"]
-    if status == IN_TRANSIT:
-        await orders._log(db, order, "delivery_status", "chowdeck", {"job_id": job["_id"], "status": status,
-                                                                     "tracking_url": job.get("tracking_url", "")})
+    if status == IN_TRANSIT and order["status"] in OPEN:
+        track = job.get("tracking_url", "")
+        await _step(db, biz, oid, ON_THE_WAY, f"Track it here: {track}" if track else "")
     elif status == SUCCESS and order["status"] in OPEN:
         if order["payment_status"] == PAID:
-            await orders.fulfil_all(db, biz, oid, FULFILLED, "chowdeck", job["chowdeck_reference"], via="delivery")
+            await _step(db, biz, oid, FULFILLED)
         else:
             await orders._log(db, order, "delivery_status", "chowdeck", {"job_id": job["_id"], "status": status, "unpaid": True})
     elif status == REJECTED:
         # Whether Chowdeck refunds Uri for a rejected delivery isn't documented yet: the team decides the refund.
         await db[JOBS].update_one({"_id": job["_id"]}, {"$set": {"needs_review": True}})
         if order["status"] in OPEN:
-            await orders.fulfil_all(db, biz, oid, DELIVERY_FAILED, "chowdeck", job["chowdeck_reference"], via="delivery")
+            await _step(db, biz, oid, DELIVERY_FAILED)
     return await db[JOBS].find_one({"_id": job["_id"]})
+
+
+async def _step(db, business_id: str, order_id: str, status: str, note: str = "") -> None:
+    """Move the whole order on; a step it has already passed (the team moved it by hand) is left alone."""
+    try:
+        await orders.move_on(db, business_id, order_id, status, "chowdeck", note)
+    except OrderError as e:
+        print(f"[Delivery] order {order_id} not moved to {status}: {e.detail}", flush=True)
 
 
 async def active_job(db, business_id: str, order_id: str) -> Optional[dict]:
@@ -248,7 +256,6 @@ async def cancel(db, business_id: str, order_id: str, reason: str, actor: str, r
     job = await _end(db, job, {"status": CANCELLED, "cancel_reason": reason[:300], "cancelled_by": actor, "refunded": charged})
     order = await db[ORDERS].find_one({"_id": order_id})
     if order and order["status"] in OPEN:
-        order = await orders.fulfil_all(db, business_id, order_id, QUEUED, actor, via="delivery")
         await orders._log(db, order, "delivery_status", actor, {"job_id": job["_id"], "status": CANCELLED})
     return job
 
