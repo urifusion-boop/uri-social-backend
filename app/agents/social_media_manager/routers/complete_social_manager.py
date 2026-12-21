@@ -7127,7 +7127,8 @@ async def _generate_image_bg(
     # carousel slide (later slides follow slide 1's look). This task's own context, so nothing to undo.
     from app.core import image_engine as _image_engine
     _image_engine.set_job(platform=platform, carousel_id=carousel_id if post_type == "carousel" else None,
-                          slide_index=slide_index if post_type == "carousel" else None)
+                          slide_index=slide_index if post_type == "carousel" else None,
+                          logo_url=(brand_context or {}).get("logo_url"))
 
     try:
         from app.agents.social_media_manager.services.style_library import pick_next_style, get_prompt_fragment
