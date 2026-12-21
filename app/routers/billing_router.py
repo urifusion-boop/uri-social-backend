@@ -172,6 +172,13 @@ async def squad_webhook(
         raw_body = await request.body()
         payload = json.loads(raw_body or b"{}")
 
+        # Squad has one webhook address per account: a customer's payment for an order goes to the checkout.
+        from app.agents.checkout.payments import flow
+        from app.core.primary_db import primary
+        from app.database import get_db
+        if await flow.heard(primary(get_db()), payload):
+            return {"status": True, "responseCode": 200, "responseMessage": "Webhook processed successfully"}
+
         try:
             success = await payment_service.handle_webhook(
                 payload=payload,

@@ -17,8 +17,13 @@ def checkout_link(order: dict) -> str:
 
 
 def add_link(text: str, sources: list[dict]) -> str:
-    """The reply with the order's real link at the end, and no retyped copy of it."""
+    """The reply with the account number and the order's real link at the end, and no retyped copy of the link."""
     link = next((s["checkout_link"] for s in sources if s.get("checkout_link")), "")
-    if not text or not link:
+    pay = next((s["pay_details"] for s in sources if s.get("pay_details")), "")
+    if not text or not (link or pay):
         return text
-    return f"{_ANY.sub('', text).rstrip()}\n\n{link}"
+    if link:
+        text = _ANY.sub("", text)
+    if pay and link:
+        link = f"Or pay by card or USSD here:\n{link}"
+    return "\n\n".join(x for x in (text.rstrip(), pay, link) if x)

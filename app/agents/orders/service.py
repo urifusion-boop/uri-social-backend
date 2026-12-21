@@ -292,8 +292,8 @@ def _tag(business_id: str) -> str:
     return hashlib.sha1(str(business_id).encode()).hexdigest()[:6]
 
 
-async def request_payment(db, business_id: str, order_id: str, amount: Optional[int], actor: str) -> dict:
-    """Creates a reference to pay against. It never marks anything paid."""
+async def request_payment(db, business_id: str, order_id: str, amount: Optional[int], actor: str, online: Optional[dict] = None) -> dict:
+    """Creates a reference to pay against. It never marks anything paid. online: the attempt at a payment company it stands for."""
     order = await get_order(db, business_id, order_id)
     if order["status"] not in OPEN:
         raise OrderError("Confirm the order before asking for payment.", 409, "not_confirmed")
@@ -304,10 +304,11 @@ async def request_payment(db, business_id: str, order_id: str, amount: Optional[
     if amount > due:
         raise OrderError("That's more than the balance due.", 409, "over_balance")
     await _hold_for_payment(db, order, actor)
-    count = await db[PAYMENTS].count_documents({"order_id": order_id}) + 1
+    # A payment company never accepts a reference twice, so an online one can't be a count two taps might share.
+    count = uuid.uuid4().hex[:8] if online else await db[PAYMENTS].count_documents({"order_id": order_id}) + 1
     pay = {"_id": uuid.uuid4().hex, "business_id": business_id, "order_id": order_id, "reference": f"{order['order_number']}-P{count}-{_tag(business_id)}",
            "amount": amount, "currency": order["currency"], "status": PENDING, "source": "", "requested_by": actor,
-           "created_at": utcnow()}
+           "created_at": utcnow(), **({"online": online} if online else {})}
     await db[PAYMENTS].insert_one(pay)
     if order["payment_status"] == UNPAID:
         await db[ORDERS].update_one({"_id": order_id, "payment_status": UNPAID}, {"$set": {"payment_status": PENDING}})
