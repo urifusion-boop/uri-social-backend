@@ -126,9 +126,12 @@ def _paused(account: dict, now: datetime) -> bool:
 
 async def direct_allowed(db, business_id: str) -> bool:
     """May customers be shown the shop's own ways to be paid? The one place that decides it, for the order page and Jane."""
-    if not settings.CHECKOUT_DIRECT_TRANSFER:
-        return False
-    return since() is None or not _paused(await db[ACCOUNTS].find_one({"_id": business_id}) or {}, utcnow())
+    return settings.CHECKOUT_DIRECT_TRANSFER and not await behind(db, business_id)
+
+
+async def behind(db, business_id: str) -> bool:
+    """Owes too much, or for too long. Money that reaches the shop without passing a payment company waits until it's paid."""
+    return since() is not None and _paused(await db[ACCOUNTS].find_one({"_id": business_id}) or {}, utcnow())
 
 
 async def statement(db, business_id: str, can_pay: bool, before: str = "") -> dict:

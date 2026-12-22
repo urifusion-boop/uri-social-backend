@@ -14,20 +14,21 @@ from app.agents.orders.models import EDITABLE, MAX_LINES, ORDERS, OrderError, to
 from app.agents.orders.notify import _money
 from app.core.primary_db import primary
 
-from . import service as checkout
+from . import service as checkout, switches
 from .links import checkout_link
 
-SETTINGS = "checkout_chat_settings"
 BUY, ADD = "Buy now", "Add to bag"
 _ID = re.compile(r"^[\w-]{1,64}$")
 
 
 async def switched_on(db, business_id: str) -> bool:
-    return (await db[SETTINGS].find_one({"_id": business_id}) or {}).get("buttons", True)
+    return (await switches.read(db, business_id))["buttons"]
 
 
-async def switch(db, business_id: str, on: bool, actor: str) -> None:
-    await db[SETTINGS].update_one({"_id": business_id}, {"$set": {"buttons": on, "changed_by": actor, "changed_at": utcnow()}}, upsert=True)
+async def _shown(db, conv: dict) -> bool:
+    """Buttons only where the customer could go on to buy: not while checkout is paused, or buying is off on this app."""
+    on = await switches.read(db, conv["workspace_id"])
+    return on["buttons"] and not switches.stopped(on, conv.get("platform", ""))
 
 
 # ── what can be bought here ──────────────────────────────────────────────────
@@ -62,7 +63,7 @@ async def for_pictures(db, conv: dict, pictures: list[dict]) -> dict[int, list[t
     from app.agents.inbox import labels
     business_id = conv["workspace_id"]
     last = {p["item_id"]: i for i, p in enumerate(pictures) if p.get("item_id")}
-    if not last or not await switched_on(db, business_id) or labels.blocks(await labels.quiet(db, business_id, conv), True):
+    if not last or not await _shown(db, conv) or labels.blocks(await labels.quiet(db, business_id, conv), True):
         return {}
     out = {}
     for item_id, i in last.items():
