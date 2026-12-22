@@ -31,7 +31,7 @@ CURRENCY = "NGN"
 MINUTES, SPARE, GIVE_UP = 30, timedelta(minutes=10), timedelta(hours=24)
 LOOK_AGAIN = timedelta(seconds=4)
 PAGE = 20
-TRIGGERS = ("payment_status_changed", "payment_after_cancel", "refund_status_changed", "adjusted", "cancelled")
+TRIGGERS = ("payment_status_changed", "payment_after_cancel", "paid_late", "refund_status_changed", "adjusted", "cancelled")
 _OURS = re.compile(r"^URIFEE-[0-9a-f]{16}$")
 
 

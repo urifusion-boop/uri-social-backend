@@ -234,19 +234,20 @@ async def send_quote(db, business_id: str, order_id: str, actor: str) -> dict:
 
 # ── confirmation: validate, reserve everything or nothing ────────────────────
 
-async def _reserve_all(db, order: dict, actor: str) -> list[dict]:
+async def _reserve_all(db, order: dict, actor: str, key: str = "") -> list[dict]:
+    """key: a fresh one when holding again for an order whose first holds were let go."""
     made: list[dict] = []
     try:
         for index, line in enumerate(order["lines"]):
             made.append(await reservations.reserve(
                 db, order["business_id"], line["catalog_item_id"], line["quantity"], line.get("variant_id"),
                 order_id=order["_id"], start_at=line.get("start_at"), end_at=line.get("end_at"), actor=actor,
-                idempotency_key=f"order:{order['_id']}:{index}", source="order", customer=order.get("customer")))
+                idempotency_key=f"order:{order['_id']}:{key + ':' if key else ''}{index}", source="order", customer=order.get("customer")))
     except CatalogError as e:
         for res in made:
             await reservations.release(db, order["business_id"], res["_id"], "Order could not be fully reserved", actor)
-        name = order["lines"][len(made)]["snapshot"]["name"]
-        raise OrderError(f"{name}: {e.detail}", e.status, e.reason or "unavailable")
+        line = order["lines"][len(made)]
+        raise OrderError(f"{line['snapshot']['name']}: {e.detail}", e.status, e.reason or "unavailable", line_id=line["id"])
     return made
 
 
@@ -426,6 +427,9 @@ async def _settle(db, pay: dict, actor: str, mine: bool = False, now: Optional[d
             # The customer paid for an order that was already closed: keep the record and owe them the money back.
             await db[ORDERS].update_one({"_id": order["_id"]}, {"$set": {"refund_due": True}})
             await _log(db, order, "payment_after_cancel", actor, {"amount": amount, "status": order["status"]})
+            if pay["source"] == "provider":
+                from . import late
+                await late.handle(db, await get_order(db, order["business_id"], order["_id"]), amount, actor)
         else:
             await _log(db, order, "payment_status_changed", actor, {"payment_status": order["payment_status"], "amount": amount,
                                                                    "source": pay["source"]})
