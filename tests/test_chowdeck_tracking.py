@@ -49,6 +49,7 @@ def _app(db, monkeypatch, relay, secret=""):
     app.dependency_overrides[delivery_router._db] = lambda: db
     monkeypatch.setattr(delivery_router, "default_client", lambda: relay)
     monkeypatch.setattr("app.core.config.settings.CHOWDECK_WEBHOOK_SECRET", secret, raising=False)
+    monkeypatch.setattr("app.core.config.settings.CHOWDECK_API_KEY", "sk_live_x", raising=False)
     return TestClient(app)
 
 
@@ -87,3 +88,14 @@ def test_a_test_key_always_goes_to_chowdecks_sandbox():
     assert chowdeck.base_url_for("sk_test_abc", "https://api.chowdeck.com") == "https://console-api.chowdeck.com"
     assert chowdeck.base_url_for("sk_live_abc") == "https://api.chowdeck.com"
     assert chowdeck.base_url_for("sk_test_abc", "https://other.example") == "https://other.example"
+
+
+def test_with_a_test_key_the_key_signs_the_webhook(monkeypatch):
+    db, order = run(setup())
+    run(service.book(db, W, order["_id"], "u", FakeRelay()))
+    client = _app(db, monkeypatch, FakeRelay(status="success"))
+    monkeypatch.setattr("app.core.config.settings.CHOWDECK_API_KEY", "sk_test_k", raising=False)
+    raw = json.dumps({"payload": {"reference": "CD-123"}}).encode()
+    assert client.post("/delivery/webhooks/chowdeck", content=raw, headers={"x-chowdeck-signature": "bad"}).status_code == 401
+    sig = hmac.new(b"sk_test_k", raw, hashlib.sha256).hexdigest()
+    assert client.post("/delivery/webhooks/chowdeck", content=raw, headers={"x-chowdeck-signature": sig}).json()["result"] == "success"
