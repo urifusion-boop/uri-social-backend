@@ -66,6 +66,10 @@ REQUIRED_ENV = {
     # Meta's WhatsApp Embedded Signup configuration (Onebox → Connect WhatsApp). Not a
     # secret — the browser sends it to Facebook. Same Meta app as staging, so same value.
     "WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID": "1798034124555927",
+    # Workspaces whose Meta messages production passes to staging, so unreleased Onebox work can be
+    # tested with real chats (app/agents/inbox/forward.py). Production stops answering these itself:
+    # test workspaces only. Docerity = the test account, 2026-12-22.
+    "META_STAGING_WORKSPACES": "brnd_personal_69c1593dd4b95224248c6c26",
 }
 
 
