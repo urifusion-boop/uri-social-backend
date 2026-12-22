@@ -126,6 +126,10 @@ async def check(db, pay: dict) -> str:
         after = await orders.record_payment(db, mine["business_id"], mine["order_id"], verdict.amount, "provider", actor, reference=mine["reference"],
                                             transaction_id=f"{company.name}:{mine['reference']}", method=mine["online"]["method"],
                                             currency=verdict.currency)
+        if verdict.fee is not None:
+            # On the line that holds the money, which is the attempt itself unless that was already used
+            await db[PAYMENTS].update_one({"txn_scope": f"{mine['business_id']}:{company.name}:{mine['reference']}"},
+                                          {"$set": {"provider_fee": verdict.fee}})
         if await _close(db, mine, PAID):
             await _tell(db, after, verdict.amount, mine["online"]["test"])
     elif verdict.state == FAILED:

@@ -133,7 +133,7 @@ class Squad:
                 amount = int(round(float(got["transaction_amount"])))
             except (KeyError, TypeError, ValueError) as e:
                 raise PaymentError("verify gave no amount") from e
-            return Verdict(PAID, amount, str(got.get("transaction_currency_id") or "NGN").upper())
+            return Verdict(PAID, amount, str(got.get("transaction_currency_id") or "NGN").upper(), kept(got, amount))
         # A slow bank, an unopened page or an error is not a failure: only Squad's own word is.
         return Verdict(FAILED if said in ("failed", "reversed") else WAITING)
 
@@ -144,7 +144,8 @@ class Squad:
         said = {str(r.get("transaction_status") or "").upper() for r in rows
                 if isinstance(r, dict) and str(r.get("transaction_reference") or attempt["reference"]) == attempt["reference"]}
         if "SUCCESS" in said:                     # Squad only says this when the exact amount came in on time
-            return Verdict(PAID, attempt["amount"], attempt["currency"])
+            row = next((r for r in rows if isinstance(r, dict) and str(r.get("transaction_status") or "").upper() == "SUCCESS"), {})
+            return Verdict(PAID, attempt["amount"], attempt["currency"], kept(row, attempt["amount"]))
         return Verdict(RETURNED if said & {"MISMATCH", "EXPIRED"} else WAITING)
 
     # ── the business's own account ───────────────────────────────────────────
@@ -161,6 +162,22 @@ class Squad:
         """Test mode's stand-in for a bank app. Squad takes this amount in naira."""
         await self._post("/virtual-account/simulate/payment",
                          {"virtual_account_number": account_number, "amount": f"{amount / 100:.2f}".removesuffix(".00"), "dva": True})
+
+
+def kept(got: dict, amount: int) -> Optional[int]:
+    """Squad's fee on a payment, in kobo. Its `fee` is in naira but `merchant_amount` is in kobo like the amount
+    (seen in the sandbox, Dec 2026), so the gap between the two amounts is the safer reading."""
+    try:
+        left = round(float(str(got["merchant_amount"]).replace(",", "")))
+        if 0 <= amount - left <= amount:
+            return amount - left
+    except (KeyError, TypeError, ValueError):
+        pass
+    try:
+        fee = round(float(str(got["fee"]).replace(",", "")) * 100)
+        return fee if 0 <= fee <= amount else None
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def expired(at: Optional[datetime], now: datetime) -> bool:
