@@ -11,7 +11,7 @@ from app.agents.orders import service as orders, updates
 from app.agents.orders.models import OrderError
 from app.agents.orders.router import _db_ready
 
-from . import chat_buttons, codes, fees, service
+from . import codes, fees, service, switches
 from .payments import accounts, flow
 from .riders import flow as riders, shop as rider_shop
 
@@ -76,6 +76,17 @@ async def payment_sent(token: str, response: Response, x_checkout_key: str = Hea
     _private(response)
     try:
         return await service.view(db, await service.claim_payment(db, token), x_checkout_key)
+    except OrderError as e:
+        _fail(e)
+
+
+@router.post("/{token}/pay-on-delivery")
+async def pay_on_delivery(token: str, response: Response, x_checkout_key: str = Header(default=""),
+                          db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """The customer pays when it arrives, or when they collect it. Only where the shop allows it."""
+    _private(response)
+    try:
+        return await service.view(db, await service.choose_on_delivery(db, token), x_checkout_key)
     except OrderError as e:
         _fail(e)
 
@@ -234,20 +245,25 @@ async def switch_order_updates(body: dict = Body(...), ctx: Ctx = Depends(_ctx),
 
 
 async def _selling(db, ctx: Ctx) -> dict:
-    return {"buttons": await chat_buttons.switched_on(db, ctx["business_id"]), "codes": await codes.listed(db, ctx["business_id"]),
-            "can_edit": ctx["role"] in ("owner", "manager")}
+    on = await switches.read(db, ctx["business_id"])
+    return {**on, "channels": [{"key": k, "name": v, "on": k not in on["channels_off"]} for k, v in switches.CHANNELS.items()],
+            "codes": await codes.listed(db, ctx["business_id"]), "can_edit": ctx["role"] in ("owner", "manager")}
 
 
 @settings_router.get("/selling")
 async def selling(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
-    """Buy buttons in the chat, and the discount codes."""
+    """Buy buttons in the chat, pausing checkout, buying on each chat app, pay on delivery, and the discount codes."""
     return await _selling(db, ctx)
 
 
 @settings_router.put("/selling")
 async def save_selling(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """{buttons, paused, channels_off: ["instagram"], on_delivery}: only the ones sent change."""
     _manager(ctx)
-    await chat_buttons.switch(db, ctx["business_id"], body.get("buttons") is True, ctx["user_id"])
+    try:
+        await switches.save(db, ctx["business_id"], body, ctx["user_id"])
+    except OrderError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
     return await _selling(db, ctx)
 
 

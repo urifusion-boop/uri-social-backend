@@ -167,8 +167,8 @@ async def _claim(db, res_id: str, from_status: list[str], to_status: str, extra:
 
 
 async def commit(db, business_id: str, reservation_id: str, actor: str = "", order_id: str = "",
-                 now: Optional[datetime] = None) -> dict:
-    """Payment verified: turn the hold into a sale (or a confirmed booking)."""
+                 now: Optional[datetime] = None, paid: bool = True) -> dict:
+    """Payment verified: turn the hold into a sale (or a confirmed booking). paid=False: the customer pays on delivery."""
     now = now or utcnow()
     res = await get_reservation(db, business_id, reservation_id)
     if res["status"] in (CONFIRMED, FULFILLED):
@@ -180,7 +180,7 @@ async def commit(db, business_id: str, reservation_id: str, actor: str = "", ord
     if res["status"] == EXPIRED:
         res = await _rehold(db, res, actor, now)
     won = await _claim(db, reservation_id, [PENDING], CONFIRMED,
-                       {"committed_at": now, "expires_at": None, "payment_status": "paid",
+                       {"committed_at": now, "expires_at": None, "payment_status": "paid" if paid else "on_delivery",
                         **({"order_id": order_id} if order_id else {})})
     if not won:
         return await get_reservation(db, business_id, reservation_id)
