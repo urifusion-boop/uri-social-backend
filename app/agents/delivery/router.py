@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.catalog.models import iso
@@ -130,3 +130,32 @@ async def cancel(order_id: str, body: dict = Body(default={}), ctx: Ctx = Depend
                                          ctx["user_id"], relay))
     except DeliveryError as e:
         _fail(e)
+
+
+@router.post("/webhooks/chowdeck")
+async def chowdeck_webhook(request: Request, db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
+    """Set in Chowdeck's dashboard (Settings, Developer settings) as the webhook address. A signature is checked when
+    CHOWDECK_WEBHOOK_SECRET is set; either way the delivery is read back from Chowdeck's API, never from this body."""
+    import hashlib
+    import hmac
+    import json
+    from app.core.config import settings
+    raw = await request.body()
+    secret = (getattr(settings, "CHOWDECK_WEBHOOK_SECRET", "") or "").strip()
+    if secret:
+        sent = (request.headers.get("x-chowdeck-signature") or "").strip()
+        want = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sent.lower(), want):
+            raise HTTPException(status_code=401, detail="bad signature")
+    try:
+        payload = json.loads(raw or b"{}")
+    except ValueError:
+        return {"status": "ignored"}
+    try:
+        result = await service.heard_from_chowdeck(db, payload, default_client())
+    except Exception as e:                      # always answer 200 fast; the 2-minute check catches anything missed
+        print(f"[Delivery] Chowdeck webhook not handled: {type(e).__name__}: {e}", flush=True)
+        result = "error"
+    print(f"[Delivery] Chowdeck webhook {str(payload.get('category') if isinstance(payload, dict) else '')[:40]}: {result}", flush=True)
+    return {"status": "ok", "result": result}
+

@@ -71,12 +71,12 @@ class RelayClient:
             body["delivery_pin"] = pin
         data = await self._call("POST", "/relay/delivery", body)
         return {"reference": data.get("reference") or reference, "tracking_url": data.get("tracking_url", ""),
-                "status": data.get("status", "preparing"), "delivery_pin": data.get("delivery_pin"),
+                "status": status_of(data.get("status")) or "preparing", "delivery_pin": data.get("delivery_pin"),
                 "price": data.get("delivery_price")}
 
     async def get(self, reference: str) -> dict:
         data = await self._call("GET", f"/relay/delivery/{reference}")
-        return {"reference": reference, "status": data.get("status", ""), "tracking_url": data.get("tracking_url", ""),
+        return {"reference": reference, "status": status_of(data.get("status")), "tracking_url": data.get("tracking_url", ""),
                 "driver": data.get("driver") or data.get("rider") or {}}
 
     async def cancel(self, reference: str, reason: str) -> dict:
@@ -85,6 +85,22 @@ class RelayClient:
     async def wallet_balance(self) -> int:
         data = await self._call("GET", "/relay/wallet/balance")
         return int(data.get("balance") or data.get("available_balance") or 0)
+
+
+# Chowdeck's docs use two sets of names: the delivery pages say preparing / awaiting_pickup / in_transit / success /
+# rejected, the webhook events page says picked / arrived / completed (and cancel answers "cancelled"). Both mean the
+# same steps, so both are read. Anything unknown is left as "" and the job keeps the status it had.
+_STATUSES = {
+    "preparing": "preparing", "pending": "preparing", "accepted": "preparing", "assigned": "preparing",
+    "awaiting_pickup": "awaiting_pickup", "at_pickup": "awaiting_pickup",
+    "in_transit": "in_transit", "picked": "in_transit", "picked_up": "in_transit", "arrived": "in_transit",
+    "success": "success", "completed": "success", "complete": "success", "delivered": "success",
+    "rejected": "rejected", "cancelled": "rejected", "canceled": "rejected", "failed": "rejected",
+}
+
+
+def status_of(raw) -> str:
+    return _STATUSES.get(str(raw or "").strip().lower(), "")
 
 
 def default_client() -> RelayClient:

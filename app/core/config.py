@@ -238,6 +238,7 @@ class Settings(BaseSettings):
     DELIVERY_MARGIN_PCT: float = 10
     DELIVERY_MIN_TOPUP_NGN: int = 2000
     DELIVERY_WALLET_ALERT_NGN: int = 20000
+    CHOWDECK_WEBHOOK_SECRET: str = ""      # from Chowdeck's dashboard; when set, webhook calls must be signed with it
 
     # SSL (optional for local dev)
     SSL_KEY_PATH: str = ""
