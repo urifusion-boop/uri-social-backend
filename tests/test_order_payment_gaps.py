@@ -68,15 +68,16 @@ def test_orders_that_lapsed_long_ago_close_without_messaging_anyone(env):
     assert get(env, oid)["status"] == "expired" and not messages(env, oid, "cancelled")
 
 
-def test_a_payment_that_lands_as_the_order_expires_is_kept_and_owed_back(env):
+def test_a_payment_that_lands_as_the_order_expires_is_kept_and_the_order_goes_ahead(env):
+    """Since 22 Dec: paid in full and still in stock, so the order is back on instead of owed back (see test_paid_late)."""
     shoe = item(env, initial_quantity=1)
     oid = confirmed(env, shoe)["id"]
     ref = ask(env, oid).json()["reference"]
     run(service.expire_due(env.db, "b1", past()))
     assert paid(env, oid, "t1", reference=ref).status_code == 200
     got = get(env, oid)
-    assert got["status"] == "expired" and got["paid_amount"] == FULL and got["refund_due"] is True
-    assert stock_of(env, shoe["id"])["available"] == 1
+    assert got["status"] == "confirmed" and got["paid_amount"] == FULL and got["refund_due"] is False
+    assert stock_of(env, shoe["id"])["on_hand"] == 0
 
 
 # ── 2. nobody is asked to pay for something that is gone ─────────────────────

@@ -55,6 +55,15 @@ def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay:
     if kind == "pay_on_delivery":
         when = "pick it up" if way(order) == "pickup" else "it arrives"
         return "cod", f"Got it. You'll pay {_money(order['due_amount'], cur)} for order {n} when {when}. We'll let you know as it moves."
+    if kind == "paid_late":
+        got, item = _money(payload.get("amount", 0), cur), payload.get("item") or "something in it"
+        text = {"reopened": f"We've received your payment for order {n}. It came in after the time to pay had run out, "
+                            "but everything was still available, so your order is going ahead. Thank you!",
+                "sold_out": f"Your payment of {got} for order {n} came in after the time to pay had run out, and {item} has sold out since. "
+                            "We'll send your money back. If you'd like something similar instead, just reply here.",
+                "closed": f"We received {got} for order {n}, but this order had already closed. We'll send your money back.",
+                }.get(payload.get("outcome"), "")
+        return f"late:{payload.get('outcome')}:{order['paid_amount']}", text
     if kind == "payment_overpaid":
         return f"over:{payload.get('payment_id')}", (f"We received {_money(payload.get('extra', 0), cur)} more than you owed for order {n}. "
                                                      "We'll send the extra back to you.")

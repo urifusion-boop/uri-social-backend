@@ -152,7 +152,16 @@ async def _close(db, pay: dict, state: str) -> bool:
 async def _tell(db, after: dict, amount: int, test: bool) -> None:
     from app.agents.checkout.service import _tell_team
     n, got = after["order_number"], _money(amount, after["currency"])
-    if after["status"] not in OPEN and after["status"] != "completed":
+    lp = after.get("late_payment") or {}
+    late = lp.get("outcome") if lp.get("amount") == amount and lp.get("at") and utcnow() - lp["at"].replace(tzinfo=None) < timedelta(hours=1) else ""
+    name = (after.get("customer") or {}).get("name") or "The customer"
+    gone = next((ln["snapshot"]["name"] for ln in after["lines"] if ln.get("late_unavailable")), "an item")
+    if late == "reopened":
+        text = f"{name} paid {got} after the time to pay ran out. Everything was still in stock, so the order is back on. You can prepare it."
+    elif late == "sold_out":
+        text = (f"{name} paid {got} after the time to pay ran out, and {gone} has sold out since. We've told them their money is coming back. "
+                "Request the refund on the order, or offer something similar in the chat.")
+    elif after["status"] not in OPEN and after["status"] != "completed":
         text = f"{got} arrived after the order was closed. Request the refund on the order."
     elif after["due_amount"] > 0:
         text = f"{got} received. {_money(after['due_amount'], after['currency'])} is still due."
