@@ -232,6 +232,8 @@ async def send_reply(
                 print(f"[Inbox] photo of {pic.get('name')!r} not sent in {conversation_id}: {row['failure_reason']}",
                       flush=True)
             sent_pictures.append(row)
+        if any(r["item_id"] and r["delivery"] == Delivery.ACCEPTED.value for r in sent_pictures):
+            await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {"item_shown_at": now()}})     # for Insights
         shown = [i for i in buttons if sent_pictures[i]["delivery"] == Delivery.ACCEPTED.value]
         if shown and not under:
             await _offer_to_buy([pictures[i] for i in shown], [buttons[i] for i in shown])
