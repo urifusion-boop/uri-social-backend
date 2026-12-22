@@ -43,6 +43,7 @@ class Verdict:
     state: str
     amount: int = 0
     currency: str = ""
+    fee: Optional[int] = None       # what the payment company kept, in minor units; None when it didn't say
 
 
 class Provider(Protocol):

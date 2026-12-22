@@ -11,7 +11,7 @@ from app.agents.orders import service as orders, updates
 from app.agents.orders.models import OrderError
 from app.agents.orders.router import _db_ready
 
-from . import codes, fees, pickup, service, switches, test_order
+from . import codes, fees, money_in, pickup, service, switches, test_order
 from .payments import accounts, flow
 
 router = APIRouter(prefix="/checkout", tags=["Checkout"])
@@ -200,6 +200,16 @@ async def uri_fees(before: str = "", ctx: Ctx = Depends(_ctx), db: AsyncIOMotorD
     """What the business owes Uri, newest line first. before: the `next` of the page above."""
     _manager(ctx)
     return await fees.statement(db, ctx["business_id"], True, before)
+
+
+@settings_router.get("/money-in")
+async def money_in_month(month: str = "", ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """One month of money in: what customers paid, what came off, what the shop keeps. month: 2026-12, this month if left out."""
+    _manager(ctx)
+    try:
+        return await money_in.month(db, ctx["business_id"], month)
+    except OrderError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
 
 
 @settings_router.post("/fees/pay")
