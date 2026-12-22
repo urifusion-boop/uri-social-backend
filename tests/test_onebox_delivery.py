@@ -288,6 +288,21 @@ def test_relay_client_create_body_and_answer():
     assert body["customer_delivery_note"] == "Gate 2"
 
 
+def test_relay_contacts_carry_the_iso_country_code_chowdeck_asks_for():
+    # Chowdeck Relay wants country_code as ISO 3166-1 alpha-2 ("NG"); "+234" makes it answer
+    # "Invalid phone number" for every booking — seen on staging 2026-12-22.
+    seen = {}
+
+    def handler(request):
+        seen["body"] = json.loads(request.content)
+        return httpx.Response(200, json={"status": "success", "data": {"reference": "R1"}})
+
+    run(_relay_with(handler).create(fee_id=1, reference="r", item_type="x", pickup_contact={"name": "a", "phone": "08000000000"},
+                                    dropoff_contact={"name": "b", "phone": "08000000001"}))
+    assert seen["body"]["source_contact"]["country_code"] == "NG"
+    assert seen["body"]["destination_contact"]["country_code"] == "NG"
+
+
 def test_relay_client_turns_errors_into_chowdeck_errors():
     def handler(request):
         return httpx.Response(400, json={"status": "error", "message": "This delivery fee has expired"})
@@ -468,4 +483,16 @@ def test_an_order_with_no_rider_cancels_as_before():
     async def go():
         db, order = await setup()
         assert (await orders.cancel(db, W, order["_id"], "No", "u"))["status"] == "cancelled"
+    run(go())
+
+
+def test_a_refused_top_up_says_why_squad_refused_it():
+    def handler(request):
+        return httpx.Response(400, json={"success": False, "message": "Merchant is not active"})
+
+    async def go():
+        db = AsyncMongoMockClient()["t"]
+        with pytest.raises(DeliveryError) as e:
+            await DeliveryTopups(db, httpx.MockTransport(handler), CREDS).start(W, 5000, "owner@shop.test")
+        assert e.value.reason == "squad_failed" and "Merchant is not active" in str(e.value.detail)
     run(go())
