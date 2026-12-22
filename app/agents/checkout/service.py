@@ -23,7 +23,6 @@ from app.agents.catalog.models import AWAITING, RESERVATIONS, CatalogError, iso,
 from app.agents.inbox import business
 from app.agents.checkout import codes, fees, switches
 from app.agents.checkout.payments import flow
-from app.agents.checkout.riders import flow as riders, shop as rider_shop
 from app.agents.orders import progress, returns, service as orders
 from app.agents.orders.notify import _money
 from app.agents.orders.models import (
@@ -135,15 +134,8 @@ def _delivery_options(order: dict, details: dict) -> list[dict]:
 
 
 async def _ways(db, order: dict, details: dict) -> list[dict]:
-    """The shop's own ways, and a rider when it offers them. The total of a placed order is agreed, so a rider can't be added to it."""
-    options = _delivery_options(order, details)
-    if options and (order["status"] in EDITABLE or riders.chosen(order)) and order["currency"] == "NGN":
-        on = await rider_shop.ready(db, order["business_id"])
-        if on or riders.chosen(order):
-            held = order.get("courier") if riders.chosen(order) else None
-            options.insert(0, {"method": riders.COURIER, "fee": (held or {}).get("fee", 0), "company": on[0].name if on else held["name"],
-                               "test": bool(on and on[0].test)})
-    return options
+    """The shop's own ways: its delivery price, and pickup. A rider the shop books later is paid from its delivery balance."""
+    return _delivery_options(order, details)
 
 
 async def _awaiting_shop(db, order: dict) -> bool:
@@ -160,10 +152,10 @@ def _methods(order: dict, details: dict) -> list[dict]:
 
 
 async def _on_delivery(db, order: dict) -> str:
-    """"delivery" or "pickup" when this order may be paid for when it's handed over, "" when it may not. Never with a
-    courier's rider, who carries no money, and never while the shop owes Uri too much: nothing passes a payment company."""
+    """"delivery" or "pickup" when this order may be paid for when it's handed over, "" when it may not. Never while the
+    shop owes Uri too much: nothing passes a payment company."""
     kind = progress.way(order)
-    if kind == "service" or riders.chosen(order) or not order.get("details_at") or order["paid_amount"] > 0:
+    if kind == "service" or not order.get("details_at") or order["paid_amount"] > 0:
         return ""
     if not (await switches.read(db, order["business_id"]))["on_delivery"] or await fees.behind(db, order["business_id"]):
         return ""
@@ -250,7 +242,7 @@ async def view(db, order: dict, key: str = "") -> dict:
                      "phone": show(customer.get("phone", "")), "email": customer.get("email", "") if mine else ("••••" if customer.get("email") else "")},
         "delivery": {"method": place.get("method", ""), "address": place.get("address", "") if mine else ("••••" if place.get("address") else ""),
                      "landmark": place.get("instructions", "") if mine else ""},
-        "delivery_options": await _ways(db, order, details), "rider": riders.for_customer(order, mine), "needs_address": _needs_address(order),
+        "delivery_options": await _ways(db, order, details), "rider": _tracking(order, mine), "needs_address": _needs_address(order),
         "returns": (details.get("returns") or {}).get("policy", ""), "pay": await _pay(db, order, details),
         "payment_due_at": iso(order["payment_due_at"]) if order.get("payment_due_at") else None, "newer": await _newer(db, order),
         **await _after_sale(db, order, mine),
@@ -377,8 +369,6 @@ def _checked(order: dict, raw: Any, options: list[dict]) -> tuple[dict, dict]:
             bad["method"] = "Choose how to get it"
         elif method != "pickup" and len(address) < 6:
             bad["address"] = "Enter the full address"
-        if method == riders.COURIER and "phone" not in bad and not rider_shop.ng_phone(phone):
-            bad["phone"] = "Enter a Nigerian mobile number the rider can call, such as 0803 555 0142"
     if bad:
         raise CheckoutError("Check the boxes marked below.", 422, "details", bad)
     where = {"method": method, "recipient": name, "phone": phone, **({"address": address, "instructions": landmark} if method not in ("", "pickup") else {})}
@@ -395,38 +385,20 @@ async def save_details(db, token: str, raw: Any, key: str = "") -> tuple[dict, s
     key = key if knows_customer(order, key) else secrets.token_urlsafe(24)
     changes: dict[str, Any] = {"customer": customer, "delivery": delivery, "details_at": utcnow(), "checkout_key": _hash(key)}
     if order["status"] in EDITABLE and options:
-        own, fee = _delivery_fee(order), 0
-        if delivery["method"] == riders.COURIER:
-            changes["courier"] = await _rider_price(db, order, delivery["address"])
-            fee = changes["courier"]["fee"]
-        elif delivery["method"] == "delivery":
-            fee = own
+        own = _delivery_fee(order)
+        fee = own if delivery["method"] == "delivery" else 0
         changes.update(delivery_fee=own, **_totals(order, order["lines"], fee))
     saved = await _save(db, order, changes, (*EDITABLE, CONFIRMED))
     await orders._log(db, saved, "updated", ACTOR, {"fields": ["customer", "delivery"]})
     return saved, key
 
 
-async def _rider_price(db, order: dict, address: str) -> dict:
-    try:
-        return await riders.price(db, order, address)
-    except OrderError as e:
-        raise CheckoutError(e.detail, e.status, e.reason, {"address" if e.reason == "not_covered" else "method": e.detail})
-
-
-async def _rider_still_good(db, order: dict) -> dict:
-    """A rider's price doesn't last. One that moved is saved, and the customer sees the new total before agreeing to it."""
-    if not riders.chosen(order):
-        return order
-    try:
-        held = await _rider_price(db, order, order["delivery"]["address"])
-    except CheckoutError as e:
-        if e.reason == "no_price":                               # no answer: the price they were shown stands
-            return order
-        raise
-    if held["fee"] == order["fees_total"] and held == order.get("courier"):
-        return order
-    return await _save(db, order, {"courier": held, **_totals(order, order["lines"], held["fee"])}, EDITABLE)
+def _tracking(order: dict, mine: bool) -> Optional[dict]:
+    """The rider the shop booked: where to follow it, and the code to give the rider. The code only for the customer's own browser."""
+    d = order.get("delivery") or {}
+    if order["status"] not in OPEN or not d.get("tracking_url"):
+        return None
+    return {"tracking_url": d["tracking_url"], "code": str(d.get("pin") or "") if mine else "", "has_code": bool(d.get("pin"))}
 
 
 # ── placing it ───────────────────────────────────────────────────────────────
@@ -456,7 +428,7 @@ async def place(db, token: str, expected_total: Any) -> dict:
         raise CheckoutError("The shop isn't taking orders here right now. Your bag is saved and they know you're ready.", 409, "stopped")
     if any(line["needs_quote"] for line in order["lines"]):
         raise CheckoutError("The shop is still working out the price.", 409, "needs_quote")
-    order = await code_still_good(db, await _rider_still_good(db, await _reprice(db, order)))
+    order = await code_still_good(db, await _reprice(db, order))
     if expected_total != order["total"]:
         raise CheckoutError("The total changed. Check it before you go on.", 409, "price_changed")
     done = await orders.confirm(db, order["business_id"], order["_id"], True, ACTOR)

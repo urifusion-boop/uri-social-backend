@@ -340,8 +340,6 @@ def _job_catalog_expire():
         await ensure_indexes(db)
         from app.agents.checkout.payments import flow
         await flow.sweep(db)                      # before closing anything: the money may already be here
-        from app.agents.checkout.riders import flow as riders
-        await riders.sweep(db)
         from app.agents.checkout import fees
         await fees.sweep(db)
         expired = await orders.expire_due(db)

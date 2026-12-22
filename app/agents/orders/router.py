@@ -18,7 +18,6 @@ import os
 
 from fastapi import Request
 
-from app.agents.checkout.riders import flow as riders
 
 from . import notify, progress, returns, service
 from .indexes import ensure_indexes
@@ -140,7 +139,6 @@ async def export_orders(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Dep
 @router.get("/{order_id}")
 async def get_order(order_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
     try:
-        await riders.check(db, await service.get_order(db, ctx["business_id"], order_id))
         order = _clean(await service.get_order(db, ctx["business_id"], order_id))
     except OrderError as e:
         _fail(e)
@@ -149,7 +147,7 @@ async def get_order(order_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDat
     from app.agents.checkout.fees import on_sale
     raw = await service.get_order(db, ctx["business_id"], order_id)
     return {**order, "way": progress.way(raw), "stage": progress.stage(raw), "next_step": progress.next_step(raw) if raw["status"] in OPEN else "",
-            "payments": _clean(payments), "refunds": _clean(refunds), "uri_fee": on_sale(raw), **riders.for_team(raw)}
+            "payments": _clean(payments), "refunds": _clean(refunds), "uri_fee": on_sale(raw)}
 
 
 @router.patch("/{order_id}")
@@ -248,32 +246,6 @@ async def cancel_order(order_id: str, body: dict = Body(default={}), ctx: Ctx = 
         if order["paid_amount"] > 0:
             _manager(ctx)
         return _clean(await service.cancel(db, ctx["business_id"], order_id, str(body.get("reason") or ""), ctx["user_id"]))
-    except OrderError as e:
-        _fail(e)
-
-
-@router.post("/{order_id}/rider")
-async def send_rider(order_id: str, body: dict = Body(default={}), ctx: Ctx = Depends(_ctx),
-                     db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
-    """"Packed, send the rider". {up_to}: the higher price the shop agreed to. How it went is in the answer's `rider`."""
-    try:
-        return riders.for_team(await riders.send(db, ctx["business_id"], order_id, ctx["user_id"], body.get("up_to")))
-    except OrderError as e:
-        _fail(e)
-
-
-@router.post("/{order_id}/rider/cancel")
-async def cancel_rider(order_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
-    try:
-        return riders.for_team(await riders.stop(db, await service.get_order(db, ctx["business_id"], order_id), "The shop cancelled the rider"))
-    except OrderError as e:
-        _fail(e)
-
-
-@router.post("/{order_id}/rider/practice")
-async def practice_rider(order_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
-    try:
-        return riders.for_team(await riders.practise(db, ctx["business_id"], order_id))
     except OrderError as e:
         _fail(e)
 
