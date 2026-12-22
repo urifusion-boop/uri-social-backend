@@ -147,15 +147,23 @@ async def for_customers(db, workspace_id: str) -> dict:
     return details
 
 
-async def save(db, workspace_id: str, raw: dict, actor_id: str = "") -> dict:
-    """Saves the sections sent; a section left out keeps what it had."""
+class NotAllowed(Exception):
+    """This person may not change how customers pay."""
+
+
+async def save(db, workspace_id: str, raw: dict, actor_id: str = "", payments_ok: bool = True) -> dict:
+    """Saves the sections sent; a section left out keeps what it had. Payment details only change for someone
+    allowed to change where money goes; sending them back unchanged is fine for anyone."""
     current = await load(db, workspace_id)
     for section in FIELDS:
         if isinstance((raw or {}).get(section), dict):
             incoming = raw[section]
             if section == "payments" and "methods" not in incoming and _legacy_methods(incoming):
                 incoming = {**incoming, "methods": _legacy_methods(incoming)}
-            current[section] = _clean(section, {**current[section], **incoming})
+            cleaned = _clean(section, {**current[section], **incoming})
+            if section == "payments" and not payments_ok and cleaned != _clean(section, current[section]):
+                raise NotAllowed()
+            current[section] = cleaned
     await db[DETAILS].update_one({"workspace_id": workspace_id},
                                  {"$set": {**current, "updated_at": now(), "updated_by": actor_id}},
                                  upsert=True)

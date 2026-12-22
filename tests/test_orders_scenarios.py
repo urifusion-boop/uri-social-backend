@@ -348,7 +348,8 @@ def test_staff_can_cancel_unpaid_but_not_paid_orders_or_take_manager_actions(env
     with patch("app.services.AgencyService.AgencyService.is_agency_admin", new=AsyncMock(return_value=False)):
         assert env.post(f"/orders/{paid}/cancel", json={}).status_code == 403, "a paid order needs a manager"
         assert env.post(f"/orders/{unpaid}/cancel", json={}).status_code == 200
-        assert env.post(f"/orders/{paid}/refund-requests", json={"amount": 100, "reason": "x"}).status_code == 403
+        asked = env.post(f"/orders/{paid}/refund-requests", json={"amount": 100, "reason": "x"})
+        assert asked.status_code == 201 and asked.json()["status"] == "asking", "staff may only ask; the refund waits for approval"
         assert env.post(f"/orders/{paid}/adjustments", json={"kind": "discount", "amount": 100, "reason": "x"}).status_code == 403
         assert env.patch(f"/orders/{paid}", json={"assignee": "someone"}).status_code == 403
         assert env.get(f"/orders/{paid}").status_code == 200, "staff can still read and work orders"
