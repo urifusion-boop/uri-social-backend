@@ -26,6 +26,8 @@ async def choices(db, order: dict) -> Optional[dict]:
         return None
     wa = await _shop_whatsapp(db, order["business_id"]) is not None
     options = ([CHAT] if channel != "instagram" else []) + ([WHATSAPP] if wa else []) + [EMAIL]
+    if len(options) < 2:            # nothing to choose: updates go by email when there is one, as before
+        return None
     return {"options": options, "default": options[0], "channel": "messenger" if channel != "instagram" else "instagram"}
 
 
