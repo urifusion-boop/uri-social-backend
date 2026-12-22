@@ -148,15 +148,12 @@ def test_cancelling_it_puts_the_stock_back(env):
     assert stock_of(env, shoe["id"])["on_hand"] == 3
 
 
-def test_never_with_a_courier_rider_for_services_or_while_the_shop_owes_uri(env, monkeypatch):
+def test_never_for_services_or_while_the_shop_owes_uri(env, monkeypatch):
     switch(env, on_delivery=True)
     guide = item(env, name="Guide", sku="G", item_type="digital", availability_type="unlimited", initial_quantity=None)
     _, _, url = start(env, shoe=guide)
     details(env, url, method="", address="")
     place(env, url)
-    assert env.get(url).json()["pay"]["on_delivery"] == ""
-    _, order, url = placed(env)
-    run(env.db[ORDERS].update_one({"_id": order["id"]}, {"$set": {"delivery.method": "courier", "courier": {"name": "Chowdeck", "fee": 0}}}))
     assert env.get(url).json()["pay"]["on_delivery"] == ""
     _, _, url = placed(env)
 

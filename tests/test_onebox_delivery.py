@@ -435,3 +435,37 @@ def test_a_lost_connection_with_no_booking_on_chowdecks_side_is_refunded():
             await service.book(db, W, order["_id"], "u", Gone(create_error=chowdeck.ChowdeckError("timed out", 0)))
         assert await balance.get(db, W) == 500000
     run(go())
+
+
+# ── cancelling the order ─────────────────────────────────────────────────────
+
+def test_cancelling_the_order_calls_the_rider_off_and_refunds_the_balance(monkeypatch):
+    async def go():
+        db, order = await setup()
+        relay = FakeRelay(fee=150000)
+        monkeypatch.setattr(chowdeck, "default_client", lambda: relay)
+        await service.book(db, W, order["_id"], "u", relay)
+        done = await orders.cancel(db, W, order["_id"], "Customer changed their mind", "u")
+        assert done["status"] == "cancelled" and ("cancel", "CD-123", "Customer changed their mind") in relay.calls
+        assert await balance.get(db, W) == 500000 and not await service.active_job(db, W, order["_id"])
+    run(go())
+
+
+def test_once_the_rider_has_it_the_order_is_not_cancelled(monkeypatch):
+    async def go():
+        db, order = await setup()
+        relay = FakeRelay(fee=150000)
+        monkeypatch.setattr(chowdeck, "default_client", lambda: relay)
+        await service.book(db, W, order["_id"], "u", relay)
+        relay.status = "in_transit"
+        with pytest.raises(orders.OrderError) as e:
+            await orders.cancel(db, W, order["_id"], "Too slow", "u")
+        assert e.value.status == 409 and (await db[ORDERS].find_one({"_id": order["_id"]}))["status"] != "cancelled"
+    run(go())
+
+
+def test_an_order_with_no_rider_cancels_as_before():
+    async def go():
+        db, order = await setup()
+        assert (await orders.cancel(db, W, order["_id"], "No", "u"))["status"] == "cancelled"
+    run(go())

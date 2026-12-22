@@ -260,6 +260,19 @@ async def cancel(db, business_id: str, order_id: str, reason: str, actor: str, r
     return job
 
 
+async def call_off(db, order: dict, reason: str, actor: str, relay=None) -> None:
+    """The order is being cancelled: a rider booked for it is called off and the shop's balance refunded. Once the
+    rider has the parcel it's too late, and the order isn't cancelled."""
+    job = await active_job(db, order["business_id"], order["_id"])
+    if not job:
+        return
+    from .chowdeck import default_client
+    try:
+        await cancel(db, order["business_id"], order["_id"], reason or "Order cancelled", actor, relay or default_client())
+    except DeliveryError as e:
+        raise OrderError(f"{e.detail} Cancel the order once the delivery is sorted.", 409, e.reason or "rider") from e
+
+
 async def poll_active(db, relay) -> int:
     """Background tracking: Chowdeck's status webhooks for Relay aren't documented, so we ask."""
     moved = 0
