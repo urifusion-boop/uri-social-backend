@@ -23,7 +23,7 @@ from app.agents.catalog.models import AWAITING, RESERVATIONS, CatalogError, iso,
 from app.agents.inbox import business
 from app.agents.checkout import codes, fees, pickup, switches
 from app.agents.checkout.payments import flow
-from app.agents.orders import progress, returns, service as orders
+from app.agents.orders import progress, returns, service as orders, update_route
 from app.agents.orders.notify import _money
 from app.agents.orders.models import (
     CANCELLED, COMPLETED, CONFIRMED, DELIVERY_FAILED, EDITABLE, EXPIRED, FULFILLED, NOT_STARTED, ON_THE_WAY, OPEN, ORDERS, PAID, PAYMENTS, PENDING, QUEUED, REFUNDS, RETURNED,
@@ -259,6 +259,7 @@ async def view(db, order: dict, key: str = "") -> dict:
                      "pickup_at": iso(place["pickup_at"]) if isinstance(place.get("pickup_at"), datetime) else None,
                      "pickup_label": pickup.label(place["pickup_at"]) if isinstance(place.get("pickup_at"), datetime) else ""},
         "delivery_options": await _ways(db, order, details), "rider": _tracking(order, mine), "needs_address": _needs_address(order),
+        "updates": await _updates(db, order, customer),
         "returns": (details.get("returns") or {}).get("policy", ""), "pay": await _pay(db, order, details),
         "payment_due_at": iso(order["payment_due_at"]) if order.get("payment_due_at") else None, "newer": await _newer(db, order),
         **await _after_sale(db, order, mine),
@@ -398,6 +399,11 @@ async def save_details(db, token: str, raw: Any, key: str = "") -> tuple[dict, s
         raise CheckoutError("This order is already placed. Ask in the chat to change the address.", 409, "placed")
     options = await _ways(db, order, await business.for_customers(db, order["business_id"]))
     customer, delivery = _checked(order, raw, options)
+    via, bad = update_route.check((raw or {}).get("updates") if isinstance(raw, dict) else None, await update_route.choices(db, order), customer["email"])
+    if bad:
+        raise CheckoutError("Check the boxes marked below.", 422, "details", bad)
+    if via:
+        customer["updates_via"] = via
     hours = await pickup.read(db, order["business_id"])
     if delivery.get("method") == "pickup" and hours["days"]:
         at = pickup.chosen(hours, (raw or {}).get("pickup_at") if isinstance(raw, dict) else None)
@@ -413,6 +419,12 @@ async def save_details(db, token: str, raw: Any, key: str = "") -> tuple[dict, s
     saved = await _save(db, order, changes, (*EDITABLE, CONFIRMED))
     await orders._log(db, saved, "updated", ACTOR, {"fields": ["customer", "delivery"]})
     return saved, key
+
+
+async def _updates(db, order: dict, customer: dict) -> Optional[dict]:
+    """Where later updates go, for buyers on Instagram and Messenger. None when the chat itself carries them."""
+    offered = await update_route.choices(db, order)
+    return {**offered, "chosen": customer.get("updates_via") or offered["default"]} if offered else None
 
 
 def _tracking(order: dict, mine: bool) -> Optional[dict]:

@@ -12,7 +12,7 @@ from pymongo.errors import DuplicateKeyError
 
 from app.agents.catalog.models import utcnow
 
-from . import updates
+from . import update_route, updates
 from .models import ORDERS
 from .progress import stage, way
 
@@ -186,15 +186,19 @@ async def _late(db, order: dict, conv: dict, kind: str, payload: dict, text: str
     why = await labels.quiet(db, order["business_id"], conv)
     if labels.blocks(why, True):
         return f"not_sent:{why['text']}"
-    if conv.get("platform") == "whatsapp":
-        try:
-            amount = _money(payload["amount"], order["currency"]) if payload.get("amount") else ""
+    via = (order.get("customer") or {}).get("updates_via") or ""
+    amount = _money(payload["amount"], order["currency"]) if payload.get("amount") else ""
+    try:
+        record = None
+        if conv.get("platform") == "whatsapp":
             record = await updates.by_whatsapp(db, order, conv, await account_for(db, conv) or {}, updates.which(kind, order, payload),
                                                amount, dedupe)
-            if record and record.get("delivery") in ("accepted", "unknown"):      # unknown may have arrived: never say it twice
-                return "sent" if record["delivery"] == "accepted" else "not_sent:unknown"
-        except Exception as e:
-            print(f"[Orders] approved message for {order['order_number']} failed: {type(e).__name__}: {e}", flush=True)
+        elif via == update_route.WHATSAPP:              # an Instagram or Messenger buyer who chose WhatsApp for later updates
+            record = await update_route.by_whatsapp_number(db, order, updates.which(kind, order, payload), amount, dedupe)
+        if record and record.get("delivery") in ("accepted", "unknown"):      # unknown may have arrived: never say it twice
+            return ("sent" if conv.get("platform") == "whatsapp" else "sent:whatsapp") if record["delivery"] == "accepted" else "not_sent:unknown"
+    except Exception as e:
+        print(f"[Orders] approved message for {order['order_number']} failed: {type(e).__name__}: {e}", flush=True)
     return "sent:email" if await _emailed(db, order, text) else "not_sent:window_closed"
 
 
