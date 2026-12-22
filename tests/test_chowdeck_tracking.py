@@ -80,3 +80,10 @@ def test_only_one_server_copy_takes_each_round():
         got = [await service.lease(db, "tracker:poll", 100) for _ in range(4)]
         assert got == [True, False, False, False]
     run(go())
+
+
+def test_a_test_key_always_goes_to_chowdecks_sandbox():
+    assert chowdeck.base_url_for("sk_test_abc") == "https://console-api.chowdeck.com"
+    assert chowdeck.base_url_for("sk_test_abc", "https://api.chowdeck.com") == "https://console-api.chowdeck.com"
+    assert chowdeck.base_url_for("sk_live_abc") == "https://api.chowdeck.com"
+    assert chowdeck.base_url_for("sk_test_abc", "https://other.example") == "https://other.example"

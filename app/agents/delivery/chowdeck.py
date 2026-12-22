@@ -108,4 +108,17 @@ def default_client() -> RelayClient:
     key = getattr(settings, "CHOWDECK_API_KEY", "") or ""
     if not key:
         raise DeliveryError("Delivery isn't switched on for Uri yet.", 503, "not_configured")
-    return RelayClient(key, getattr(settings, "CHOWDECK_BASE_URL", "") or DEFAULT_BASE_URL)
+    return RelayClient(key, base_url_for(key, getattr(settings, "CHOWDECK_BASE_URL", "") or ""))
+
+
+SANDBOX_BASE_URL = "https://console-api.chowdeck.com"
+
+
+def base_url_for(key: str, configured: str = "") -> str:
+    """A test key (sk_test_) belongs to Chowdeck's sandbox: test wallet, mock funding account, no real riders. Sent to
+    the live address it reaches the live Relay account instead, so it always goes to the sandbox unless an address
+    other than the live one was set on purpose."""
+    configured = (configured or "").rstrip("/")
+    if key.startswith("sk_test_") and configured in ("", DEFAULT_BASE_URL):
+        return SANDBOX_BASE_URL
+    return configured or DEFAULT_BASE_URL
