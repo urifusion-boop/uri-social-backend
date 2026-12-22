@@ -243,7 +243,7 @@ async def cancel(db, business_id: str, order_id: str, reason: str, actor: str, r
     if job["status"] == BOOKING:
         raise DeliveryError("The rider is still being booked. Try again in a moment.", 409, "booking")
     fresh = await relay.get(job["chowdeck_reference"])
-    if fresh.get("status") not in CANCELLABLE:
+    if (fresh.get("status") or job["status"]) not in CANCELLABLE:
         if fresh.get("status") and fresh["status"] != job["status"]:
             await refresh(db, job, relay)
         raise DeliveryError("The rider has already picked this order up, so it can't be cancelled now.", 409, "picked_up")
@@ -288,6 +288,35 @@ async def poll_active(db, relay) -> int:
     return moved
 
 
+async def heard_from_chowdeck(db, payload, relay) -> str:
+    """Chowdeck's webhook says something changed. What it says is never taken as fact: we ask Chowdeck's API for the
+    delivery with our own key, so a forged or replayed call can at most make us look again."""
+    body = payload.get("payload") if isinstance(payload, dict) and isinstance(payload.get("payload"), dict) else payload
+    ref = str((body or {}).get("reference") or "").strip() if isinstance(body, dict) else ""
+    if not ref:
+        return "no_reference"
+    ours = [{"_id": ref[4:]}] if ref.startswith("uri-") else []          # the reference we gave Chowdeck when booking
+    job = await db[JOBS].find_one({"$or": [{"chowdeck_reference": ref}, *ours]})
+    if not job:
+        return "unknown"
+    if job["status"] in TERMINAL:
+        return "already_done"
+    after = await refresh(db, job, relay)
+    return after["status"]
+
+
+async def lease(db, name: str, seconds: int) -> bool:
+    """True for exactly one server copy per period: every copy runs the tracker, only one should do each round."""
+    from datetime import timedelta
+    now = utcnow()
+    try:
+        await db[LOCKS].find_one_and_update({"_id": name, "until": {"$lt": now}},
+                                            {"$set": {"until": now + timedelta(seconds=seconds)}}, upsert=True)
+        return True
+    except DuplicateKeyError:
+        return False
+
+
 async def check_wallet(relay, threshold: int, alert) -> bool:
     """Uri's own Chowdeck wallet pays every rider; if it runs dry, every booking fails. Tell the team early."""
     kobo = await relay.wallet_balance()
@@ -316,17 +345,16 @@ async def run_tracker(get_db) -> None:
         except Exception:
             pass
 
-    tick = 0
     while True:
         await asyncio.sleep(POLL_SECONDS)
         if not getattr(settings, "CHOWDECK_API_KEY", ""):
             continue
         try:
-            relay = default_client()
-            await poll_active(get_db(), relay)
-            if tick % WALLET_CHECK_EVERY == 0:
+            relay, db = default_client(), get_db()
+            if await lease(db, "tracker:poll", POLL_SECONDS - 10):
+                await poll_active(db, relay)
+            if await lease(db, "tracker:wallet", POLL_SECONDS * WALLET_CHECK_EVERY - 10):
                 ngn = getattr(settings, "DELIVERY_WALLET_ALERT_NGN", None) or DEFAULT_WALLET_ALERT_NGN
                 await check_wallet(relay, int(ngn) * 100, alert)
         except Exception as e:
             print(f"[Delivery] tracker pass failed: {e}", flush=True)
-        tick += 1
