@@ -11,7 +11,7 @@ from app.agents.orders import service as orders, updates
 from app.agents.orders.models import OrderError
 from app.agents.orders.router import _db_ready
 
-from . import codes, fees, money_in, pickup, service, switches, test_order
+from . import codes, fees, insights, money_in, pickup, service, switches, test_order
 from .payments import accounts, flow
 
 router = APIRouter(prefix="/checkout", tags=["Checkout"])
@@ -32,7 +32,9 @@ def _fail(e: OrderError):
 async def show(token: str, response: Response, x_checkout_key: str = Header(default=""), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
     _private(response)
     try:
-        await flow.refresh(db, await orders.get_by_token(db, token))
+        order = await orders.get_by_token(db, token)
+        await service.opened(db, order)
+        await flow.refresh(db, order)
         return await service.view(db, await orders.get_by_token(db, token), x_checkout_key)
     except OrderError as e:
         _fail(e)
@@ -200,6 +202,16 @@ async def uri_fees(before: str = "", ctx: Ctx = Depends(_ctx), db: AsyncIOMotorD
     """What the business owes Uri, newest line first. before: the `next` of the page above."""
     _manager(ctx)
     return await fees.statement(db, ctx["business_id"], True, before)
+
+
+@settings_router.get("/insights")
+async def sales_insights(days: int = 30, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """Sales from chats over the last 7, 30 or 90 days: totals, each step from asking to delivery, apps, why people didn't pay."""
+    _manager(ctx)
+    try:
+        return await insights.sales(db, ctx["business_id"], days)
+    except OrderError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
 
 
 @settings_router.get("/money-in")

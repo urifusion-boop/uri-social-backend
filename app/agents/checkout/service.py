@@ -226,6 +226,12 @@ async def _after_sale(db, order: dict, mine: bool) -> dict:
     }
 
 
+async def opened(db, order: dict) -> None:
+    """The first time the order page was opened, for Insights. Written once."""
+    if not order.get("opened_at"):
+        await db[ORDERS].update_one({"_id": order["_id"], "opened_at": None}, {"$set": {"opened_at": utcnow()}})
+
+
 async def view(db, order: dict, key: str = "") -> dict:
     now, details = utcnow(), await business.for_customers(db, order["business_id"])
     lines = [await _line(db, order, line, now) for line in order["lines"]]
