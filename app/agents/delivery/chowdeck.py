@@ -21,7 +21,7 @@ class ChowdeckError(Exception):
 
 
 def local_phone(raw: str) -> str:
-    """Chowdeck wants an 11-digit Nigerian number (0801...), sent with country_code +234."""
+    """Chowdeck wants an 11-digit Nigerian number (0801...), sent with country_code "NG"."""
     digits = re.sub(r"\D", "", raw or "")
     if digits.startswith("234") and len(digits) == 13:
         digits = "0" + digits[3:]
@@ -33,7 +33,8 @@ def local_phone(raw: str) -> str:
 
 
 def _contact(c: dict) -> dict:
-    return {"name": c["name"], "phone": c["phone"], "country_code": "+234"}
+    # ISO 3166-1 alpha-2, as Relay's create-delivery schema asks; "+234" is refused as "Invalid phone number".
+    return {"name": c["name"], "phone": c["phone"], "country_code": "NG"}
 
 
 class RelayClient:

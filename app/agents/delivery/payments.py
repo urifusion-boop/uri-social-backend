@@ -62,7 +62,9 @@ class DeliveryTopups:
             d = data.get("data") or {}
             return {"reference": reference, "amount_ngn": amount_ngn, "checkout_url": d.get("checkout_url") or d.get("authorization_url")}
         await self._db[TOPUPS].update_one({"_id": reference}, {"$set": {"status": "failed", "squad_response": data}})
-        raise DeliveryError("Squad couldn't start the payment. Try again.", 502, "squad_failed")
+        why = str(data.get("message") or "").strip()[:200] if isinstance(data, dict) else ""
+        print(f"[delivery] Squad refused top-up {reference}: HTTP {resp.status_code} {why or data!r}")
+        raise DeliveryError(f"Squad couldn't start the payment{': ' + why if why else ''}. Try again.", 502, "squad_failed")
 
     async def confirm(self, reference: str, business_id: Optional[str] = None) -> dict:
         query = {"_id": reference, **({"business_id": business_id} if business_id else {})}
