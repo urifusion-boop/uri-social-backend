@@ -676,19 +676,36 @@ async def keep(db, business_id: str, order_id: str, note: str, actor: str) -> di
     return won
 
 
-async def request_refund(db, business_id: str, order_id: str, amount: int, reason: str, actor: str) -> dict:
-    """A request only. The order's payment position changes when the provider confirms the refund."""
+async def request_refund(db, business_id: str, order_id: str, amount: int, reason: str, actor: str, asking: bool = False) -> dict:
+    """A request only. The order's payment position changes when the provider confirms the refund.
+    `asking`: above what this person may refund alone, so it waits for someone allowed to approve it."""
     order = await get_order(db, business_id, order_id)
     amount = positive_int(amount, "Amount")
     open_refunds = sum(r["amount"] for r in await db[REFUNDS].find(
-        {"order_id": order_id, "status": {"$in": ["requested", "completed"]}}).to_list(100))
+        {"order_id": order_id, "status": {"$in": ["asking", "requested", "completed"]}}).to_list(100))
     if amount + open_refunds > order["paid_amount"]:
         raise OrderError("That's more than has been paid.", 409, "over_refund")
+    status = "asking" if asking else "requested"
     doc = {"_id": uuid.uuid4().hex, "business_id": business_id, "order_id": order_id, "amount": amount, "reason": reason[:300],
-           "status": "requested", "requested_by": actor, "created_at": utcnow()}
+           "status": status, "requested_by": actor, "created_at": utcnow()}
     await db[REFUNDS].insert_one(doc)
-    await _log(db, order, "refund_status_changed", actor, {"status": "requested", "amount": amount})
+    await _log(db, order, "refund_status_changed", actor, {"status": status, "amount": amount})
     return doc
+
+
+async def decide_refund(db, business_id: str, order_id: str, refund_id: str, approve: bool, note: str, actor: str) -> dict:
+    """Someone allowed to approves or declines a refund that was asked for. Only one answer counts."""
+    order = await get_order(db, business_id, order_id)
+    status = "requested" if approve else "declined"
+    won = await db[REFUNDS].find_one_and_update(
+        {"_id": refund_id, "order_id": order_id, "business_id": business_id, "status": "asking"},
+        {"$set": {"status": status, "decided_by": actor, "decided_at": utcnow(), "decision_note": " ".join((note or "").split())[:300]}},
+        return_document=ReturnDocument.AFTER)
+    if not won:
+        raise OrderError("Nobody is waiting for an answer on this refund.", 409, "not_asking")
+    await _log(db, order, "refund_status_changed", actor, {"status": "approved" if approve else "declined", "amount": won["amount"],
+                                                            "refund_id": refund_id})
+    return won
 
 
 async def complete_refund(db, business_id: str, order_id: str, refund_id: str, provider_reference: str, actor: str) -> dict:
