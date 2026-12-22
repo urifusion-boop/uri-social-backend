@@ -649,8 +649,8 @@ async def cancel(db, business_id: str, order_id: str, reason: str, actor: str, r
         return order
     if order["status"] == COMPLETED:
         raise OrderError("A completed order can't be cancelled. Request a refund instead.", 409, "completed")
-    from app.agents.checkout.riders import flow as riders
-    await riders.stop(db, order, reason)                         # nobody collects a cancelled order; raises if it's too late
+    from app.agents.delivery import service as delivery
+    await delivery.call_off(db, order, reason, actor)            # nobody collects a cancelled order; raises if it's too late
     released, kept = await _release_lines(db, order, reason, actor)
     paid = (await get_order(db, business_id, order_id))["paid_amount"]
     await db[ORDERS].update_one({"_id": order_id}, {"$set": {

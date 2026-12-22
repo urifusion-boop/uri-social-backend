@@ -221,9 +221,6 @@ class Settings(BaseSettings):
     # Uri's 2% is owed on sales confirmed from this day (YYYY-MM-DD). Empty: not charged, except on staging.
     URI_FEES_FROM: str = ""
 
-    # Chowdeck Relay, for delivery prices on staging. Never books a rider there.
-    CHOWDECK_RELAY_KEY: Optional[str] = None
-
     # Live credentials (for production)
     SQUAD_LIVE_SECRET_KEY: Optional[str] = None
     SQUAD_LIVE_PUBLIC_KEY: Optional[str] = None
