@@ -43,6 +43,8 @@ def test_instagram_buyers_choose_whatsapp_or_email(env):
 def test_messenger_can_keep_the_chat_and_a_shop_without_whatsapp_offers_email(env):
     _, url = opened(env, "facebook", whatsapp=False)
     assert env.get(url).json()["updates"]["options"] == ["chat", "email"]
+    _, ig_url = opened(env, "instagram", whatsapp=False)
+    assert env.get(ig_url).json()["updates"] is None and save(env, ig_url).status_code == 200, "only email: nothing to ask, email stays optional"
     _, wa_url = opened(env, "whatsapp", whatsapp=False)
     assert env.get(wa_url).json()["updates"] is None, "a WhatsApp chat carries its own updates"
 
