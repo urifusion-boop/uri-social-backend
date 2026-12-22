@@ -700,8 +700,11 @@ async def get_business_details(
     brand_ctx: dict = Depends(get_active_brand_context),
 ) -> dict:
     """Payments, delivery, returns, location: what Jane tells customers without asking anyone."""
+    from app.agents.orders import permissions
     from . import business
+    role = await permissions.role_of(db, brand_ctx)
     return {"details": await business.load(db, brand_ctx.get("brand_id")),
+            "can_change_payments": await permissions.can_change_payments(db, brand_ctx.get("brand_id"), role),
             "fields": {s: {k: label for k, (label, _) in f.items()} for s, f in business.FIELDS.items()},
             "titles": business.TITLES,
             "method_types": {k: {"title": t, "fields": {f: label for f, (label, _) in fields.items()}}
@@ -714,8 +717,14 @@ async def put_business_details(
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
     brand_ctx: dict = Depends(get_active_brand_context),
 ) -> dict:
+    from app.agents.orders import permissions
     from . import business
-    saved = await business.save(db, brand_ctx.get("brand_id"), payload, brand_ctx.get("user_id", ""))
+    role = await permissions.role_of(db, brand_ctx)
+    try:
+        saved = await business.save(db, brand_ctx.get("brand_id"), payload, brand_ctx.get("user_id", ""),
+                                    payments_ok=await permissions.can_change_payments(db, brand_ctx.get("brand_id"), role))
+    except business.NotAllowed:
+        raise HTTPException(status_code=403, detail="Only the owner can change how customers pay you.")
     return {"details": saved}
 
 

@@ -19,9 +19,9 @@ import os
 from fastapi import Request
 
 
-from . import notify, progress, returns, service
+from . import notify, permissions, progress, returns, service
 from .indexes import ensure_indexes
-from .models import OPEN, OrderError
+from .models import OPEN, REFUNDS, OrderError, positive_int
 
 router = APIRouter(prefix="/orders", tags=["Orders"])
 
@@ -264,12 +264,18 @@ async def keep_order(order_id: str, body: dict = Body(default={}), ctx: Ctx = De
 @router.post("/{order_id}/refund-requests", status_code=201)
 async def refund_request(order_id: str, body: dict = Body(...), ctx: Ctx = Depends(_ctx),
                          db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
-    _manager(ctx)
+    """Within this person's limit it goes ahead; above it, it waits for someone allowed to approve it."""
     try:
-        return _clean(await service.request_refund(db, ctx["business_id"], order_id, body.get("amount"),
-                                                   str(body.get("reason") or ""), ctx["user_id"]))
+        amount = positive_int(body.get("amount"), "Amount")
+        order = await service.get_order(db, ctx["business_id"], order_id)
+        asking = not await permissions.can_refund(db, ctx["business_id"], ctx["role"], order_id, amount)
+        doc = await service.request_refund(db, ctx["business_id"], order_id, amount, str(body.get("reason") or ""), ctx["user_id"], asking)
     except OrderError as e:
         _fail(e)
+    if asking:
+        await permissions.tell_owner(db, ctx["business_id"], f"Refund to approve on {order['order_number']}",
+                                     f"Someone in your team asked to refund ₦{amount / 100:,.0f}. Approve or decline it on the order.")
+    return _clean(doc)
 
 
 @router.post("/{order_id}/returns", status_code=201)
@@ -325,5 +331,26 @@ async def order_notifications(order_id: str, ctx: Ctx = Depends(_ctx), db: Async
 async def order_events(order_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
     try:
         return {"events": _clean(await service.timeline(db, ctx["business_id"], order_id))}
+    except OrderError as e:
+        _fail(e)
+
+
+# After /refunds/{id}/complete, which this path would otherwise catch.
+@router.post("/{order_id}/refunds/{refund_id}/{decision}")
+async def decide_refund(order_id: str, refund_id: str, decision: str, body: dict = Body(default={}), ctx: Ctx = Depends(_ctx),
+                        db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """approve or decline a refund someone asked for. Only a person who could have sent it alone may answer."""
+    if decision not in ("approve", "decline"):
+        raise HTTPException(status_code=404, detail="Unknown action.")
+    asked = await db[REFUNDS].find_one({"_id": refund_id, "order_id": order_id, "business_id": ctx["business_id"]})
+    if not asked:
+        raise HTTPException(status_code=404, detail="Refund not found.")
+    if asked.get("requested_by") == ctx["user_id"] and ctx["role"] != permissions.OWNER:
+        raise HTTPException(status_code=403, detail="Someone else has to answer your own request.")
+    if not await permissions.can_refund(db, ctx["business_id"], ctx["role"], order_id, asked["amount"], leave_out=refund_id):
+        raise HTTPException(status_code=403, detail="This refund is above what you can approve. The owner can.")
+    try:
+        return _clean(await service.decide_refund(db, ctx["business_id"], order_id, refund_id, decision == "approve",
+                                                  str(body.get("note") or ""), ctx["user_id"]))
     except OrderError as e:
         _fail(e)

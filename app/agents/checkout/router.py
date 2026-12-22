@@ -7,6 +7,7 @@ from fastapi import APIRouter, Body, Depends, File, Header, HTTPException, Reque
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.catalog.router import Ctx, _ctx, _manager
+from app.agents.orders import permissions
 from app.agents.orders import service as orders, updates
 from app.agents.orders.models import OrderError
 from app.agents.orders.router import _db_ready
@@ -181,14 +182,19 @@ async def squad_webhook(request: Request, db: AsyncIOMotorDatabase = Depends(_db
 
 # ── the business's side ──────────────────────────────────────────────────────
 
+async def _payments(db, ctx: Ctx) -> None:
+    if not await permissions.can_change_payments(db, ctx["business_id"], ctx["role"]):
+        raise HTTPException(status_code=403, detail="Only the owner can change where money goes.")
+
+
 @settings_router.get("/payouts")
 async def payouts(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
-    return await accounts.view(db, ctx["business_id"], ctx["role"] in ("owner", "manager"))
+    return await accounts.view(db, ctx["business_id"], await permissions.can_change_payments(db, ctx["business_id"], ctx["role"]))
 
 
 @settings_router.put("/payouts")
 async def save_payouts(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
-    _manager(ctx)
+    await _payments(db, ctx)
     try:
         shop = (await service._shop(db, ctx["business_id"]))["name"]
         await accounts.save(db, ctx["business_id"], body, shop, ctx["user_id"])
@@ -212,6 +218,23 @@ async def sales_insights(days: int = 30, ctx: Ctx = Depends(_ctx), db: AsyncIOMo
         return await insights.sales(db, ctx["business_id"], days)
     except OrderError as e:
         raise HTTPException(status_code=e.status, detail=e.detail)
+
+
+@settings_router.get("/team-rules")
+async def team_rules(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """Who can do what. Everyone in the team may read it, to know what they can do; only the owner changes it."""
+    return await permissions.view(db, ctx["business_id"], ctx["role"], ctx["user_id"])
+
+
+@settings_router.put("/team-rules")
+async def save_team_rules(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    if ctx["role"] != permissions.OWNER:
+        raise HTTPException(status_code=403, detail="Only the owner can change who can do what.")
+    try:
+        await permissions.save(db, ctx["business_id"], body, ctx["user_id"])
+    except OrderError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
+    return await permissions.view(db, ctx["business_id"], ctx["role"], ctx["user_id"])
 
 
 @settings_router.get("/money-in")
