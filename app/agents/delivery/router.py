@@ -141,7 +141,9 @@ async def chowdeck_webhook(request: Request, db: AsyncIOMotorDatabase = Depends(
     import json
     from app.core.config import settings
     raw = await request.body()
-    secret = (getattr(settings, "CHOWDECK_WEBHOOK_SECRET", "") or "").strip()
+    key = (getattr(settings, "CHOWDECK_API_KEY", "") or "").strip()
+    # In Chowdeck's sandbox the signing secret shown in the console is the test key itself.
+    secret = (getattr(settings, "CHOWDECK_WEBHOOK_SECRET", "") or "").strip() or (key if key.startswith("sk_test_") else "")
     if secret:
         sent = (request.headers.get("x-chowdeck-signature") or "").strip()
         want = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
