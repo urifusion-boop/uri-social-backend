@@ -24,6 +24,15 @@ def _money(minor: int, currency: str) -> str:
     return f"{symbol}{minor / 100:,.0f}" if minor % 100 == 0 else f"{symbol}{minor / 100:,.2f}"
 
 
+def _see_you(order: dict) -> str:
+    at = (order.get("delivery") or {}).get("pickup_at")
+    if not at:
+        return ""
+    from app.agents.checkout.pickup import label
+    day, hour = label(at).split(" ", 1)
+    return f" See you {day.lower() if day in ('Today', 'Tomorrow') else 'on ' + day} at {hour}."
+
+
 def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay: bool = True) -> tuple[str, str]:
     """(dedupe key, customer text); an empty text means nothing to send.
 
@@ -69,7 +78,7 @@ def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay:
             pin = (order.get("delivery") or {}).get("pin")
             rider += f"\nGive the rider this code when it arrives: {pin}." if pin else ""
         text = {"processing": f"{your} is being prepared.",
-                "packed": f"{your} is ready. You can come and pick it up." if pickup else f"{your} is packed and will be on its way soon.",
+                "packed": f"{your} is ready. You can come and pick it up.{_see_you(order)}" if pickup else f"{your} is packed and will be on its way soon.",
                 "on_the_way": f"{your} is on its way! Please keep your phone close so the rider can reach you.{rider}",
                 "fulfilled": f"Your order {n} is complete. Thank you! If anything isn't right, just tell us here.",
                 "delivery_failed": f"There was a problem delivering order {n}. We'll be in touch to sort it out."}.get(status, "")

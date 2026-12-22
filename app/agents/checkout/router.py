@@ -11,7 +11,7 @@ from app.agents.orders import service as orders, updates
 from app.agents.orders.models import OrderError
 from app.agents.orders.router import _db_ready
 
-from . import codes, fees, service, switches
+from . import codes, fees, pickup, service, switches, test_order
 from .payments import accounts, flow
 
 router = APIRouter(prefix="/checkout", tags=["Checkout"])
@@ -75,6 +75,16 @@ async def payment_sent(token: str, response: Response, x_checkout_key: str = Hea
     _private(response)
     try:
         return await service.view(db, await service.claim_payment(db, token), x_checkout_key)
+    except OrderError as e:
+        _fail(e)
+
+
+@router.post("/{token}/test-pay")
+async def test_pay(token: str, response: Response, x_checkout_key: str = Header(default=""), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """"Pay (test)" on a test order. Refused on any real order."""
+    _private(response)
+    try:
+        return await service.view(db, await test_order.pretend_payment(db, await orders.get_by_token(db, token)), x_checkout_key)
     except OrderError as e:
         _fail(e)
 
@@ -197,6 +207,31 @@ async def pay_uri_fees(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depe
     _manager(ctx)
     try:
         return {"url": await fees.pay(db, ctx["business_id"], ctx["user_id"])}
+    except OrderError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
+
+
+@settings_router.get("/pickup-hours")
+async def pickup_hours(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """The days and hours customers can come for a pickup. No days: customers aren't asked for a time."""
+    return {**await pickup.read(db, ctx["business_id"]), "can_edit": ctx["role"] in ("owner", "manager")}
+
+
+@settings_router.put("/pickup-hours")
+async def save_pickup_hours(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """{days: [0..6] (Monday is 0), from: "09:00", to: "18:00"}"""
+    _manager(ctx)
+    try:
+        return {**await pickup.save(db, ctx["business_id"], body, ctx["user_id"]), "can_edit": True}
+    except OrderError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
+
+
+@settings_router.post("/test-order", status_code=201)
+async def place_test_order(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """A real order page for one of the shop's own products, where nothing real happens. {url}: open it."""
+    try:
+        return await test_order.start(db, ctx["business_id"], ctx["user_id"])
     except OrderError as e:
         raise HTTPException(status_code=e.status, detail=e.detail)
 
