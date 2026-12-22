@@ -275,12 +275,14 @@ async def confirm(db, business_id: str, order_id: str, customer_accepted: Any, a
             if fresh["unit_amount"] is not None and fresh["unit_amount"] != line["unit_amount"]:     # None: the shop quoted this one by hand
                 raise OrderError("A price changed since this order was prepared. Review and send it again.", 409, "price_changed")
             line["snapshot"] = fresh["snapshot"]
-        made = await _reserve_all(db, order, actor)
+        made = [] if order.get("test") else await _reserve_all(db, order, actor)     # a test order holds no stock
     except Exception:
         await db[ORDERS].update_one({"_id": order_id}, {"$set": {"status": claimed["status"]}})
         raise
     for line, res in zip(lines, made):
         line["reservation_id"], line["fulfilment_status"] = res["_id"], QUEUED
+    for line in lines if order.get("test") else []:
+        line["fulfilment_status"] = QUEUED
     paid_now = order["total"] == 0
     await db[ORDERS].update_one({"_id": order_id}, {"$set": {
         "status": CONFIRMED, "lines": lines, "fulfilment_status": QUEUED, "confirmed_at": now, "accepted_at": now,

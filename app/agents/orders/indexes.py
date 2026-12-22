@@ -16,6 +16,7 @@ async def ensure_indexes(db) -> None:
         (ORDERS, [("number_scope", 1)], {"unique": True, "sparse": True, "name": "order_number"}),
         (ORDERS, [("public_token", 1)], {"unique": True, "sparse": True, "name": "order_token"}),
         (ORDERS, [("business_id", 1), ("created_at", -1)], {"name": "order_recent"}),
+        (ORDERS, [("status", 1), ("updated_at", 1)], {"name": "order_status_updated"}),     # bags left behind
         (PAYMENTS, [("txn_scope", 1)], {"unique": True, "sparse": True, "name": "payment_txn"}),
         (PAYMENTS, [("reference", 1)], {"unique": True, "sparse": True, "name": "payment_ref"}),
         (PAYMENTS, [("applied", 1)], {"sparse": True, "name": "payment_applied"}),

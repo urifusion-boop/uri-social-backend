@@ -262,6 +262,8 @@ async def checklist(db, workspace_id: str) -> dict:
     with_photo = await db[ITEMS].count_documents({"business_id": workspace_id, "status": "active",
                                                   "images.0": {"$exists": True}})
     voice = await db[PROFILES].count_documents({"workspace_id": workspace_id, "status": "published"})
+    tried = await db["orders"].count_documents({"business_id": workspace_id, "test": True,
+                                                "status": {"$in": ["confirmed", "in_progress", "completed"]}})
 
     def item(key, title, done, why, important=False, detail="", where=""):
         return {"key": key, "title": title, "done": bool(done), "why": why, "important": important,
@@ -286,6 +288,8 @@ async def checklist(db, workspace_id: str) -> dict:
         item("voice", "Jane's Brand Voice", voice, "How Jane sounds when she writes."),
         item("auto_reply", "Turn on Jane's replies", settings.get("auto_reply_enabled"),
              "Until then Jane only writes drafts for you."),
+        item("test_order", "Place a test order", tried,
+             "See what your customers see, from the bag to paying. No real money moves."),
     ]
     done = sum(1 for i in items if i["done"])
     return {"items": items, "done": done, "total": len(items),

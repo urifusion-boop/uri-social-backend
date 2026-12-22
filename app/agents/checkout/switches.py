@@ -14,7 +14,7 @@ PAUSED, CHANNEL_OFF = "paused", "channel_off"
 
 async def read(db, business_id: str) -> dict:
     row = await db[SETTINGS].find_one({"_id": business_id}) or {}
-    return {"buttons": row.get("buttons", True), "paused": bool(row.get("paused")),
+    return {"buttons": row.get("buttons", True), "paused": bool(row.get("paused")), "bag_reminder": bool(row.get("bag_reminder")),
             "channels_off": [c for c in row.get("channels_off") or [] if c in CHANNELS], "on_delivery": bool(row.get("on_delivery"))}
 
 
@@ -32,7 +32,7 @@ async def stopped_for(db, business_id: str, channel: str) -> str:
 async def save(db, business_id: str, body: Any, actor: str) -> None:
     """Only the switches sent change; one left out keeps what it had."""
     body, change = body if isinstance(body, dict) else {}, {}
-    for key in ("buttons", "paused", "on_delivery"):
+    for key in ("buttons", "paused", "on_delivery", "bag_reminder"):
         if key in body:
             if not isinstance(body[key], bool):
                 raise OrderError(f"{key} must be true or false.", 422, "bad_switch")
