@@ -43,6 +43,9 @@ def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay:
         if order["payment_status"] == "partially_paid":
             return f"part:{order['paid_amount']}", (f"We've received {_money(order['paid_amount'], cur)} for order {n}. "
                                                     f"The balance of {_money(order['due_amount'], cur)} is still due.")
+    if kind == "pay_on_delivery":
+        when = "pick it up" if way(order) == "pickup" else "it arrives"
+        return "cod", f"Got it. You'll pay {_money(order['due_amount'], cur)} for order {n} when {when}. We'll let you know as it moves."
     if kind == "payment_overpaid":
         return f"over:{payload.get('payment_id')}", (f"We received {_money(payload.get('extra', 0), cur)} more than you owed for order {n}. "
                                                      "We'll send the extra back to you.")
