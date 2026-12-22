@@ -54,7 +54,7 @@ def since() -> Optional[datetime]:
 def _counts(order: dict) -> bool:
     """Sales Uri brought in: from a chat, or through the checkout page. One the shop only typed in for its records is free."""
     start, at = since(), order.get("confirmed_at")
-    return bool(start and at and at.replace(tzinfo=None) >= start and order["currency"] == CURRENCY
+    return bool(start and at and not order.get("test") and at.replace(tzinfo=None) >= start and order["currency"] == CURRENCY
                 and (order.get("source") == "onebox" or order.get("details_at")))
 
 

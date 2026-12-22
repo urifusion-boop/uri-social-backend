@@ -21,7 +21,7 @@ from app.agents.catalog import availability, reservations
 from app.agents.catalog.items import effective_price, get_item, get_variant
 from app.agents.catalog.models import AWAITING, RESERVATIONS, CatalogError, iso, utcnow
 from app.agents.inbox import business
-from app.agents.checkout import codes, fees, switches
+from app.agents.checkout import codes, fees, pickup, switches
 from app.agents.checkout.payments import flow
 from app.agents.orders import progress, returns, service as orders
 from app.agents.orders.notify import _money
@@ -134,8 +134,13 @@ def _delivery_options(order: dict, details: dict) -> list[dict]:
 
 
 async def _ways(db, order: dict, details: dict) -> list[dict]:
-    """The shop's own ways: its delivery price, and pickup. A rider the shop books later is paid from its delivery balance."""
-    return _delivery_options(order, details)
+    """The shop's own ways: its delivery price, and pickup. A rider the shop books later is paid from its delivery balance.
+    Pickup comes with the times customers can choose, while they can still choose one."""
+    options = _delivery_options(order, details)
+    for o in options:
+        if o["method"] == "pickup" and _details_open(order):
+            o["times"] = pickup.slots(await pickup.read(db, order["business_id"]))
+    return options
 
 
 async def _awaiting_shop(db, order: dict) -> bool:
@@ -167,6 +172,8 @@ async def _pay(db, order: dict, details: dict) -> Optional[dict]:
         return None
     if await _awaiting_shop(db, order):
         return {"state": "shop_first", "methods": [], "note": "", "reference": ""}
+    if order.get("test"):
+        return {"state": "test", "methods": [], "note": "", "reference": "", "online": None, "on_delivery": ""}
     methods = _methods(order, details)
     note = (details.get("payments") or {}).get("note", "")
     online = await flow.offered(db, order)
@@ -229,9 +236,10 @@ async def view(db, order: dict, key: str = "") -> dict:
     mine, customer, place = knows_customer(order, key), order["customer"], order["delivery"]
     show = (lambda v: v) if mine else _hide
     has_details = bool(order.get("details_at"))
-    stopped = await switches.stopped_for(db, order["business_id"], order["customer"].get("channel", "")) if editable else ""
+    stopped = await switches.stopped_for(db, order["business_id"], order["customer"].get("channel", "")) if editable and not order.get("test") else ""
     return {
         "shop": await _shop(db, order["business_id"]), "channel": customer.get("channel", ""), "order_number": order["order_number"],
+        "test": bool(order.get("test")),
         "status": order["status"], "payment_status": order["payment_status"], "fulfilment_status": order["fulfilment_status"],
         "currency": order["currency"], **money, "paid_amount": order["paid_amount"],
         "due_amount": max(0, money["total"] - order["paid_amount"]), "refunded_amount": order.get("refunded_amount", 0),
@@ -241,7 +249,9 @@ async def view(db, order: dict, key: str = "") -> dict:
         "customer": {"name": customer.get("name", "") if mine or not has_details else customer.get("name", "").split(" ")[0],
                      "phone": show(customer.get("phone", "")), "email": customer.get("email", "") if mine else ("••••" if customer.get("email") else "")},
         "delivery": {"method": place.get("method", ""), "address": place.get("address", "") if mine else ("••••" if place.get("address") else ""),
-                     "landmark": place.get("instructions", "") if mine else ""},
+                     "landmark": place.get("instructions", "") if mine else "",
+                     "pickup_at": iso(place["pickup_at"]) if isinstance(place.get("pickup_at"), datetime) else None,
+                     "pickup_label": pickup.label(place["pickup_at"]) if isinstance(place.get("pickup_at"), datetime) else ""},
         "delivery_options": await _ways(db, order, details), "rider": _tracking(order, mine), "needs_address": _needs_address(order),
         "returns": (details.get("returns") or {}).get("policy", ""), "pay": await _pay(db, order, details),
         "payment_due_at": iso(order["payment_due_at"]) if order.get("payment_due_at") else None, "newer": await _newer(db, order),
@@ -382,6 +392,12 @@ async def save_details(db, token: str, raw: Any, key: str = "") -> tuple[dict, s
         raise CheckoutError("This order is already placed. Ask in the chat to change the address.", 409, "placed")
     options = await _ways(db, order, await business.for_customers(db, order["business_id"]))
     customer, delivery = _checked(order, raw, options)
+    hours = await pickup.read(db, order["business_id"])
+    if delivery.get("method") == "pickup" and hours["days"]:
+        at = pickup.chosen(hours, (raw or {}).get("pickup_at") if isinstance(raw, dict) else None)
+        if not at:
+            raise CheckoutError("Choose when you'll come.", 422, "details", {"pickup_at": "Choose when you'll come"})
+        delivery["pickup_at"] = at
     key = key if knows_customer(order, key) else secrets.token_urlsafe(24)
     changes: dict[str, Any] = {"customer": customer, "delivery": delivery, "details_at": utcnow(), "checkout_key": _hash(key)}
     if order["status"] in EDITABLE and options:
@@ -423,7 +439,7 @@ async def place(db, token: str, expected_total: Any) -> dict:
         raise CheckoutError("This order is closed. Ask in the chat to start a new one.", 409, "closed")
     if not order.get("details_at"):
         raise CheckoutError("Add your details first.", 422, "details")
-    if await switches.stopped_for(db, order["business_id"], order["customer"].get("channel", "")):
+    if not order.get("test") and await switches.stopped_for(db, order["business_id"], order["customer"].get("channel", "")):
         await _ready_but_stopped(db, order)
         raise CheckoutError("The shop isn't taking orders here right now. Your bag is saved and they know you're ready.", 409, "stopped")
     if any(line["needs_quote"] for line in order["lines"]):

@@ -114,6 +114,8 @@ async def book(db, business_id: str, order_id: str, actor: str, relay) -> dict:
     order = await _order(db, business_id, order_id)
     if order["status"] not in OPEN:
         raise DeliveryError("Only a confirmed order can be sent out for delivery.", 409, "not_open")
+    if order.get("test"):
+        raise DeliveryError("This is a test order, so no rider is booked for it.", 409, "test_order")
     address = ((order.get("delivery") or {}).get("address") or "").strip()
     if not address:
         raise DeliveryError("This order has no delivery address yet.", 400, "no_address")
