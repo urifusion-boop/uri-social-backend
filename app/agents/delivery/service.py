@@ -104,9 +104,19 @@ def _dropoff_contact(order: dict) -> dict:
 
 
 async def _end(db, job: dict, fields: dict) -> dict:
-    await db[JOBS].update_one({"_id": job["_id"]}, {"$set": {**fields, "updated_at": utcnow()}})
+    await db[JOBS].update_one({"_id": job["_id"]}, {"$set": {**fields, "updated_at": utcnow()}, "$unset": {"cancelling": ""}})
     await db[LOCKS].delete_one({"_id": job["order_id"], "job_id": job["_id"]})
     return await db[JOBS].find_one({"_id": job["_id"]})
+
+
+async def _move(db, job: dict, fields: dict) -> bool:
+    """What Chowdeck reports, written only if the booking is still where this check found it and nobody is cancelling
+    it. A check that read the booking before a cancel (the tracker, Chowdeck's webhook) can't write over the cancel."""
+    done = await db[JOBS].update_one({"_id": job["_id"], "status": job["status"], "cancelling": {"$ne": True}},
+                                     {"$set": {**fields, "updated_at": utcnow()}})
+    if done.modified_count and fields.get("status") in TERMINAL:
+        await db[LOCKS].delete_one({"_id": job["order_id"], "job_id": job["_id"]})
+    return bool(done.modified_count)
 
 
 async def book(db, business_id: str, order_id: str, actor: str, relay) -> dict:
@@ -185,7 +195,7 @@ async def _finish_booking(db, business_id: str, order_id: str, actor: str, job: 
 
 async def refresh(db, job: dict, relay) -> dict:
     """Ask Chowdeck where the rider is and move the order along when that changed."""
-    if job["status"] in TERMINAL or not job.get("chowdeck_reference"):
+    if job["status"] in TERMINAL or job.get("cancelling") or not job.get("chowdeck_reference"):
         return job
     fresh = await relay.get(job["chowdeck_reference"])
     status = fresh.get("status") or job["status"]
@@ -193,11 +203,9 @@ async def refresh(db, job: dict, relay) -> dict:
         return job
     fields = {"status": status, "tracking_url": fresh.get("tracking_url") or job.get("tracking_url", ""),
               "driver": fresh.get("driver") or job.get("driver") or {}}
-    if status in TERMINAL:
-        job = await _end(db, job, fields)
-    else:
-        await db[JOBS].update_one({"_id": job["_id"]}, {"$set": {**fields, "updated_at": utcnow()}})
-        job = await db[JOBS].find_one({"_id": job["_id"]})
+    if not await _move(db, job, fields):
+        return await db[JOBS].find_one({"_id": job["_id"]})        # it moved on meanwhile (a cancel): leave it
+    job = await db[JOBS].find_one({"_id": job["_id"]})
     order = await db[ORDERS].find_one({"_id": job["order_id"], "business_id": job["business_id"]})
     if not order:
         return job
@@ -266,10 +274,17 @@ async def cancel(db, business_id: str, order_id: str, reason: str, actor: str, r
             await refresh(db, job, relay)
         raise DeliveryError("The rider has already picked this order up, so it can't be cancelled now.", 409, "picked_up")
     from .chowdeck import ChowdeckError
+    # From here until it's done, status checks leave this booking alone: Chowdeck answers "cancelled" to them too.
+    claimed = await db[JOBS].update_one({"_id": job["_id"], "status": {"$nin": list(TERMINAL)}}, {"$set": {"cancelling": True}})
+    if not claimed.modified_count:
+        raise DeliveryError("This delivery has already ended.", 409, "ended")
     try:
         await relay.cancel(job["chowdeck_reference"], reason)
-    except ChowdeckError as e:
-        raise DeliveryError(f"Chowdeck couldn't cancel the rider: {e}", 502, "cancel_failed") from e
+    except Exception as e:
+        await db[JOBS].update_one({"_id": job["_id"]}, {"$unset": {"cancelling": ""}})     # still booked: track it again
+        if isinstance(e, ChowdeckError):
+            raise DeliveryError(f"Chowdeck couldn't cancel the rider: {e}", 502, "cancel_failed") from e
+        raise
     charged = int(job.get("charged") or 0)
     if charged:
         await balance.credit(db, business_id, charged, "refund", f"refund:{job['_id']}", order_id)

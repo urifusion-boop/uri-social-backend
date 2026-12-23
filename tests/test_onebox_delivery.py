@@ -260,6 +260,60 @@ def test_the_statement_shows_a_cancelled_rider_as_cancelled():
     run(go())
 
 
+async def _cancelled_cleanly(db, order):
+    job = await db[JOBS].find_one({})
+    assert job["status"] == "cancelled" and not job.get("needs_review")
+    assert (await db[ORDERS].find_one({"_id": order["_id"]}))["fulfilment_status"] != "delivery_failed"
+    assert not await db["order_notifications"].find_one({"text": {"$regex": "problem delivering"}})
+    assert await balance.get(db, W) == 500000
+
+
+def test_a_status_check_that_read_the_booking_before_a_cancel_cannot_undo_it():
+    # Staging, 23 Dec: the tracker (or Chowdeck's webhook) had loaded the booking, the business cancelled, then the
+    # check heard "cancelled" from Chowdeck (read as rejected) and wrote it over ours: "Delivery failed" and a
+    # "problem delivering" message to the customer for a rider the business had called off.
+    async def go():
+        db, order = await setup()
+        await service.book(db, W, order["_id"], "u", FakeRelay())
+        stale = await db[JOBS].find_one({})
+        await service.cancel(db, W, order["_id"], "Changed plans", "u", FakeRelay(status="awaiting_pickup"))
+        await service.refresh(db, stale, FakeRelay(status="rejected"))
+        await _cancelled_cleanly(db, order)
+    run(go())
+
+
+def test_a_status_check_that_lands_while_chowdeck_is_cancelling_cannot_undo_it():
+    async def go():
+        db, order = await setup()
+        await service.book(db, W, order["_id"], "u", FakeRelay())
+
+        class Racing(FakeRelay):
+            async def cancel(self, reference, reason):
+                # Chowdeck's webhook arrives before our cancel call has returned.
+                await service.refresh(db, await db[JOBS].find_one({}), FakeRelay(status="rejected"))
+                return await super().cancel(reference, reason)
+
+        await service.cancel(db, W, order["_id"], "Changed plans", "u", Racing(status="awaiting_pickup"))
+        await _cancelled_cleanly(db, order)
+    run(go())
+
+
+def test_a_cancel_that_never_reached_chowdeck_leaves_the_rider_tracked():
+    async def go():
+        db, order = await setup()
+        await service.book(db, W, order["_id"], "u", FakeRelay())
+
+        class Down(FakeRelay):
+            async def cancel(self, reference, reason):
+                raise httpx.ConnectTimeout("timed out")
+
+        with pytest.raises(Exception):
+            await service.cancel(db, W, order["_id"], "Changed plans", "u", Down(status="awaiting_pickup"))
+        moved = await service.refresh(db, await db[JOBS].find_one({}), FakeRelay(status="in_transit"))
+        assert moved["status"] == "in_transit"
+    run(go())
+
+
 def test_cancelling_after_pickup_is_refused():
     async def go():
         db, order = await setup()
