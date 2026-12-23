@@ -3,6 +3,7 @@ balance. Chowdeck's own price and fee ids never leave the server, only the price
 from __future__ import annotations
 
 from typing import Any, Optional
+from uuid import uuid4
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -76,6 +77,23 @@ async def get_balance(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depen
     rows = await service.statement(db, ctx["business_id"])
     return {"balance": await balance.get(db, ctx["business_id"]), "currency": "NGN", "margin_pct": service.margin_pct(),
             "history": [_clean(r) for r in rows]}
+
+
+TEST_CREDIT_MAX_NGN = 100_000
+
+
+@router.post("/balance/test-credit")
+async def test_credit(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
+    """Staging only: fund the balance without Squad, whose sandbox card has a daily limit. Missing when Squad is live."""
+    from app.core.config import settings
+    if str(getattr(settings, "SQUAD_MODE", "live")).lower() != "sandbox":
+        raise HTTPException(status_code=404, detail="Not Found")
+    _manager(ctx)
+    amount = body.get("amount_ngn")
+    if not isinstance(amount, int) or isinstance(amount, bool) or not 0 < amount <= TEST_CREDIT_MAX_NGN:
+        raise HTTPException(status_code=400, detail=f"amount_ngn must be a whole number from 1 to {TEST_CREDIT_MAX_NGN}.")
+    now = await balance.credit(db, ctx["business_id"], amount * 100, "adjustment", f"test-credit:{uuid4().hex}")
+    return {"balance": now, "currency": "NGN"}
 
 
 @router.post("/topups")
