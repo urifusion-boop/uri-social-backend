@@ -7473,6 +7473,9 @@ async def _generate_image_bg(
                 override_reference_image=v2_override_reference_image,
                 product_upload=reference_image if v2_override_reference_image else None,
                 post_text=content or "",
+                carousel_id=carousel_id if post_type == "carousel" else None,
+                slide_index=slide_index if post_type == "carousel" else None,
+                total_slides=total_slides if post_type == "carousel" else None,
             )
             # generate_image_with_v2_guide() returns its own {"success", "image_url",
             # ...} shape (also used as-is by the standalone /custom-guides-v2/generate
