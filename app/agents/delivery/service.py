@@ -236,6 +236,24 @@ async def latest_job(db, business_id: str, order_id: str) -> Optional[dict]:
     return rows[0] if rows else None
 
 
+async def statement(db, business_id: str, limit: int = 50) -> list[dict]:
+    """The balance history, newest first. A rider charge or refund carries its booking's status, so a booking that
+    failed (charged, then refunded at once) can read as "not charged" rather than as money taken and given back."""
+    rows = await balance.history(db, business_id, limit)
+    job_of = {r["_id"]: r["reference"].split(":", 1)[1] for r in rows
+              if r.get("kind") in ("charge", "refund") and ":" in str(r.get("reference") or "")}
+    found = await db[JOBS].find({"_id": {"$in": list(set(job_of.values()))}, "business_id": business_id},
+                                {"status": 1}).to_list(None) if job_of else []
+    status = {j["_id"]: j["status"] for j in found}
+    out = []
+    for r in rows:
+        row = {k: r.get(k) for k in ("kind", "amount", "balance_after", "order_id", "created_at")}
+        if r["_id"] in job_of:
+            row["booking"] = status.get(job_of[r["_id"]])
+        out.append(row)
+    return out
+
+
 async def cancel(db, business_id: str, order_id: str, reason: str, actor: str, relay) -> dict:
     job = await active_job(db, business_id, order_id)
     if not job:
