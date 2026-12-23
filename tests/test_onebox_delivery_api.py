@@ -98,3 +98,36 @@ def test_another_business_cannot_book_my_order(env):
     order_id = _order(env)
     env.who["brand_id"] = "b2"
     assert env.post(f"/delivery/orders/{order_id}/book").status_code == 404
+
+
+def test_sandbox_test_credit_adds_an_adjustment(env, monkeypatch):
+    monkeypatch.setattr("app.core.config.settings.SQUAD_MODE", "sandbox")
+    res = env.post("/delivery/balance/test-credit", json={"amount_ngn": 10000})
+    assert res.status_code == 200, res.text
+    assert res.json()["balance"] == 1000000
+    body = env.get("/delivery/balance").json()
+    assert body["balance"] == 1000000
+    assert [(h["kind"], h["amount"]) for h in body["history"]] == [("adjustment", 1000000)]
+
+
+def test_test_credit_is_refused_when_squad_is_live(env, monkeypatch):
+    monkeypatch.setattr("app.core.config.settings.SQUAD_MODE", "live")
+    assert env.post("/delivery/balance/test-credit", json={"amount_ngn": 10000}).status_code == 404
+    assert env.get("/delivery/balance").json()["balance"] == 0
+
+
+def test_test_credit_needs_a_sensible_amount(env, monkeypatch):
+    monkeypatch.setattr("app.core.config.settings.SQUAD_MODE", "sandbox")
+    for bad in (0, -5, "10000", 100001, True):
+        assert env.post("/delivery/balance/test-credit", json={"amount_ngn": bad}).status_code == 400, bad
+    assert env.get("/delivery/balance").json()["balance"] == 0
+
+
+def test_staff_cannot_add_test_credit(env, monkeypatch):
+    monkeypatch.setattr("app.core.config.settings.SQUAD_MODE", "sandbox")
+
+    async def not_admin(*a, **k):
+        return False
+    monkeypatch.setattr("app.services.AgencyService.AgencyService.is_agency_admin", not_admin)
+    env.who["agency_id"] = "a1"
+    assert env.post("/delivery/balance/test-credit", json={"amount_ngn": 10000}).status_code == 403
