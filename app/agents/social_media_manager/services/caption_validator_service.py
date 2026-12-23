@@ -123,6 +123,32 @@ class CaptionValidatorService:
     ]
 
     @staticmethod
+    def without_dashes(text: Any) -> Any:
+        """The text with dashes used as punctuation rewritten the way a person would type it: "10–12" and
+        "Mon–Fri" become "10 to 12" / "Mon to Fri", any other — or – becomes a comma. The fix prompt above
+        asks the model to remove them, but a reply can still come back with one, so this runs last on
+        every caption and slide. Hyphenated words ("2-day", "follow-up") and list bullets are left alone."""
+        if not isinstance(text, str) or ("—" not in text and "–" not in text and " -- " not in text):
+            return text
+        links: List[str] = []
+
+        def keep(m):
+            links.append(m.group(0))
+            return f"\x00{len(links) - 1}\x00"
+
+        text = re.sub(r"(?:https?://|www\.)\S+", keep, text)     # a link with a dash in it must still open
+        day = (r"(?:Mon|Tues?|Wed(?:nes)?|Thu(?:rs)?|Fri|Sat(?:ur)?|Sun)(?:day)?|Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|"
+               r"May|June?|July?|Aug(?:ust)?|Sept?(?:ember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?")
+        text = re.sub(rf"\b({day})\s*[–—]\s*(?=(?:{day})\b)", r"\1 to ", text)                       # Monday–Friday
+        text = re.sub(r"(?i)(?<=\d)(\s?(?:am|pm|k|m|%|kg|g|cm|hrs?))?\s*[–—]\s*(?=[^\s\w]?\d)", r"\1 to ", text)   # 9am–5pm
+        text = re.sub(r"(?m)^(\s*)[–—]\s+", r"\1- ", text)       # a dash used as a bullet stays a bullet
+        text = re.sub(r"(?<=[.!?])[ \t]*[—–][ \t]*", " ", text)  # after a full stop it only needs a space
+        text = re.sub(r"[ \t]*(?:[—–]| -- )[ \t]*", ", ", text)
+        text = re.sub(r",\s*([.!?,;:])", r"\1", text)
+        text = re.sub(r"(?m)^,\s*", "", text)
+        return re.sub(r"\x00(\d+)\x00", lambda m: links[int(m.group(1))], text)
+
+    @staticmethod
     def validate_caption(caption: str, custom_banned_words: List[str] = None,
                          max_words: int = None) -> Dict[str, Any]:
         """

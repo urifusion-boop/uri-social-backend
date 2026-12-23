@@ -38,6 +38,7 @@ from app.routers.workspace_router import router as workspace_router
 from app.routers.workspace_member_router import router as workspace_member_router
 from app.routers.admin_router import router as admin_router
 from app.model_watch.router import router as model_watch_router
+from app.image_lab.router import router as image_lab_router
 from app.agents.social_media_manager.routers.blog_router import router as blog_router
 from app.routers.agency_router import router as agency_router
 from app.agents.social_media_manager.routers.sdk_router import router as sdk_router
@@ -436,6 +437,9 @@ from app.agents.inbox.router import router as inbox_router
 from app.agents.inbox.voice_router import router as inbox_voice_router
 app.include_router(inbox_router)
 app.include_router(model_watch_router)
+app.include_router(image_lab_router)
+from app.core import image_twin as _image_twin  # noqa: E402
+_image_twin.wrap_platform_images()  # Image test: compare finished pictures (only acts while its switch is on)
 app.include_router(inbox_voice_router)
 from app.agents.inbox.onebox_router import router as inbox_onebox_router
 app.include_router(inbox_onebox_router)
