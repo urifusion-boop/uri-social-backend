@@ -453,6 +453,45 @@ def test_an_unclear_squad_answer_leaves_the_top_up_pending():
     run(go())
 
 
+def test_a_paid_top_up_nobody_confirmed_is_credited_when_the_balance_is_shown():
+    # Staging 23 Dec: Squad sent the owner back to a fresh page that had forgotten the reference, and no webhook came.
+    async def go():
+        db = AsyncMongoMockClient()["t"]
+        transport, seen = _squad("success")
+        topups = DeliveryTopups(db, transport, CREDS)
+        ref = (await topups.start(W, 7000, "owner@shop.test"))["reference"]
+        other = (await topups.start("someone-else", 7000, "x@shop.test"))["reference"]
+        await topups.catch_up(W)
+        assert await balance.get(db, W) == 700000 and await balance.get(db, "someone-else") == 0
+        asked = [path for _, path, _ in seen if path.startswith("/transaction/verify/")]
+        assert asked == [f"/transaction/verify/{ref}"] and other not in asked
+        await topups.catch_up(W)                                       # already credited: not asked again
+        assert len([p for _, p, _ in seen if p.startswith("/transaction/verify/")]) == 1
+        assert await balance.get(db, W) == 700000
+    run(go())
+
+
+def test_catching_up_on_a_still_waiting_top_up_is_spaced_out_and_survives_squad_errors():
+    async def go():
+        db = AsyncMongoMockClient()["t"]
+        transport, seen = _squad("pending")
+        topups = DeliveryTopups(db, transport, CREDS)
+        await topups.start(W, 5000, "owner@shop.test")
+        await topups.catch_up(W)
+        await topups.catch_up(W)                                       # straight away again: not asked twice
+        assert len([p for _, p, _ in seen if p.startswith("/transaction/verify/")]) == 1
+
+        def broken(request):
+            if request.url.path == "/transaction/initiate":
+                return httpx.Response(200, json={"success": True, "data": {"checkout_url": "https://pay.test/y"}})
+            raise httpx.ConnectTimeout("down")
+        flaky = DeliveryTopups(db, httpx.MockTransport(broken), CREDS)
+        await flaky.start("w2", 5000, "owner@shop.test")
+        await flaky.catch_up("w2")                                     # no exception
+        assert await balance.get(db, "w2") == 0
+    run(go())
+
+
 def test_another_business_cannot_confirm_someone_elses_top_up():
     async def go():
         db = AsyncMongoMockClient()["t"]

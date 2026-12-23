@@ -6,6 +6,7 @@ whichever of verify and webhook lands first; only an explicit failed answer from
 from __future__ import annotations
 
 import uuid
+from datetime import timedelta
 from typing import Optional
 
 import httpx
@@ -16,6 +17,11 @@ from . import balance
 from .models import TOPUPS, DeliveryError
 
 PREFIX = "UDELIV_"
+# Top-ups still waiting are asked about again when the balance is shown: the website forgets the reference when
+# Squad sends the owner back (a fresh page load), and Squad's sandbox webhook doesn't reach staging (23 Dec 2026).
+CATCH_UP_WITHIN = timedelta(days=2)
+CATCH_UP_EVERY = timedelta(seconds=20)
+CATCH_UP_MOST = 5
 DEFAULT_MIN_TOPUP_NGN = 2000
 
 
@@ -88,6 +94,22 @@ class DeliveryTopups:
             await self._db[TOPUPS].update_one({"_id": reference, "status": "pending"}, {"$set": {"status": "failed", "squad_response": data}})
             return {"status": "failed"}
         return {"status": "pending"}
+
+    async def catch_up(self, business_id: str) -> None:
+        """Ask Squad about this business's recent top-ups that are still waiting, so a paid one is credited even
+        when neither the return page nor the webhook confirmed it. Never raises: the balance is shown either way."""
+        now = utcnow()
+        recent = self._db[TOPUPS].find({"business_id": business_id, "status": "pending",
+                                        "created_at": {"$gte": now - CATCH_UP_WITHIN}}).sort("created_at", -1).limit(CATCH_UP_MOST)
+        for rec in await recent.to_list(CATCH_UP_MOST):
+            last = rec.get("checked_at")
+            if last and now.replace(tzinfo=None) - last.replace(tzinfo=None) < CATCH_UP_EVERY:
+                continue
+            await self._db[TOPUPS].update_one({"_id": rec["_id"]}, {"$set": {"checked_at": now}})
+            try:
+                await self.confirm(rec["_id"], business_id=business_id)
+            except Exception as e:  # noqa: BLE001 - a slow or broken Squad must not hide the balance
+                print(f"[delivery] couldn't check top-up {rec['_id']}: {e!r}")
 
     async def handle_webhook(self, payload: dict) -> dict:
         """Called by the shared Squad webhook once it has checked the signature."""
