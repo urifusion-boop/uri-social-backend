@@ -649,6 +649,26 @@ async def _release_lines(db, order: dict, reason: str, actor: str) -> tuple[list
     return released, kept
 
 
+async def _settle_chat_note(db, order: dict) -> None:
+    """Once the shop has cancelled or kept the order, the chat's "the customer wants to cancel" note for it is
+    answered, so it comes off. A note about anything else in that chat stays. Never breaks the order."""
+    ref = order.get("source_ref") or ""
+    if order.get("source") != "onebox" or not ref:
+        return
+    try:
+        import re
+        from bson import ObjectId
+        from app.agents.inbox.entities import CONVERSATIONS
+        if not ObjectId.is_valid(ref):
+            return
+        await db[CONVERSATIONS].update_one(
+            {"_id": ObjectId(ref), "workspace_id": order["business_id"],
+             "handoff_reason": {"$regex": f"^{re.escape(order['order_number'])}: the customer wants to cancel"}},
+            {"$set": {"needs_human": False, "handoff_reason": ""}})
+    except Exception as e:
+        print(f"[Orders] chat note for {order.get('order_number')} not cleared: {type(e).__name__}: {e}", flush=True)
+
+
 async def cancel(db, business_id: str, order_id: str, reason: str, actor: str, requested_by: str = "merchant") -> dict:
     order = await get_order(db, business_id, order_id)
     if order["status"] in (CANCELLED, EXPIRED):
@@ -665,6 +685,7 @@ async def cancel(db, business_id: str, order_id: str, reason: str, actor: str, r
     order = await get_order(db, business_id, order_id)
     await _log(db, order, "cancelled", actor, {"reason": reason[:300], "released": released, "fulfilled_kept": kept,
                                                 "refund_due": paid, "requested_by": requested_by}, f"cancelled:{order_id}")
+    await _settle_chat_note(db, order)
     return order
 
 
@@ -677,6 +698,7 @@ async def keep(db, business_id: str, order_id: str, note: str, actor: str) -> di
     if not won:
         raise OrderError("Nobody is waiting for an answer on this order.", 409, "not_asked")
     await _log(db, won, "cancel_declined", actor, {"note": note})
+    await _settle_chat_note(db, won)
     return won
 
 
