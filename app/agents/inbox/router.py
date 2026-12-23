@@ -239,11 +239,16 @@ async def list_conversations(
     # 200 threads would otherwise be 400 round trips.
     ids = {r["contact_identity_id"] for r in rows if r.get("contact_identity_id")}
     names: dict[str, str] = {}
+    contact: dict[str, dict] = {}
     if ids:
         # Stored as a string, so it has to be converted back to query _id.
         oids = [ObjectId(i) for i in ids if ObjectId.is_valid(i)]
         async for ident in db[IDENTITIES].find({"_id": {"$in": oids}}):
             names[str(ident["_id"])] = ident.get("display_name") or ""
+            # On WhatsApp the customer's id is their number, so the team can see and copy it.
+            contact[str(ident["_id"])] = {
+                "phone": ident.get("external_user_id", "") if ident.get("platform") == "whatsapp" else "",
+                "since": ident.get("first_seen_at")}
 
     off = await labels.reasons(db, brand_ctx.get("brand_id"), rows)
     out = []
@@ -259,6 +264,8 @@ async def list_conversations(
             "tags": r.get("tags", []),
             "last_activity_at": r.get("last_activity_at"),
             "contact_name": names.get(r.get("contact_identity_id", ""), ""),
+            "contact_phone": contact.get(r.get("contact_identity_id", ""), {}).get("phone", ""),
+            "contact_since": contact.get(r.get("contact_identity_id", ""), {}).get("since"),
             "excerpt": (last[0].get("text") if last else "")[:140],
             # Present only when the provider supplied it (PRD §8.6).
             "source_post_id": r.get("source_post_id", ""),
