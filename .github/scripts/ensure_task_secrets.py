@@ -70,6 +70,10 @@ REQUIRED_ENV = {
     # tested with real chats (app/agents/inbox/forward.py). Production stops answering these itself:
     # test workspaces only. Docerity = the test account, 2026-12-22.
     "META_STAGING_WORKSPACES": "brnd_personal_69c1593dd4b95224248c6c26",
+    # Single test numbers and pages staging answers (Meta account ids), so testers use their own accounts
+    # without moving a real business: the URI test account's staging "Test Number" WhatsApp (for Precious),
+    # and Naomi's Prestige WhatsApp, Facebook page and Instagram (Naomi's test account), 2026-12-23.
+    "META_STAGING_ACCOUNTS": "1342539078924154,107159285414390,727215140485190,17841462856757300",
 }
 
 
