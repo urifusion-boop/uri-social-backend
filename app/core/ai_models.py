@@ -164,10 +164,18 @@ def _wrap(fn, adapt, capture: str = ""):
                 made, _ = await image_engine.try_seedream_async(kwargs, capture)
                 if made is not None:
                     return made
+                kwargs = await image_engine.follow_first_slide_async(kwargs, capture)
             snap = image_capture.snapshot(kwargs, capture) if capture else None
             twin = image_twin.snapshot(kwargs, capture) if capture else None
             start = time.monotonic()
-            out = await fn(self, *args, **kwargs)
+            try:
+                out = await fn(self, *args, **kwargs)
+            except BaseException:
+                if capture:
+                    image_engine.gpt_failed()
+                raise
+            if capture:
+                image_engine.gpt_made(kwargs, out)
             image_capture.save(snap, out, time.monotonic() - start)
             image_twin.save(twin, out, time.monotonic() - start)
             return out
@@ -179,10 +187,18 @@ def _wrap(fn, adapt, capture: str = ""):
                 made, _ = image_engine.try_seedream(kwargs, capture)
                 if made is not None:
                     return made
+                kwargs = image_engine.follow_first_slide(kwargs, capture)
             snap = image_capture.snapshot(kwargs, capture) if capture else None
             twin = image_twin.snapshot(kwargs, capture) if capture else None
             start = time.monotonic()
-            out = fn(self, *args, **kwargs)
+            try:
+                out = fn(self, *args, **kwargs)
+            except BaseException:
+                if capture:
+                    image_engine.gpt_failed()
+                raise
+            if capture:
+                image_engine.gpt_made(kwargs, out)
             image_capture.save(snap, out, time.monotonic() - start)
             image_twin.save(twin, out, time.monotonic() - start)
             return out

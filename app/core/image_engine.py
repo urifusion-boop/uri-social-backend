@@ -509,10 +509,13 @@ def has_bands(picture: bytes) -> bool:
     return False
 
 
-# Carousels: slide 1's Seedream picture is the look every later slide follows (same person, colours,
-# fonts, layout). Later slides wait for it, up to SLIDE_WAIT seconds. If slide 1 had to be made by GPT,
-# the later slides go to GPT too, so a carousel never mixes the two models' looks.
-SLIDE_WAIT = 120
+# Carousels: slide 1's picture is the look every later slide follows (same person, colours, fonts,
+# layout), whichever model made it. Later slides wait for it, up to SLIDE_WAIT seconds (slide 1 can take
+# two Seedream tries and then GPT). If slide 1 had to be made by GPT, the later slides go to GPT too, so a
+# carousel never mixes the two models' looks, and GPT is given slide 1 as a reference the same way.
+# Staging, 18 Dec 2026: slide 1 fell back to GPT, the later slides were made with nothing tying them to it,
+# and each slide showed a different woman, layout and background colour.
+SLIDE_WAIT = 240
 _slides: dict[str, dict] = {}
 _slides_lock = threading.Lock()
 SLIDE_NOTE = ("\n\nCAROUSEL LOOK: the LAST reference picture is slide 1 of this same carousel. Make this slide "
@@ -557,17 +560,68 @@ def first_slide_failed() -> None:
             _first_slide_done(j["carousel_id"], None, "")
 
 
-def try_seedream(kwargs: dict, endpoint: str):
-    """The picture from Seedream (see _try_seedream). For carousel slide 1, tells the later slides
-    how it went, whichever model ends up making it."""
+def _is_first_slide() -> bool:
     j = _job.get()
-    first = bool(j.get("carousel_id")) and j.get("slide_index") == 0
+    return bool(j.get("carousel_id")) and j.get("slide_index") == 0
+
+
+def try_seedream(kwargs: dict, endpoint: str):
+    """The picture from Seedream (see _try_seedream). For carousel slide 1 made by Seedream, hands its
+    picture to the later slides; when GPT makes slide 1 instead, gpt_made() hands GPT's picture over."""
+    j = _job.get()
     made, reason = _try_seedream(kwargs, endpoint)
-    if first:
-        picture = base64.b64decode(made.data[0].b64_json) if made is not None else None
-        _first_slide_done(j["carousel_id"], picture, "seedream" if made is not None else "gpt",
+    if _is_first_slide() and made is not None:
+        _first_slide_done(j["carousel_id"], base64.b64decode(made.data[0].b64_json), "seedream",
                           style_of(kwargs.get("prompt")))
     return made, reason
+
+
+def gpt_made(kwargs: dict, out: Any) -> None:
+    """GPT made this picture. For carousel slide 1, its picture becomes the later slides' look. Never raises."""
+    if not _is_first_slide():
+        return
+    picture = None
+    try:
+        b64 = out.data[0].b64_json
+        picture = base64.b64decode(b64) if b64 else None
+    except Exception:
+        picture = None
+    _first_slide_done(_job.get()["carousel_id"], picture, "gpt", style_of(kwargs.get("prompt")))
+
+
+def gpt_failed() -> None:
+    """GPT couldn't make this picture either: if it was slide 1, the later slides stop waiting."""
+    first_slide_failed()
+
+
+def follow_first_slide(kwargs: dict, endpoint: str) -> dict:
+    """For a later carousel slide that GPT is about to make: slide 1's picture added as the last reference,
+    with the CAROUSEL LOOK note, the same way Seedream gets it. Only the edit endpoint takes pictures, and only
+    when the slides share a style. kwargs unchanged otherwise. Blocking (it may wait for slide 1)."""
+    j = _job.get()
+    if endpoint != "edit" or not j.get("carousel_id") or not (j.get("slide_index") or 0) > 0:
+        return kwargs
+    with _slides_lock:
+        c = _slides.get(j["carousel_id"])
+    if c is None:
+        return kwargs
+    c["done"].wait(SLIDE_WAIT)
+    images = _images(kwargs)
+    if not c["picture"] or len(images) >= GPT_MAX_REFERENCES or c["style"] != style_of(kwargs.get("prompt")):
+        return kwargs
+    return {**kwargs, "image": [*images, ("slide-1.png", c["picture"], "image/png")],
+            "prompt": kwargs["prompt"] + SLIDE_NOTE}
+
+
+async def follow_first_slide_async(kwargs: dict, endpoint: str) -> dict:
+    import asyncio
+    import contextvars
+    ctx = contextvars.copy_context()
+    return await asyncio.get_running_loop().run_in_executor(None, ctx.run, follow_first_slide, kwargs, endpoint)
+
+
+# GPT's edit endpoint takes up to 16 pictures.
+GPT_MAX_REFERENCES = 16
 
 
 def _try_seedream(kwargs: dict, endpoint: str):

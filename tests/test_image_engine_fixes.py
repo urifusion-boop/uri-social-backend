@@ -118,8 +118,17 @@ def _run_slides(monkeypatch, first_ok=True, style2="Bold"):
     t2 = threading.Thread(target=lambda: slide(1, "slide two", style2))
     t2.start()
     slide(0, "SLIDE ONE", "Bold")
+    if results[0][0] is None:                     # GPT makes slide 1, as the wrapper would
+        eng.gpt_made({"prompt": "SLIDE ONE\n=== VISUAL STYLE ===\nBold\n=== FORMAT ===\nx"}, _gpt_out(GPT_SLIDE_ONE))
     t2.join(10)
     return results, seen
+
+
+GPT_SLIDE_ONE = b"gpt-slide-one"
+
+
+def _gpt_out(picture: bytes):
+    return eng._response(picture)
 
 
 def test_later_slides_follow_slide_one(monkeypatch):
@@ -139,6 +148,90 @@ def test_slide_one_on_gpt_keeps_the_carousel_on_gpt(monkeypatch):
     monkeypatch.setattr(eng, "_failed", lambda e: "error")
     results, _ = _run_slides(monkeypatch, first_ok=False)
     assert results[0][0] is None and results[1] == (None, "carousel_slide1_gpt")
+
+
+def _later_slide_kwargs(style="Bold"):
+    return {"prompt": f"slide two\n=== VISUAL STYLE ===\n{style}\n=== FORMAT ===\nx", "size": "1024x1024",
+            "image": [("brand.png", b"brand", "image/png")]}
+
+
+def test_gpt_slides_follow_gpt_slide_one(monkeypatch):
+    # Staging 18 Dec: slide 1 fell back to GPT and every later slide was made with nothing tying it to slide 1.
+    monkeypatch.setattr(eng, "_failed", lambda e: "error")
+    _run_slides(monkeypatch, first_ok=False)
+    eng.set_job("instagram", "car-1", 1)
+    sent = eng.follow_first_slide(_later_slide_kwargs(), "edit")
+    assert sent["image"][-1][1] == GPT_SLIDE_ONE and len(sent["image"]) == 2
+    assert "CAROUSEL LOOK" in sent["prompt"] and sent["prompt"].startswith("slide two")
+
+
+def test_gpt_slide_follows_seedream_slide_one(monkeypatch):
+    # Slide 2 falls back to GPT (e.g. its logo corner): it still gets slide 1 as its look.
+    _run_slides(monkeypatch)
+    eng.set_job("instagram", "car-1", 2)
+    sent = eng.follow_first_slide(_later_slide_kwargs(), "edit")
+    assert len(sent["image"]) == 2 and "CAROUSEL LOOK" in sent["prompt"]
+
+
+def test_gpt_slide_with_its_own_style_or_no_pictures_is_left_alone(monkeypatch):
+    _run_slides(monkeypatch)
+    eng.set_job("instagram", "car-1", 1)
+    own = _later_slide_kwargs("Minimal")
+    assert eng.follow_first_slide(own, "edit") is own
+    plain = {"prompt": "slide two\n=== VISUAL STYLE ===\nBold\n=== FORMAT ===\nx", "size": "1024x1024"}
+    assert eng.follow_first_slide(plain, "generate") is plain    # generate takes no pictures
+    eng.set_job("instagram", None, None)
+    single = _later_slide_kwargs()
+    assert eng.follow_first_slide(single, "edit") is single     # not a carousel
+
+
+def test_slide_one_failing_on_gpt_too_lets_the_others_go(monkeypatch):
+    monkeypatch.setattr(eng, "SLIDE_WAIT", 30)
+    with eng._slides_lock:
+        eng._slides.clear()
+    eng.set_job("instagram", "car-3", 0)
+    eng.gpt_failed()
+    eng.set_job("instagram", "car-3", 1)
+    import time
+    t = time.monotonic()
+    k = _later_slide_kwargs()
+    assert eng.follow_first_slide(k, "edit") is k and time.monotonic() - t < 2
+
+
+def test_wrapper_reports_gpt_slide_one_and_feeds_later_slides(monkeypatch):
+    from app.core import ai_models
+    monkeypatch.setattr(eng, "why_gpt", lambda kw: "no_key")
+    monkeypatch.setattr(eng, "record", lambda row: None)
+    with eng._slides_lock:
+        eng._slides.clear()
+    sent = []
+
+    def edit(self, **kw):
+        sent.append(kw)
+        return _gpt_out(b"slide-%d" % len(sent))
+    wrapped = ai_models._wrap(edit, lambda kw: kw, "edit")
+    eng.set_job("instagram", "car-4", 0)
+    wrapped(None, **{**_later_slide_kwargs(), "prompt": "one\n=== VISUAL STYLE ===\nBold\n=== FORMAT ===\nx"})
+    eng.set_job("instagram", "car-4", 1)
+    wrapped(None, **_later_slide_kwargs())
+    assert len(sent[0]["image"]) == 1
+    assert sent[1]["image"][-1][1] == b"slide-1" and "CAROUSEL LOOK" in sent[1]["prompt"]
+
+
+# Style-guide ("make one like this") carousels: one set, in the brand's colours
+def test_style_guide_slides_of_one_carousel_share_one_layout_choice():
+    from app.agents.social_media_manager.services.custom_visual_guide_v2_service import CustomVisualGuideV2Service as V
+    picks = {V.variation_for("carousel-abc") for _ in range(20)}
+    assert len(picks) == 1
+
+
+def test_style_guide_colours_are_the_brands_never_the_references():
+    from app.agents.social_media_manager.services.custom_visual_guide_v2_service import CustomVisualGuideV2Service as V
+    rule = V.colour_rule("URI", ["#ffffff", "#c61e77", "#000000"], {"dominant_color": "#1E4FBF"}, "single_bright_accent",
+                         "a bold, dominant colored background fills most of the frame")
+    assert "#c61e77" in rule and "#1E4FBF" in rule and "must not appear" in rule
+    assert "Every colour you add" in rule
+    assert V.colour_rule("URI", [], {}, "", "") == "match reference palette"
 
 
 def test_one_slide_regenerated_alone_does_not_wait(monkeypatch):
