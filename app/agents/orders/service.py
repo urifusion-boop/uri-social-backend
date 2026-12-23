@@ -720,6 +720,39 @@ async def approve_held(db, business_id: str, order_id: str, actor: str) -> dict:
     return order
 
 
+async def orders_waiting(db, business_id: str, limit: int = 500) -> list[dict]:
+    """Open orders with something held for the shop's OK, oldest answer-by first:
+    [{order_id, order_number, items, until}]."""
+    from app.agents.catalog.models import AWAITING, RESERVATIONS
+    rows = await db[RESERVATIONS].find({"business_id": business_id, "status": AWAITING, "order_id": {"$nin": [None, ""]},
+                                        "expires_at": {"$gt": utcnow()}}).sort("expires_at", 1).to_list(limit)
+    ids = list(dict.fromkeys(r["order_id"] for r in rows))
+    orders = {o["_id"]: o for o in await db[ORDERS].find({"_id": {"$in": ids}, "business_id": business_id,
+                                                          "status": {"$in": list(OPEN)}}).to_list(len(ids) or 1)}
+    out = []
+    for oid in ids:
+        if oid not in orders:
+            continue
+        held = await waiting_for_ok(db, orders[oid])
+        if held:
+            out.append({"order_id": oid, "order_number": orders[oid]["order_number"], "items": [h["name"] for h in held],
+                        "until": min((h["until"] for h in held if h.get("until")), default=None)})
+    return out
+
+
+async def approve_all_held(db, business_id: str, actor: str) -> dict:
+    """Approve every open order waiting for the shop's OK, one by one, so one that can't go ahead (sold out in the
+    meantime, closed) doesn't stop the rest. Each customer is told they can pay, as with a single Approve."""
+    approved, failed = [], []
+    for w in await orders_waiting(db, business_id):
+        try:
+            await approve_held(db, business_id, w["order_id"], actor)
+            approved.append(w["order_number"])
+        except OrderError as e:
+            failed.append({"order_number": w["order_number"], "detail": e.detail})
+    return {"approved": approved, "failed": failed}
+
+
 async def decline_held(db, business_id: str, order_id: str, reason: str, actor: str) -> dict:
     """The shop can't take this order: it is cancelled, the held items go back and the customer is told."""
     order = await get_order(db, business_id, order_id)
