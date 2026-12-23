@@ -306,6 +306,31 @@ def test_a_paid_order_asks_the_shop_which_can_say_no_or_yes(env):
     assert got["status"] == "cancelled" and got["cancel_request"] is None and get(env, order["id"])["refund_due"]
 
 
+def test_answering_the_cancel_request_takes_the_chat_note_off(env):
+    for answer in ("keep", "cancel"):
+        order = bought(env, chat(env))
+        url = f"/checkout/{order['public_token']}"
+        cancel(env, url)
+        conv = run(env.db[CONVERSATIONS].find_one({"_id": ObjectId(order["source_ref"])}))
+        number = get(env, order["id"])["order_number"]
+        assert conv["needs_human"] and conv["handoff_reason"].startswith(f"{number}: the customer wants to cancel")
+        if answer == "keep":
+            assert env.post(f"/orders/{order['id']}/keep", json={}).status_code == 200
+        else:
+            assert env.post(f"/orders/{order['id']}/cancel", json={"reason": "ok"}).status_code == 200
+        conv = run(env.db[CONVERSATIONS].find_one({"_id": ObjectId(order["source_ref"])}))
+        assert conv["needs_human"] is False and conv["handoff_reason"] == ""
+
+
+def test_a_note_about_something_else_stays_when_the_order_is_cancelled(env):
+    order = bought(env, chat(env))
+    cid = ObjectId(order["source_ref"])
+    run(env.db[CONVERSATIONS].update_one({"_id": cid}, {"$set": {"needs_human": True, "handoff_reason": "Ambiguous price"}}))
+    assert env.post(f"/orders/{order['id']}/cancel", json={"reason": "ok"}).status_code == 200
+    conv = run(env.db[CONVERSATIONS].find_one({"_id": cid}))
+    assert conv["needs_human"] is True and conv["handoff_reason"] == "Ambiguous price"
+
+
 def test_too_late_once_the_rider_has_it_and_a_claimed_payment_is_never_dropped(env):
     order = bought(env)
     step(env, order, "on_the_way")
