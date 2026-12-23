@@ -73,9 +73,9 @@ async def save_settings(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: As
 
 @router.get("/balance")
 async def get_balance(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
-    rows = await balance.history(db, ctx["business_id"])
+    rows = await service.statement(db, ctx["business_id"])
     return {"balance": await balance.get(db, ctx["business_id"]), "currency": "NGN", "margin_pct": service.margin_pct(),
-            "history": [_clean({k: r.get(k) for k in ("kind", "amount", "balance_after", "order_id", "created_at")}) for r in rows]}
+            "history": [_clean(r) for r in rows]}
 
 
 @router.post("/topups")
