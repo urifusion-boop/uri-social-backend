@@ -19,9 +19,13 @@ from .models import TOPUPS, DeliveryError
 PREFIX = "UDELIV_"
 # Top-ups still waiting are asked about again when the balance is shown: the website forgets the reference when
 # Squad sends the owner back (a fresh page load), and Squad's sandbox webhook doesn't reach staging (23 Dec 2026).
-CATCH_UP_WITHIN = timedelta(days=2)
+# The 2-minute background check asks too, so nothing depends on someone opening the page. A top-up is asked about
+# often in its first hour, then every half hour, for a week.
+CATCH_UP_WITHIN = timedelta(days=7)
 CATCH_UP_EVERY = timedelta(seconds=20)
+CATCH_UP_LATER = timedelta(minutes=30)
 CATCH_UP_MOST = 5
+SWEEP_MOST = 50
 DEFAULT_MIN_TOPUP_NGN = 2000
 
 
@@ -35,6 +39,18 @@ def _setting(name: str, default):
     from app.core.config import settings
     value = getattr(settings, name, None)
     return default if value in (None, "") else value
+
+
+def _naive(at):
+    return at.replace(tzinfo=None) if at else at
+
+
+def _due(rec: dict, now) -> bool:
+    last = _naive(rec.get("checked_at"))
+    if not last:
+        return True
+    young = _naive(now) - _naive(rec["created_at"]) < timedelta(hours=1)
+    return _naive(now) - last >= (CATCH_UP_EVERY if young else CATCH_UP_LATER)
 
 
 class DeliveryTopups:
@@ -90,26 +106,32 @@ class DeliveryTopups:
         status = str((data.get("data") or {}).get("transaction_status") or "").lower()
         if resp.status_code == 200 and data.get("success") and status == "success":
             return await self._credit(rec, data)
-        if status in ("failed", "reversed", "abandoned"):
+        # Only Squad's word that the money failed is final. "abandoned" only means the page was closed: Squad used it
+        # for a page that died on its side (23 Dec 2026), and the owner may still pay.
+        if status in ("failed", "reversed"):
             await self._db[TOPUPS].update_one({"_id": reference, "status": "pending"}, {"$set": {"status": "failed", "squad_response": data}})
             return {"status": "failed"}
         return {"status": "pending"}
 
-    async def catch_up(self, business_id: str) -> None:
-        """Ask Squad about this business's recent top-ups that are still waiting, so a paid one is credited even
-        when neither the return page nor the webhook confirmed it. Never raises: the balance is shown either way."""
+    async def catch_up(self, business_id: Optional[str] = None) -> int:
+        """Ask Squad about recent top-ups that are still waiting (one business's, or everyone's from the background
+        check), so a paid one is credited even when neither the return page nor the webhook confirmed it.
+        Never raises: the balance is shown either way. Returns how many were asked about."""
         now = utcnow()
-        recent = self._db[TOPUPS].find({"business_id": business_id, "status": "pending",
-                                        "created_at": {"$gte": now - CATCH_UP_WITHIN}}).sort("created_at", -1).limit(CATCH_UP_MOST)
-        for rec in await recent.to_list(CATCH_UP_MOST):
-            last = rec.get("checked_at")
-            if last and now.replace(tzinfo=None) - last.replace(tzinfo=None) < CATCH_UP_EVERY:
+        query = {"status": "pending", "created_at": {"$gte": now - CATCH_UP_WITHIN},
+                 **({"business_id": business_id} if business_id else {})}
+        most = CATCH_UP_MOST if business_id else SWEEP_MOST
+        asked = 0
+        for rec in await self._db[TOPUPS].find(query).sort("created_at", -1).limit(most).to_list(most):
+            if not _due(rec, now):
                 continue
             await self._db[TOPUPS].update_one({"_id": rec["_id"]}, {"$set": {"checked_at": now}})
+            asked += 1
             try:
-                await self.confirm(rec["_id"], business_id=business_id)
+                await self.confirm(rec["_id"], business_id=rec["business_id"])
             except Exception as e:  # noqa: BLE001 - a slow or broken Squad must not hide the balance
                 print(f"[delivery] couldn't check top-up {rec['_id']}: {e!r}")
+        return asked
 
     async def handle_webhook(self, payload: dict) -> dict:
         """Called by the shared Squad webhook once it has checked the signature."""
