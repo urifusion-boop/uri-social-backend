@@ -18,10 +18,24 @@ def staging_workspaces() -> set[str]:
     return {w.strip() for w in raw.split(",") if w.strip()}
 
 
+def staging_accounts() -> set[str]:
+    """Single test numbers or pages (Meta account ids: a WhatsApp phone number id, a page id) that staging
+    answers, named in META_STAGING_ACCOUNTS. Unlike a whole workspace, this sends nothing else of that business
+    to staging, and it works for a test number that is only connected on staging: production has no account for
+    it, so the workspace list could never match it."""
+    raw = os.getenv("META_STAGING_ACCOUNTS", "")
+    return {a.strip() for a in raw.split(",") if a.strip()}
+
+
 async def claimed_by_staging(events: list, lookup) -> bool:
-    """True when any event is for an account that belongs to a staging-owned workspace."""
-    owned = staging_workspaces()
+    """True when any event is for a staging test number or page, or for an account that belongs to a
+    staging-owned workspace."""
+    numbers, owned = staging_accounts(), staging_workspaces()
     for ev in events:
+        if str(ev.get("external_account_id") or "") in numbers:
+            return True
+        if not owned:
+            continue
         account = await lookup(ev.get("external_account_id"))
         if account and str(account.get("workspace_id")) in owned:
             return True
