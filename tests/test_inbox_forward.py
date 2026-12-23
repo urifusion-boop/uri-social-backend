@@ -145,3 +145,34 @@ def test_production_handles_the_delivery_itself_when_staging_is_down(hook, monke
     monkeypatch.setattr(inbox_router, "forward_delivery", down)
     monkeypatch.setattr(inbox_router, "_claimed_here", claimed)
     assert _post(hook).json()["status"] == "ok"
+
+
+def test_a_listed_test_number_goes_to_staging_without_taking_the_rest_of_its_business(hook, monkeypatch):
+    """The URI test account holds Uri's real page and WhatsApp on production; only its test number may move."""
+    import asyncio
+    monkeypatch.setenv("META_STAGING_ACCOUNTS", "1342539078924154, 222")
+    monkeypatch.delenv("META_STAGING_WORKSPACES", raising=False)
+    looked = []
+
+    async def lookup(account_id):
+        looked.append(account_id)
+        return None                                    # the test number isn't connected on production at all
+
+    run = asyncio.get_event_loop().run_until_complete
+    assert run(forward.claimed_by_staging([{"external_account_id": "1342539078924154"}], lookup)) is True
+    assert run(forward.claimed_by_staging([{"external_account_id": "566740086517298"}], lookup)) is False   # the real page
+    assert looked == []                                # no workspace list: nothing to look up
+
+
+def test_numbers_and_workspaces_both_count(hook, monkeypatch):
+    import asyncio
+    monkeypatch.setenv("META_STAGING_ACCOUNTS", "111")
+    monkeypatch.setenv("META_STAGING_WORKSPACES", "ws-staging")
+
+    async def lookup(account_id):
+        return {"workspace_id": "ws-staging"} if account_id == "17841" else {"workspace_id": "ws-other"}
+
+    run = asyncio.get_event_loop().run_until_complete
+    assert run(forward.claimed_by_staging([{"external_account_id": "111"}], lookup)) is True
+    assert run(forward.claimed_by_staging([{"external_account_id": "17841"}], lookup)) is True
+    assert run(forward.claimed_by_staging([{"external_account_id": "999"}], lookup)) is False
