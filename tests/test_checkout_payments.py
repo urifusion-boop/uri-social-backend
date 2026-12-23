@@ -168,6 +168,30 @@ def test_card_and_ussd_open_squads_page_and_only_squads_answer_pays_the_order(en
     assert env.get(url).json()["pay"] is None and stock_of(env, shoe["id"])["on_hand"] == 1
 
 
+def test_coming_back_to_pay_on_an_untouched_page_gets_a_fresh_one(env, monkeypatch):
+    # Staging 23 Dec: Squad's page said "Invalid link" while Squad still called it pending, and Pay kept handing it back.
+    _, oid, url, _ = placed(env)
+    first = ref_of(env, pay(env, url, "card").json())
+    env.squad.pages[first]["transaction_type"] = "none"
+    assert ref_of(env, pay(env, url, "card").json()) == first            # a double tap is still the same payment
+    monkeypatch.setattr(flow, "FRESH_AFTER", timedelta(0))
+    second = ref_of(env, pay(env, url, "card").json())
+    assert second != first
+    # the old page is still watched: paying on it after all still counts
+    env.squad.pages[first]["transaction_status"] = "Success"
+    assert env.get(url).json()["payment_status"] == "paid"
+
+
+def test_a_page_someone_started_paying_on_is_kept(env, monkeypatch):
+    monkeypatch.setattr(flow, "FRESH_AFTER", timedelta(0))
+    _, _, url, _ = placed(env)
+    first = ref_of(env, pay(env, url, "card").json())
+    env.squad.pages[first]["transaction_type"] = "Card"
+    assert ref_of(env, pay(env, url, "card").json()) == first
+    env.squad.up = False                                                 # no clear answer from Squad: keep it too
+    assert ref_of(env, pay(env, url, "card").json()) == first
+
+
 def test_a_failed_card_can_be_tried_again(env):
     _, oid, url, _ = placed(env)
     ref = ref_of(env, pay(env, url, "card").json())
