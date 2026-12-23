@@ -247,7 +247,8 @@ def test_without_one_time_accounts_a_transfer_uses_squads_page(env):
     env.squad.dva = False
     _, oid, url, _ = placed(env)
     got = pay(env, url, "transfer").json()
-    assert got["pay_url"].startswith("https://") and env.squad.calls[-1][1]["payment_channels"] == ["transfer"]
+    # every way on Squad's page: on its own, transfer is refused there ("invalid transaction type", staging 23 Dec)
+    assert got["pay_url"].startswith("https://") and env.squad.calls[-1][1]["payment_channels"] == ["card", "transfer", "ussd"]
 
 
 def test_an_account_expecting_another_amount_is_never_shown(env, monkeypatch):

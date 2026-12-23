@@ -5,6 +5,7 @@ number for the exact amount; where Squad hasn't switched that on for our account
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import os
 import time
 from datetime import datetime, timedelta
@@ -83,6 +84,9 @@ class Squad:
                 return await self._account(ask)
             except PaymentError as e:
                 print(f"[Checkout] no one-time account for {ask.reference}, using Squad's page: {e}", flush=True)
+            # Squad's page refuses bank transfer on its own ("invalid transaction type", staging 23 Dec 2026, when its
+            # test system couldn't make the one-time account): offer every way there, so the customer can still pay.
+            return await self._page(replace(ask, method=ANY))
         return await self._page(ask)
 
     async def _page(self, ask: Ask) -> Offer:
