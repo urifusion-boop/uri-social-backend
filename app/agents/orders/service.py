@@ -689,6 +689,45 @@ async def cancel(db, business_id: str, order_id: str, reason: str, actor: str, r
     return order
 
 
+async def waiting_for_ok(db, order: dict) -> list[dict]:
+    """The lines held until the shop says yes (items set to "You confirm each order first"). Until then the
+    customer isn't asked to pay (checkout's _awaiting_shop). [{line_id, name, reservation_id, until}]"""
+    from app.agents.catalog.models import AWAITING, RESERVATIONS
+    by_res = {x["reservation_id"]: x for x in order.get("lines") or [] if x.get("reservation_id")}
+    if not by_res:
+        return []
+    rows = await db[RESERVATIONS].find({"_id": {"$in": list(by_res)}, "status": AWAITING}).to_list(50)
+    return [{"line_id": by_res[r["_id"]]["id"], "name": by_res[r["_id"]]["snapshot"]["name"], "reservation_id": r["_id"],
+             "until": r.get("expires_at")} for r in rows]
+
+
+async def approve_held(db, business_id: str, order_id: str, actor: str) -> dict:
+    """The shop says yes to everything on this order that was waiting for it: the customer can pay now and is told so
+    in their chat with the order link. Same as approving each one under Products & Services, Reservations."""
+    order = await get_order(db, business_id, order_id)
+    if order["status"] not in OPEN:
+        raise OrderError("This order is closed.", 409, "closed")
+    held = await waiting_for_ok(db, order)
+    if not held:
+        raise OrderError("Nothing on this order is waiting for your OK.", 409, "nothing_waiting")
+    for h in held:
+        try:
+            await reservations.approve(db, business_id, h["reservation_id"], actor)
+        except CatalogError as e:
+            raise OrderError(e.detail, e.status, e.reason)
+    order = await get_order(db, business_id, order_id)
+    await _log(db, order, "shop_approved", actor, {"items": [h["name"] for h in held]}, f"shop_approved:{order_id}")
+    return order
+
+
+async def decline_held(db, business_id: str, order_id: str, reason: str, actor: str) -> dict:
+    """The shop can't take this order: it is cancelled, the held items go back and the customer is told."""
+    order = await get_order(db, business_id, order_id)
+    if not await waiting_for_ok(db, order):
+        raise OrderError("Nothing on this order is waiting for your OK.", 409, "nothing_waiting")
+    return await cancel(db, business_id, order_id, " ".join((reason or "").split())[:300] or "The shop couldn't take this order", actor)
+
+
 async def keep(db, business_id: str, order_id: str, note: str, actor: str) -> dict:
     """The customer asked to cancel and the business is going ahead with it. They are told why."""
     note = " ".join((note or "").split())[:300]

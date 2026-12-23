@@ -46,6 +46,11 @@ def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay:
                     + (f" You can see it any time here:\n{link}" if link else ""))
     if kind == "confirmed" and actor != "jane":
         return "", f"Your order {n} is confirmed. Total {_money(order['total'], cur)}. We'll send payment details shortly."
+    if kind == "shop_approved":
+        from app.agents.checkout.links import checkout_link
+        link = checkout_link(order)
+        return "ok", (f"Good news! Your order {n} is confirmed. Total {_money(order['due_amount'], cur)}."
+                      + (f" You can pay here:\n{link}" if link else " We'll send payment details shortly."))
     if kind == "payment_status_changed":
         if order["payment_status"] == "paid":
             return f"paid", f"We've received your payment for order {n}. Thank you! We'll update you as it's prepared."
