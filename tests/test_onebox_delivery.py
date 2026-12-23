@@ -237,6 +237,29 @@ def test_cancelling_before_pickup_refunds_the_balance():
     run(go())
 
 
+def test_the_statement_marks_a_failed_booking_so_it_can_read_as_not_charged():
+    async def go():
+        db, order = await setup()
+        with pytest.raises(DeliveryError):
+            await service.book(db, W, order["_id"], "u", FakeRelay(create_error=chowdeck.ChowdeckError("Insufficient funds", 400)))
+        rows = await service.statement(db, W)
+        # A charge and its refund can land in the same millisecond, so their order between themselves isn't fixed.
+        assert sorted((r["kind"], r.get("booking") or "") for r in rows) == [("charge", "failed"), ("refund", "failed"), ("topup", "")]
+        refund = next(r for r in rows if r["kind"] == "refund")
+        assert set(refund) == {"kind", "amount", "balance_after", "order_id", "created_at", "booking"}
+    run(go())
+
+
+def test_the_statement_shows_a_cancelled_rider_as_cancelled():
+    async def go():
+        db, order = await setup()
+        await service.book(db, W, order["_id"], "u", FakeRelay())
+        await service.cancel(db, W, order["_id"], "Changed plans", "u", FakeRelay(status="awaiting_pickup"))
+        rows = await service.statement(db, W)
+        assert sorted((r["kind"], r.get("booking")) for r in rows if r["kind"] != "topup") == [("charge", "cancelled"), ("refund", "cancelled")]
+    run(go())
+
+
 def test_cancelling_after_pickup_is_refused():
     async def go():
         db, order = await setup()
