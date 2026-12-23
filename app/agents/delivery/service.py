@@ -380,6 +380,13 @@ async def run_tracker(get_db) -> None:
 
     while True:
         await asyncio.sleep(POLL_SECONDS)
+        try:                                      # paid top-ups nobody confirmed (needs Squad, not Chowdeck)
+            from .payments import DeliveryTopups
+            db = get_db()
+            if await lease(db, "tracker:topups", POLL_SECONDS - 10):
+                await DeliveryTopups(db).catch_up()
+        except Exception as e:
+            print(f"[Delivery] top-up check failed: {e}", flush=True)
         if not getattr(settings, "CHOWDECK_API_KEY", ""):
             continue
         try:
