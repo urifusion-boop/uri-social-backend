@@ -25,6 +25,10 @@ ACTOR = "customer:checkout"
 MINUTES = 30                                # how long an account number or payment page is offered for
 SPARE = timedelta(minutes=10)               # the order outlives it by this much, for a slow bank
 LOOK_AGAIN = timedelta(seconds=4)
+# Pay pressed again on a page nobody has started paying on: a fresh page instead of the same one. Squad can kill a
+# page while still calling it pending (staging 23 Dec 2026: "Invalid link" in the browser, handed back for 30 minutes).
+# Not sooner than this, so a double tap is still the same payment.
+FRESH_AFTER = timedelta(seconds=45)
 GIVE_UP = timedelta(hours=24)
 MOST_TRIES = 25
 RECEIPTS = "hello@urisocial.com"            # Squad needs an email; used when the customer gave none
@@ -39,7 +43,19 @@ class PayError(OrderError):
 def _live(pay: dict, order: dict, now: datetime) -> bool:
     o = pay["online"]
     return o["state"] == "open" and bool(o.get("url") or o.get("account")) and pay["amount"] == order["due_amount"] \
-        and not expired(o.get("expires_at"), now + timedelta(minutes=2))
+        and not o.get("replaced_at") and not expired(o.get("expires_at"), now + timedelta(minutes=2))
+
+
+async def _start_afresh(db, company, pay: dict, now: datetime) -> bool:
+    """A page link the customer has come back from without paying: put it aside for a fresh one. It stays open and
+    watched, so if they do pay on it after all, that payment still counts (a second one is owed back as usual)."""
+    o = pay["online"]
+    if o.get("account") or not o.get("url") or now.replace(tzinfo=None) - pay["created_at"].replace(tzinfo=None) < FRESH_AFTER:
+        return False
+    if not hasattr(company, "untouched") or not await company.untouched(pay):
+        return False
+    await db[PAYMENTS].update_one({"_id": pay["_id"]}, {"$set": {"online.replaced_at": now}})
+    return True
 
 
 async def _attempts(db, order_id: str) -> list[dict]:
@@ -77,6 +93,8 @@ async def start(db, order: dict, method: str, actor: str = ACTOR) -> dict:
     now, tries = utcnow(), await _attempts(db, order["_id"])
     for pay in tries:
         if pay["online"]["method"] == method and _live(pay, order, now):
+            if await _start_afresh(db, company, pay, now):
+                break
             return pay
     if len(tries) >= MOST_TRIES:
         raise PayError("Too many tries. Ask in the chat how to pay.", 429, "too_many")

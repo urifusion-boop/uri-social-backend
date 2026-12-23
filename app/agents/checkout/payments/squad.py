@@ -141,6 +141,20 @@ class Squad:
         # A slow bank, an unopened page or an error is not a failure: only Squad's own word is.
         return Verdict(FAILED if said in ("failed", "reversed") else WAITING)
 
+    async def untouched(self, attempt: dict) -> bool:
+        """True when nobody has started paying on this payment page: Squad still says pending and names no way of
+        paying ("transaction_type": "none"). Anything else, or no clear answer, is False, so the page is kept."""
+        if attempt["online"].get("account"):
+            return False
+        try:
+            status, data = await self._call("GET", f"/transaction/verify/{attempt['reference']}", timeout=8)
+        except PaymentError:
+            return False
+        got = data.get("data") if isinstance(data.get("data"), dict) else {}
+        return (status == 200 and str(got.get("transaction_ref") or "") == attempt["reference"]
+                and str(got.get("transaction_status") or "").lower() == "pending"
+                and str(got.get("transaction_type") or "none").lower() in ("", "none"))
+
     async def _verify_account(self, attempt: dict) -> Verdict:
         status, data = await self._call("GET", f"/virtual-account/get-dynamic-virtual-account-transactions/{attempt['reference']}", timeout=8)
         inner = data.get("data") if isinstance(data.get("data"), dict) else data
