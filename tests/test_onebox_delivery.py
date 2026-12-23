@@ -492,6 +492,59 @@ def test_catching_up_on_a_still_waiting_top_up_is_spaced_out_and_survives_squad_
     run(go())
 
 
+def test_the_background_check_credits_every_shops_paid_top_ups():
+    async def go():
+        db = AsyncMongoMockClient()["t"]
+        transport, _ = _squad("success")
+        topups = DeliveryTopups(db, transport, CREDS)
+        await topups.start(W, 7000, "owner@shop.test")
+        await topups.start("w2", 2000, "x@shop.test")
+        assert await topups.catch_up() == 2
+        assert (await balance.get(db, W), await balance.get(db, "w2")) == (700000, 200000)
+        assert await topups.catch_up() == 0                            # nothing left waiting
+    run(go())
+
+
+def test_an_abandoned_page_is_not_final_and_a_later_payment_still_counts():
+    async def go():
+        db = AsyncMongoMockClient()["t"]
+        said = {"status": "abandoned"}
+
+        def handler(request):
+            if request.url.path == "/transaction/initiate":
+                return httpx.Response(200, json={"success": True, "data": {"checkout_url": "https://pay.test/x"}})
+            return httpx.Response(200, json={"success": True, "data": {"transaction_status": said["status"]}})
+        topups = DeliveryTopups(db, httpx.MockTransport(handler), CREDS)
+        ref = (await topups.start(W, 7000, "owner@shop.test"))["reference"]
+        assert (await topups.confirm(ref))["status"] == "pending"
+        said["status"] = "success"
+        await db["delivery_topups"].update_one({"_id": ref}, {"$unset": {"checked_at": 1}})
+        await topups.catch_up()
+        assert await balance.get(db, W) == 700000
+    run(go())
+
+
+def test_an_older_waiting_top_up_is_asked_about_every_half_hour_not_every_pass():
+    from datetime import timedelta as td
+    from app.agents.delivery import payments as pay_mod
+
+    async def go():
+        db = AsyncMongoMockClient()["t"]
+        transport, seen = _squad("pending")
+        topups = DeliveryTopups(db, transport, CREDS)
+        ref = (await topups.start(W, 5000, "owner@shop.test"))["reference"]
+        two_hours_ago = pay_mod.utcnow() - td(hours=2)
+        await db["delivery_topups"].update_one({"_id": ref}, {"$set": {"created_at": two_hours_ago,
+                                                                         "checked_at": pay_mod.utcnow() - td(minutes=5)}})
+        assert await topups.catch_up() == 0
+        await db["delivery_topups"].update_one({"_id": ref}, {"$set": {"checked_at": pay_mod.utcnow() - td(minutes=31)}})
+        assert await topups.catch_up() == 1
+        old = pay_mod.utcnow() - td(days=8)
+        await db["delivery_topups"].update_one({"_id": ref}, {"$set": {"created_at": old}, "$unset": {"checked_at": 1}})
+        assert await topups.catch_up() == 0                            # older than a week: left alone
+    run(go())
+
+
 def test_another_business_cannot_confirm_someone_elses_top_up():
     async def go():
         db = AsyncMongoMockClient()["t"]
