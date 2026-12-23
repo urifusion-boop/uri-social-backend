@@ -146,8 +146,9 @@ async def get_order(order_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDat
     refunds = await db["order_refunds"].find({"order_id": order_id}).sort("created_at", 1).to_list(100)
     from app.agents.checkout.fees import on_sale
     raw = await service.get_order(db, ctx["business_id"], order_id)
+    waiting = await service.waiting_for_ok(db, raw) if raw["status"] in OPEN else []
     return {**order, "way": progress.way(raw), "stage": progress.stage(raw), "next_step": progress.next_step(raw) if raw["status"] in OPEN else "",
-            "payments": _clean(payments), "refunds": _clean(refunds), "uri_fee": on_sale(raw)}
+            "payments": _clean(payments), "refunds": _clean(refunds), "uri_fee": on_sale(raw), "waiting_for_ok": _clean(waiting)}
 
 
 @router.patch("/{order_id}")
@@ -246,6 +247,27 @@ async def cancel_order(order_id: str, body: dict = Body(default={}), ctx: Ctx = 
         if order["paid_amount"] > 0:
             _manager(ctx)
         return _clean(await service.cancel(db, ctx["business_id"], order_id, str(body.get("reason") or ""), ctx["user_id"]))
+    except OrderError as e:
+        _fail(e)
+
+
+@router.post("/{order_id}/approve")
+async def approve_order(order_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """Says yes to the items held for the shop's OK, from the order window. The customer can pay and is told."""
+    _manager(ctx)
+    try:
+        return _clean(await service.approve_held(db, ctx["business_id"], order_id, ctx["user_id"]))
+    except OrderError as e:
+        _fail(e)
+
+
+@router.post("/{order_id}/decline")
+async def decline_order(order_id: str, body: dict = Body(default={}), ctx: Ctx = Depends(_ctx),
+                        db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """The shop can't take an order that was waiting for its OK: cancelled, items back, customer told."""
+    _manager(ctx)
+    try:
+        return _clean(await service.decline_held(db, ctx["business_id"], order_id, str(body.get("reason") or ""), ctx["user_id"]))
     except OrderError as e:
         _fail(e)
 
