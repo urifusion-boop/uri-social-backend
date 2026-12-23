@@ -127,6 +127,20 @@ async def list_orders(q: str = "", status: str = "", payment_status: str = "", f
             "total": out["total"]}
 
 
+@router.get("/waiting")
+async def orders_waiting(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """Orders held for the shop's OK (items set to "You confirm each order first"), for the Approve all bar."""
+    rows = await service.orders_waiting(db, ctx["business_id"])
+    return {"orders": _clean(rows), "total": len(rows)}
+
+
+@router.post("/approve-all")
+async def approve_all(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """Says yes to every order waiting for the shop's OK. Each customer is told they can pay."""
+    _manager(ctx)
+    return await service.approve_all_held(db, ctx["business_id"], ctx["user_id"])
+
+
 @router.get("/export")
 async def export_orders(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> Response:
     _manager(ctx)
