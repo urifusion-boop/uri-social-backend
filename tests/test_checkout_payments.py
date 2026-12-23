@@ -182,6 +182,14 @@ def test_coming_back_to_pay_on_an_untouched_page_gets_a_fresh_one(env, monkeypat
     assert env.get(url).json()["payment_status"] == "paid"
 
 
+def test_a_page_squad_calls_abandoned_is_replaced_too(env, monkeypatch):
+    monkeypatch.setattr(flow, "FRESH_AFTER", timedelta(0))
+    _, _, url, _ = placed(env)
+    first = ref_of(env, pay(env, url, "card").json())
+    env.squad.pages[first].update(transaction_status="abandoned", transaction_type="none")
+    assert ref_of(env, pay(env, url, "card").json()) != first
+
+
 def test_a_page_someone_started_paying_on_is_kept(env, monkeypatch):
     monkeypatch.setattr(flow, "FRESH_AFTER", timedelta(0))
     _, _, url, _ = placed(env)
