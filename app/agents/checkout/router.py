@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, File, Header, HTTPException, Request, Response, UploadFile
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -156,12 +157,12 @@ async def pay(token: str, response: Response, body: dict = Body(...), x_checkout
 
 
 @router.post("/{token}/pay/test-transfer")
-async def pay_test_transfer(token: str, response: Response, x_checkout_key: str = Header(default=""),
-                            db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+async def pay_test_transfer(token: str, response: Response, body: Optional[dict] = Body(default=None),
+                            x_checkout_key: str = Header(default=""), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
     _private(response)
     try:
         order = await orders.get_by_token(db, token)
-        await flow.pretend(db, order)
+        await flow.pretend(db, order, str((body or {}).get("account_number") or "")[:20])
         return await service.view(db, await flow.refresh(db, order), x_checkout_key)
     except OrderError as e:
         _fail(e)

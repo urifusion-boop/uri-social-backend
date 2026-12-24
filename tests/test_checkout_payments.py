@@ -24,6 +24,7 @@ class Bank:
 
     def __init__(self):
         self.calls, self.pages, self.accounts, self.pool = [], {}, {}, 1
+        self.page_numbers = {}                                            # what Squad's own page shows: number -> reference
         self.dva = self.linking = self.up = True
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
@@ -55,6 +56,12 @@ class Bank:
         if path.startswith("/virtual-account/get-dynamic-virtual-account-transactions/"):
             ref = path.rsplit("/", 1)[1]
             return ok({"count": 1, "rows": [{"transaction_status": s, "transaction_reference": ref} for s in self.accounts[ref]]})
+        if path == "/virtual-account/simulate/payment" and "dva" not in body:   # a number from Squad's own page
+            ref = self.page_numbers.get(body["virtual_account_number"])
+            if not ref or body["amount"] != "45000":
+                return no(404, "Virtual account not found")
+            self.pages[ref] |= {"transaction_status": "Success", "transaction_type": "transfer"}
+            return ok("Payment successful")
         if path == "/virtual-account/simulate/payment":
             assert body == {"virtual_account_number": body["virtual_account_number"], "amount": "45000", "dva": True}
             list(self.accounts.values())[-1].append("SUCCESS")
@@ -264,6 +271,31 @@ def test_a_transfer_gets_its_own_account_number_for_the_exact_amount(env):
     done = env.post(f"{url}/pay/test-transfer").json()
     assert done["payment_status"] == "paid" and done["paid_amount"] == 4_500_000
     assert env.post(f"{url}/pay/test-transfer").status_code == 409
+
+
+def test_a_tester_pays_the_number_squads_own_page_showed(env):
+    env.squad.dva = False                                                # staging 24 Dec 2026: "No account allocation yet"
+    _, oid, url, _ = placed(env)
+    got = pay(env, url, "transfer").json()
+    assert got["pay_url"] and got["pay"]["online"]["account"] is None and got["pay"]["online"]["test_page"] is True
+    env.squad.page_numbers["2286184394"] = ref_of(env, got)
+    assert env.post(f"{url}/pay/test-transfer").status_code == 400                       # it needs the number
+    assert env.post(f"{url}/pay/test-transfer", json={"account_number": "1111111111"}).status_code == 502
+    assert env.get(url).json()["payment_status"] == "pending"
+    done = env.post(f"{url}/pay/test-transfer", json={"account_number": "2286 184 394"}).json()
+    assert done["payment_status"] == "paid" and done["paid_amount"] == 4_500_000
+    assert env.post(f"{url}/pay/test-transfer", json={"account_number": "2286184394"}).status_code == 409
+
+
+def test_a_live_page_never_offers_the_test_transfer(env, monkeypatch):
+    env.squad.dva = False
+    _, oid, url, _ = placed(env)
+    got = pay(env, url, "transfer").json()
+    env.squad.page_numbers["2286184394"] = ref_of(env, got)
+    monkeypatch.setattr(squad.Squad, "test", False)
+    assert env.get(url).json()["pay"]["online"].get("test_page") in (False, None)
+    assert env.post(f"{url}/pay/test-transfer", json={"account_number": "2286184394"}).status_code == 409
+    assert env.get(url).json()["payment_status"] == "pending"
 
 
 def test_a_wrong_amount_goes_back_and_is_never_counted(env):
