@@ -1304,8 +1304,10 @@ async def gather(db, workspace_id: str, text: str, earlier: list[dict], *, conv:
         try:
             from .order_flow import step as order_step
             from app.core.primary_db import primary
-            sources = sources + await order_step(primary(db), workspace_id, conv, conversation_id, text, earlier,
-                                                 message_id, roles(llm)["reply"])
+            have = {s.get("id") for s in sources}
+            sources = sources + [s for s in await order_step(primary(db), workspace_id, conv, conversation_id, text, earlier,
+                                                             message_id, roles(llm)["reply"])
+                                 if s.get("id") == "catalog:order" or s.get("id") not in have]
         except Exception as e:                  # an order problem must never stop a reply
             print(f"[Inbox] order step failed for {conversation_id or 'preview'}: {e}", flush=True)
     try:
