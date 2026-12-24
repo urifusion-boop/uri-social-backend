@@ -4,7 +4,7 @@ import os
 import subprocess
 import tempfile
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import httpx
 
@@ -64,13 +64,14 @@ class VideoMergeService:
 
     @staticmethod
     async def merge_clips(clip_urls: List[str], overlay_texts: Optional[List[Optional[str]]] = None,
-                          logo: Optional[Dict[str, str]] = None) -> str:
+                          logo: Optional[Dict[str, str]] = None, keep_shape: bool = False) -> str:
         """Download clips, normalize to one common format, concatenate, upload. Returns Cloudinary URL.
         overlay_texts, if given, is one on-screen caption (or None) per clip, drawn sharply onto that clip.
+        keep_shape: the finished video takes the first clip's shape instead of vertical 9:16.
         logo, if given ({"url", "position", "size"} from the Brand Playbook), is laid over the whole video."""
         started = time.monotonic()
         try:
-            return await VideoMergeService._merge(clip_urls, overlay_texts, logo, started)
+            return await VideoMergeService._merge(clip_urls, overlay_texts, logo, started, keep_shape)
         except BaseException as e:
             # The merge runs inside the web request, so a slow one can be cut off by a proxy before it ends. The time
             # it had taken when it failed is what tells a cut-off from a real error.
@@ -80,7 +81,7 @@ class VideoMergeService:
 
     @staticmethod
     async def _merge(clip_urls: List[str], overlay_texts: Optional[List[Optional[str]]],
-                     logo: Optional[Dict[str, str]], started: float) -> str:
+                     logo: Optional[Dict[str, str]], started: float, keep_shape: bool = False) -> str:
         async with httpx.AsyncClient(timeout=120) as client:
             clip_bytes_list = await asyncio.gather(
                 *[VideoMergeService._fetch(client, url, f"clip {i + 1}") for i, url in enumerate(clip_urls)])
@@ -98,7 +99,7 @@ class VideoMergeService:
             None,
             lambda: VideoMergeService._normalize_and_concat(
                 clip_bytes_list, overlay_texts, logo_bytes, (logo or {}).get("position", logo_overlay.DEFAULT_POSITION),
-                (logo or {}).get("size", logo_overlay.DEFAULT_SIZE)),
+                (logo or {}).get("size", logo_overlay.DEFAULT_SIZE), **({"keep_shape": True} if keep_shape else {})),
         )
 
         encoded = time.monotonic()
@@ -138,7 +139,21 @@ class VideoMergeService:
             return None
 
     @staticmethod
-    def _stamp_logo(video_path: str, logo_bytes: bytes, position: str, size: str, tmp: str) -> Optional[str]:
+    def _frame_size(path: str) -> Tuple[int, int]:
+        """The canvas for a video of this clip's shape: 1080 on the short side. Vertical 9:16 if it can't be read."""
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height",
+             "-of", "csv=p=0", path], capture_output=True, text=True).stdout
+        try:
+            width, height = (int(n) for n in (out or "").strip().split(",")[:2])
+            scale = _TARGET_WIDTH / min(width, height)
+        except (ValueError, ZeroDivisionError):
+            return _TARGET_WIDTH, _TARGET_HEIGHT
+        return round(width * scale / 2) * 2, round(height * scale / 2) * 2
+
+    @staticmethod
+    def _stamp_logo(video_path: str, logo_bytes: bytes, position: str, size: str, tmp: str,
+                    width: int = _TARGET_WIDTH, height: int = _TARGET_HEIGHT) -> Optional[str]:
         """The video with the logo over it, or None if ffmpeg could not do it (e.g. the logo is not an image)."""
         logo_path = os.path.join(tmp, "logo.img")
         with open(logo_path, "wb") as f:
@@ -146,7 +161,7 @@ class VideoMergeService:
         out = os.path.join(tmp, "merged_logo.mp4")
         cmd = [
             "ffmpeg", "-y", "-i", video_path, "-i", logo_path,
-            "-filter_complex", logo_overlay.logo_filter(position, size, _TARGET_WIDTH, _TARGET_HEIGHT),
+            "-filter_complex", logo_overlay.logo_filter(position, size, width, height),
             "-map", "[vout]", "-map", "0:a?",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", _ENCODE_PRESET, "-crf", "18",
             "-c:a", "copy", "-movflags", "+faststart", out,
@@ -162,7 +177,7 @@ class VideoMergeService:
     @staticmethod
     def _normalize_and_concat(clips: List[bytes], overlay_texts: Optional[List[Optional[str]]] = None,
                               logo_bytes: Optional[bytes] = None, logo_position: str = logo_overlay.DEFAULT_POSITION,
-                              logo_size: str = logo_overlay.DEFAULT_SIZE) -> bytes:
+                              logo_size: str = logo_overlay.DEFAULT_SIZE, keep_shape: bool = False) -> bytes:
         with tempfile.TemporaryDirectory() as tmp:
             raw_paths = []
             for i, data in enumerate(clips):
@@ -171,9 +186,12 @@ class VideoMergeService:
                     f.write(data)
                 raw_paths.append(p)
 
+            width, height = _TARGET_WIDTH, _TARGET_HEIGHT
+            if keep_shape:
+                width, height = VideoMergeService._frame_size(raw_paths[0])
             vf = (
-                f"scale={_TARGET_WIDTH}:{_TARGET_HEIGHT}:force_original_aspect_ratio=decrease,"
-                f"pad={_TARGET_WIDTH}:{_TARGET_HEIGHT}:(ow-iw)/2:(oh-ih)/2,"
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
                 f"setsar=1"
             )
 
@@ -207,7 +225,7 @@ class VideoMergeService:
 
                 # On-screen text is drawn AFTER the scale to 1080x1920 so it is crisp at the final size.
                 wrapped, fontsize = overlay.wrap_overlay_text(
-                    overlay_texts[i] if overlay_texts and i < len(overlay_texts) else "", _TARGET_WIDTH)
+                    overlay_texts[i] if overlay_texts and i < len(overlay_texts) else "", width)
                 if wrapped:
                     text_path = os.path.join(tmp, f"text_{i}.txt")
                     with open(text_path, "w", encoding="utf-8") as tf:
@@ -240,7 +258,7 @@ class VideoMergeService:
             )
 
             if logo_bytes:
-                with_logo = VideoMergeService._stamp_logo(out_path, logo_bytes, logo_position, logo_size, tmp)
+                with_logo = VideoMergeService._stamp_logo(out_path, logo_bytes, logo_position, logo_size, tmp, width, height)
                 if with_logo:
                     out_path = with_logo
 

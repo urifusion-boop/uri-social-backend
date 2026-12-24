@@ -7943,6 +7943,11 @@ async def generate_video_from_storyboard(
 
     user_id = _get_user_id(token) or ""
 
+    from app.agents.social_media_manager.services.video_studio_service import is_studio_outcome
+    if is_studio_outcome(request.outcome) or any((s or {}).get("studio") for s in request.storyboard.get("scenes", [])):
+        # Studio clips are checked and measured by their own endpoint before they are priced.
+        raise HTTPException(status_code=400, detail="Please make this clip from the Studio tab.")
+
     # Credits are taken BEFORE any provider work starts (and the price comes from the scenes we are about to
     # render, never from the client). A no-op while VIDEO_GENERATION_BILLING_MODE is "off".
     try:
