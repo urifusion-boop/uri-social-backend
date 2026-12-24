@@ -58,8 +58,10 @@ def _job(job: Optional[dict]) -> Optional[dict]:
 
 @router.get("/settings")
 async def get_settings(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
+    """With auto_missing: what still has to be added before riders can be booked by themselves."""
+    from .auto import readiness
     s = await service.get_settings(db, ctx["business_id"])
-    return _clean({k: v for k, v in s.items() if k != "_id"})
+    return {**_clean({k: v for k, v in s.items() if k != "_id"}), "auto_missing": await readiness(db, ctx["business_id"], s)}
 
 
 @router.put("/settings")

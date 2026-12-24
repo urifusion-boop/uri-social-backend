@@ -43,8 +43,9 @@ def customer_price(chowdeck_amount: int, pct: float) -> int:
 
 
 async def get_settings(db, business_id: str) -> dict:
-    doc = await db[SETTINGS].find_one({"_id": business_id})
-    return doc or {"_id": business_id, "enabled": False}
+    from .auto import DEFAULT_PACKING
+    doc = await db[SETTINGS].find_one({"_id": business_id}) or {"_id": business_id, "enabled": False}
+    return {"auto_book": True, "packing_minutes": DEFAULT_PACKING, **doc}
 
 
 async def save_settings(db, business_id: str, body: dict) -> dict:
@@ -54,9 +55,16 @@ async def save_settings(db, business_id: str, body: dict) -> dict:
     phone = str(body.get("pickup_phone") or "").strip()
     if enabled and not (address and name and phone):
         raise DeliveryError("Add the pickup address, a contact name and a phone number to turn delivery on.", 400, "incomplete")
+    from .auto import clean_packing
+    had = await get_settings(db, business_id)
+    if "auto_book" in body and not isinstance(body["auto_book"], bool):
+        raise DeliveryError("auto_book must be true or false.", 400, "bad_auto_book")
     doc = {"enabled": enabled, "pickup_address": address, "pickup_name": name,
            "pickup_phone": local_phone(phone) if phone else "",
-           "item_type": str(body.get("item_type") or DEFAULT_ITEM_TYPE).strip()[:60], "updated_at": utcnow()}
+           "item_type": str(body.get("item_type") or DEFAULT_ITEM_TYPE).strip()[:60], "updated_at": utcnow(),
+           # Riders booked by themselves once an order is paid (on unless the shop turns it off), after this packing time.
+           "auto_book": body.get("auto_book", had["auto_book"]),
+           "packing_minutes": clean_packing(body["packing_minutes"]) if "packing_minutes" in body else had["packing_minutes"]}
     await db[SETTINGS].update_one({"_id": business_id}, {"$set": doc}, upsert=True)
     return await get_settings(db, business_id)
 
@@ -401,6 +409,10 @@ async def run_tracker(get_db) -> None:
             relay, db = default_client(), get_db()
             if await lease(db, "tracker:poll", POLL_SECONDS - 10):
                 await poll_active(db, relay)
+            if await lease(db, "tracker:auto-book", POLL_SECONDS - 10):
+                from .auto import sweep
+                if booked := (await sweep(db, relay)).get("booked"):
+                    print(f"[Delivery] booked {booked} rider(s) by themselves", flush=True)
             if await lease(db, "tracker:wallet", POLL_SECONDS * WALLET_CHECK_EVERY - 10):
                 ngn = getattr(settings, "DELIVERY_WALLET_ALERT_NGN", None) or DEFAULT_WALLET_ALERT_NGN
                 await check_wallet(relay, int(ngn) * 100, alert)
