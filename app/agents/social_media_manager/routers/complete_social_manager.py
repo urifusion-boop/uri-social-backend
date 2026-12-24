@@ -8746,8 +8746,10 @@ async def extract_image_text(
 
         response = await asyncio.get_running_loop().run_in_executor(
             None,
+            # DEEP, not SMALL: tried on the real picture 24 Dec 2026, the small model still "fixed" the typo in
+            # half its reads (and differently each time); DEEP copied it exactly in 6 of 6, in 2-5 seconds.
             lambda: ai_client.chat.completions.create(
-                model=ai_models.SMALL,
+                model=ai_models.DEEP,
                 messages=[
                     {
                         "role": "user",
