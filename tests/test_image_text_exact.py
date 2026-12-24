@@ -61,7 +61,7 @@ def test_missed_spots_a_change_that_did_not_land():
 @pytest.fixture
 def picture(monkeypatch):
     """A picture whose text is BEFORE until an edit lands; the first edit can be made to miss."""
-    state = {"text": {"https://x/old.png": BEFORE}, "prompts": [], "miss_first": True}
+    state = {"text": {"https://x/old.png": BEFORE}, "prompts": [], "quality": [], "misses": 1}
 
     async def read(url):
         return state["text"][url]
@@ -72,8 +72,9 @@ def picture(monkeypatch):
     async def edit_api(**kw):
         n = len(state["prompts"]) + 1
         state["prompts"].append(kw["prompt"])
+        state["quality"].append(kw.get("quality", "medium"))
         url = f"https://x/edit{n}.png"
-        state["text"][url] = BEFORE if (n == 1 and state["miss_first"]) else AFTER
+        state["text"][url] = BEFORE if n <= state["misses"] else AFTER
         return {"image_url": url, "background_image_url": None, "logo_placement": None}
 
     async def save_version(**kw):
@@ -96,10 +97,23 @@ def test_a_one_letter_fix_that_misses_is_tried_again_and_lands(picture):
     first, second = picture["prompts"]
     assert 'Change "www.docerlity.com" to "www.docerity.com"' in first
     assert "A FIRST ATTEMPT GOT THIS WRONG" in second and '"www.docerity.com"' in second
+    assert picture["quality"] == ["medium", "high"]                                      # the retry is at high quality
+
+
+def test_a_stubborn_fix_gets_a_third_try_and_lands(picture):
+    picture["misses"] = 2                                                                # Macariusville, prod 24 Dec
+    r = _text_edit(Db(_draft()))
+    assert r["responseData"]["image_url"] == "https://x/edit3.png" and picture["quality"] == ["medium", "high", "high"]
+
+
+def test_it_stops_after_three_tries_and_keeps_a_picture(picture):
+    picture["misses"] = 9
+    r = _text_edit(Db(_draft()))
+    assert r["responseData"]["image_url"] and len(picture["prompts"]) == 3
 
 
 def test_a_fix_that_lands_first_time_is_not_redone(picture):
-    picture["miss_first"] = False
+    picture["misses"] = 0
     r = _text_edit(Db(_draft()))
     assert r["responseData"]["image_url"] == "https://x/edit1.png" and len(picture["prompts"]) == 1
 
