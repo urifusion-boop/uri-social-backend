@@ -801,7 +801,7 @@ RULES FOR THIS EDIT:
             # then paste the real logo back at the very same spot and size. Only when that
             # isn't available (older posts) or fails do we fall back to clearing the logo's
             # region on the composite image and re-placing it afterwards.
-            async def _produce(_prompt: str):
+            async def _produce(_prompt: str, _quality: str = "medium"):
                 edit_result = None
                 saved_background = (
                     slides[slide_index].get("background_image_url") if slide_index is not None
@@ -817,6 +817,7 @@ RULES FOR THIS EDIT:
                             clean = await ImageEditingService._call_edit_api(
                                 image_bytes=bg_bytes,
                                 prompt=_prompt,
+                                quality=_quality,
                                 size=size,
                                 exact_dimensions=(original_width, original_height),
                                 logo_url=None,
@@ -846,6 +847,7 @@ RULES FOR THIS EDIT:
                     edit_result = await ImageEditingService._call_edit_api(
                         image_bytes=image_bytes,
                         prompt=_prompt,
+                        quality=_quality,
                         size=size,
                         exact_dimensions=(original_width, original_height),
                         logo_url=logo_url,
@@ -863,15 +865,20 @@ RULES FOR THIS EDIT:
                 try:
                     from . import image_text
                     still = image_text.missed(await image_text.read(edit_result["image_url"]), text_changes)
-                    if still:
-                        print(f"[EDIT] Text edit missed {still}; trying once more", flush=True)
+                    # Retry at HIGH quality, up to twice. Prod, 24 Dec 2026 (Macariusville): medium quality redrew
+                    # "macsrius" on every try; on the same picture high quality wrote "macarius" in 2 of 2.
+                    for _try in (2, 3):
+                        if not still:
+                            break
+                        print(f"[EDIT] Text edit missed {still}; try {_try} at high quality", flush=True)
                         again = await _produce(ImageEditingService.build_text_edit_prompt(
-                            feedback, image_text.changes_block(text_changes, still)))
-                        if again:
-                            left = image_text.missed(await image_text.read(again["image_url"]), text_changes)
-                            print(f"[EDIT] Second try missed {left}", flush=True)
-                            if len(left) <= len(still):
-                                edit_result = again
+                            feedback, image_text.changes_block(text_changes, still)), "high")
+                        if not again:
+                            continue
+                        left = image_text.missed(await image_text.read(again["image_url"]), text_changes)
+                        print(f"[EDIT] Try {_try} missed {left}", flush=True)
+                        if len(left) <= len(still):
+                            edit_result, still = again, left
                 except Exception as _check_e:
                     print(f"[EDIT] Couldn't check the text edit: {_check_e}", flush=True)
 
@@ -1004,6 +1011,7 @@ RULES FOR THIS EDIT:
         logo_size: Optional[str] = None,
         logo_box: Optional[Dict[str, Any]] = None,
         platform: Optional[str] = None,
+        quality: str = "medium",
     ) -> Optional[Dict[str, Any]]:
         """
         Call OpenAI images.edit API with GPT-Image-2
@@ -1072,7 +1080,7 @@ RULES FOR THIS EDIT:
                     prompt=prompt,
                     n=1,
                     size=size,
-                    quality="medium",
+                    quality=quality,
                 )
             )
 
