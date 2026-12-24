@@ -387,6 +387,14 @@ async def run_tracker(get_db) -> None:
                 await DeliveryTopups(db).catch_up()
         except Exception as e:
             print(f"[Delivery] top-up check failed: {e}", flush=True)
+        try:                                      # shops whose bank account Squad couldn't link when they saved it
+            from app.agents.checkout.payments import accounts
+            db = get_db()
+            if await lease(db, "tracker:payout-links", int(accounts.LINK_AGAIN.total_seconds()) - 10):
+                if n := await accounts.retry_links(db):
+                    print(f"[Checkout] linked {n} payout account(s) Squad had refused before", flush=True)
+        except Exception as e:
+            print(f"[Checkout] payout link retry failed: {e}", flush=True)
         if not getattr(settings, "CHOWDECK_API_KEY", ""):
             continue
         try:

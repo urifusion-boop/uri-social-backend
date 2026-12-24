@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from app.agents.catalog.models import utcnow
@@ -16,7 +17,11 @@ BANKS = {"044": "Access Bank", "063": "Access Bank (Diamond)", "050": "Ecobank",
          "214": "FCMB", "00103": "Globus Bank", "058": "GTBank", "030": "Heritage Bank", "082": "Keystone Bank", "50211": "Kuda",
          "303": "Lotus Bank", "107": "Optimus Bank", "105": "PremiumTrust Bank", "125": "Rubies MFB", "221": "Stanbic IBTC",
          "232": "Sterling Bank", "032": "Union Bank", "033": "UBA", "215": "Unity Bank", "566": "VFD MFB", "035": "Wema Bank",
-         "057": "Zenith Bank"}
+         "057": "Zenith Bank", "50515": "Moniepoint MFB", "999992": "OPay", "999991": "PalmPay"}
+# Moniepoint, OPay and PalmPay were added 24 Dec 2026 from the common CBN list: Squad couldn't confirm them, since it
+# wasn't linking any shop then. Check one link of each once it does.
+LINK_AGAIN = timedelta(hours=1)             # a shop Squad couldn't link is tried again this often, so nobody has to save twice
+LINK_MOST = 50
 
 
 async def provider() -> Optional[Provider]:
@@ -68,10 +73,37 @@ async def save(db, business_id: str, body: Any, shop: str, actor: str) -> None:
             payee = await company.add_payee(shop, code, BANKS[code], number, name)
         except PaymentError as e:
             print(f"[Checkout] payout account for {business_id} not linked: {e}", flush=True)
-            problem = "Squad hasn't linked this account yet."
+            problem = "Squad hasn't linked this account yet. We'll keep trying by ourselves."
             if not company.test:                  # real money is never taken without somewhere of the business's own to send it
                 raise OrderError("Squad couldn't link this account. Check the details and try again.", 502)
     change = {**account, "at": utcnow(), "by": actor}
     await db[PAYOUTS].update_one({"workspace_id": business_id}, {
-        "$set": {**account, "on": True, "payee": payee, "problem": problem, "updated_at": utcnow(), "updated_by": actor},
+        "$set": {**account, "on": True, "payee": payee, "problem": problem, "link_tried_at": utcnow(), "updated_at": utcnow(), "updated_by": actor},
         "$push": {"history": {"$each": [change], "$slice": -20}}}, upsert=True)
+
+
+async def retry_links(db, now: Optional[datetime] = None) -> int:
+    """Shops that saved their bank account while Squad couldn't link it: try again by ourselves. Returns how many got linked."""
+    company = await provider()
+    if company is None:
+        return 0
+    from app.agents.checkout.service import _shop
+    now, linked = now or utcnow(), 0
+    waiting = await db[PAYOUTS].find({
+        "on": True, "payee": {"$in": ["", None]}, "account_number": {"$nin": ["", None]},
+        "$or": [{"link_tried_at": {"$exists": False}}, {"link_tried_at": {"$lte": now - LINK_AGAIN}}]}).limit(LINK_MOST).to_list(LINK_MOST)
+    for p in waiting:
+        code, same = p.get("bank_code", ""), {"_id": p["_id"], "payee": {"$in": ["", None]}, "account_number": p.get("account_number"),
+                                             "bank_code": p.get("bank_code")}
+        if code not in BANKS:
+            continue
+        try:
+            payee = await company.add_payee((await _shop(db, p["workspace_id"]))["name"], code, BANKS[code], p["account_number"], p["account_name"])
+        except Exception as e:                    # Squad still refusing: try again later
+            print(f"[Checkout] payout account for {p['workspace_id']} still not linked: {e}", flush=True)
+            await db[PAYOUTS].update_one(same, {"$set": {"link_tried_at": now}})
+            continue
+        if payee:                                 # only if the shop hasn't changed its account in the meantime
+            done = await db[PAYOUTS].update_one(same, {"$set": {"payee": payee, "problem": "", "link_tried_at": now, "linked_at": now}})
+            linked += done.modified_count
+    return linked

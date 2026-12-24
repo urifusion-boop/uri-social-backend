@@ -141,6 +141,36 @@ def test_an_account_squad_wont_link_still_works_in_test_mode_and_says_so(env):
     assert got["on"] and not got["linked"] and "hasn't linked" in got["problem"]
 
 
+def test_an_account_squad_refused_is_linked_later_by_itself(env):
+    env.squad.linking = False
+    online(env)
+    calls = len(env.squad.calls)
+    assert run(accounts.retry_links(env.db)) == 0 and len(env.squad.calls) == calls          # not again within the hour
+    later = utcnow() + accounts.LINK_AGAIN + timedelta(minutes=1)
+    assert run(accounts.retry_links(env.db, later)) == 0 and len(env.squad.calls) == calls + 1  # Squad still refusing
+    assert run(accounts.retry_links(env.db, later)) == 0 and len(env.squad.calls) == calls + 1  # and it waits again
+    env.squad.linking = True
+    assert run(accounts.retry_links(env.db, later + accounts.LINK_AGAIN + timedelta(minutes=1))) == 1
+    got = env.get("/checkout-settings/payouts").json()
+    assert got["linked"] and got["problem"] == ""
+    assert run(accounts.retry_links(env.db, later + 5 * accounts.LINK_AGAIN)) == 0          # linked shops are left alone
+
+
+def test_a_shop_switched_off_is_not_linked_behind_its_back(env):
+    env.squad.linking = False
+    online(env)
+    env.put("/checkout-settings/payouts", json={"on": False})
+    env.squad.linking = True
+    assert run(accounts.retry_links(env.db, utcnow() + 2 * accounts.LINK_AGAIN)) == 0
+
+
+@pytest.mark.parametrize("bank", ["999992", "50515", "999991"])
+def test_shops_can_be_paid_into_opay_moniepoint_and_palmpay(env, bank):
+    got = online(env, bank_code=bank)
+    assert got["linked"] and env.squad.calls[-1][1]["bank_code"] == bank
+    assert {b["name"] for b in got["banks"]} >= {"OPay", "Moniepoint MFB", "PalmPay"}
+
+
 @pytest.mark.parametrize("app_env,key,there", [("development", "sandbox_sk_a", True), ("production", "sandbox_sk_a", False), ("", "sandbox_sk_a", False),
                                                ("development", "live_sk_a", False)])
 def test_test_money_never_reaches_production_and_live_keys_are_refused(monkeypatch, app_env, key, there):
