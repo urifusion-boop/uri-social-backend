@@ -184,6 +184,11 @@ IF A LINE, BULLET, OR SECTION FROM THE ORIGINAL HAS NO MATCH BELOW, DELETE IT:
 - Never keep an old line "just in case" — if it has no match in the new
   text, it is gone
 
+EXCEPTION — WORDS ON THE PRODUCTS ARE NOT TEXT TO REPLACE:
+- Words printed on products or their packaging (labels, packets, bottles,
+  boxes) are part of the product photo, not post copy, and are not listed
+  below. Leave them exactly as they are; never remove, change or redraw them
+
 EXCEPTION — THE BRAND LOGO/BADGE IS NOT TEXT TO REPLACE:
 - If a brand logo or badge (a small graphic mark, often in a corner)
   appears in the image, leave it and any wordmark inside it completely

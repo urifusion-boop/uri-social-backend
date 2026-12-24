@@ -8713,6 +8713,20 @@ async def get_video_publish_job(
     return UriResponse.get_single_data_response("publish_job", public_job_view(job))
 
 
+IMAGE_TEXT_PROMPT = (
+    "Copy out the design text on this image: every headline, sentence, call to action, price, date, phone number, "
+    "website and handle that is part of the post's design.\n"
+    "- Copy it EXACTLY as it is drawn, letter for letter. Keep every spelling mistake, wrong letter, missing letter "
+    "and odd capital just as it appears. Never correct, complete or improve anything: the owner needs to see the "
+    "mistakes to fix them.\n"
+    "- One line of the design per line, top to bottom, left to right. Miss nothing, however small.\n"
+    "- Leave out the words inside the brand logo or badge, and the words printed on products or their packaging "
+    "(labels, packets, bottles): those are part of the product photo, not the post's text.\n"
+    "- Return only the text: no quotes, no labels, no notes.\n"
+    "If there is no design text, return 'No text found'."
+)
+
+
 @router.post("/extract-image-text")
 async def extract_image_text(
     image_url: str = Query(..., description="URL of the image to extract text from"),
@@ -8725,12 +8739,10 @@ async def extract_image_text(
     try:
         from app.services.AIService import client as ai_client
 
-        prompt = (
-            "Extract ALL text that is overlaid or written on this image. "
-            "Return ONLY the exact text you see - no descriptions, no analysis. "
-            "If there are multiple text elements, list them separated by line breaks. "
-            "If there is no text on the image, return 'No text found'."
-        )
+        # Live-reported 23 Dec 2026 (prod, Macariusville): the picture said "www.macsriusvilledates.com" but this
+        # returned the correct spelling, so there was nothing to fix, and it gave only 3 of the picture's lines.
+        # Whatever comes back is sent to the edit as the picture's complete text, so it must be every line, exactly as drawn.
+        prompt = IMAGE_TEXT_PROMPT
 
         response = await asyncio.get_running_loop().run_in_executor(
             None,
@@ -8741,11 +8753,12 @@ async def extract_image_text(
                         "role": "user",
                         "content": [
                             {"type": "text", "text": prompt},
-                            {"type": "image_url", "image_url": {"url": image_url}}
+                            {"type": "image_url", "image_url": {"url": image_url, "detail": "high"}}
                         ]
                     }
                 ],
-                max_tokens=300
+                max_tokens=800,
+                reasoning_effort="low",   # "none" skims: it read a misspelt website as the right one
             )
         )
 
