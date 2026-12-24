@@ -80,11 +80,29 @@ def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay:
         status, job = payload.get("status"), payload.get("job_id")
         text = {"cancelled": f"The delivery for order {n} was cancelled. We'll be in touch about a new time."}.get(status, "")
         return f"{job}:{status}", text
+    if kind in ("receipt_asked", "receipt_reminder"):
+        from .receipt import WAITING
+        r = order.get("receipt") or {}
+        if r.get("state") != WAITING:
+            return "", ""
+        got = "collected" if way(order) == "pickup" else "delivered"
+        if kind == "receipt_asked":
+            return f"ask:{r['asked_at'].isoformat()}", (f"Your order {n} has been marked {got}. Did you get it? Please let us know, "
+                                                         "it only takes a tap.")
+        return f"remind:{r['asked_at'].isoformat()}", (f"Did you get your order {n}? Please let us know, it only takes a tap. If we "
+                                                        "don't hear from you in 2 days, we'll take it that it arrived safely.")
+    if kind == "receipt_confirmed" and payload.get("by") == "customer":         # in the chat, Jane thanks them herself
+        return "thanks", f"Thank you for confirming you got order {n}! If anything isn't right, just tell us here."
+    if kind == "receipt_disputed" and actor != "jane":                         # in the chat, Jane answers herself
+        return f"{(order.get('receipt') or {}).get('disputed_at')}", (
+            f"Sorry about that. We've told the shop that order {n} hasn't reached you, and they'll sort it out with you here.")
     if kind == "fulfilment_updated":
         # Said once for the whole order, when all of it has got that far. A new try after a failed delivery is news again.
         status, pickup = payload.get("status"), way(order) == "pickup"
         if status != stage(order):
             return "", ""
+        if status == "fulfilled" and (order.get("receipt") or {}).get("state") == "waiting":
+            return "", ""                       # the "did you get it?" message says it
         had = sum(x["fulfilment_status"] in ("fulfilled", "returned") for x in order["lines"]) if status != "fulfilled" else 0
         your = f"The rest of your order {n}" if had else f"Your order {n}"
         rider = f"\n{order['delivery_note']}" if order.get("delivery_note") else ""
@@ -168,9 +186,13 @@ async def maybe(db, order_id: str, kind: str, actor: str, payload: dict, transpo
         from app.agents.inbox.meta_transport import meta_transport
         from app.agents.inbox.agent import AGENT_ACTOR
         from app.agents.inbox.send import send_reply
+        extras = {}
+        if kind in ("receipt_asked", "receipt_reminder"):
+            from .receipt import replies
+            extras = {"replies": replies(order)}
         record = await send_reply(db, order["business_id"], channel["conversation_id"], text, idempotency_key=f"order:{note['dedupe']}"[:120],
                                   actor_id=AGENT_ACTOR, transport=transport or meta_transport, account=await account_for(db, conv) or {},
-                                  order_update=True)
+                                  order_update=True, extras=extras)
         return await _finish(db, note, "sent" if record.get("delivery") == "accepted" else f"not_sent:{record.get('failure_reason') or record.get('delivery')}")
     except Exception as e:                      # a message that can't go (closed window, bad token) never breaks the order
         return await _finish(db, note, f"not_sent:{str(e)[:120]}")

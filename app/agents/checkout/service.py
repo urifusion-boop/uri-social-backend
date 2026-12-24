@@ -23,7 +23,7 @@ from app.agents.catalog.models import AWAITING, RESERVATIONS, CatalogError, iso,
 from app.agents.inbox import business
 from app.agents.checkout import codes, fees, pickup, switches
 from app.agents.checkout.payments import flow
-from app.agents.orders import progress, returns, service as orders, update_route
+from app.agents.orders import receipt, progress, returns, service as orders, update_route
 from app.agents.orders.notify import _money
 from app.agents.orders.models import (
     CANCELLED, COMPLETED, CONFIRMED, DELIVERY_FAILED, EDITABLE, EXPIRED, FULFILLED, NOT_STARTED, ON_THE_WAY, OPEN, ORDERS, PAID, PAYMENTS, PENDING, QUEUED, REFUNDS, RETURNED,
@@ -215,7 +215,7 @@ async def _after_sale(db, order: dict, mine: bool) -> dict:
     return {
         "progress": [{**s, "at": iso(s["at"]) if s["at"] else None} for s in progress.steps(
             order, (paid or {}).get("paid_at") or (paid or {}).get("created_at"))],
-        "delivery_note": order.get("delivery_note", "") if order["status"] in OPEN else "",
+        "delivery_note": order.get("delivery_note", "") if order["status"] in OPEN and progress.stage(order) != FULFILLED else "",
         "delivery_failed": order["status"] in OPEN and progress.stage(order) == DELIVERY_FAILED,
         "returnable": {line["id"]: n for line in order["lines"] if live and (n := _can_return(line, asked))},
         "return_reasons": [{"key": k, "label": v} for k, v in RETURN_REASONS.items()],
@@ -265,6 +265,7 @@ async def view(db, order: dict, key: str = "") -> dict:
         **await _after_sale(db, order, mine),
         "code": {"code": code["code"], "amount": code["amount"], "min_total": code["min_total"]} if code else None,
         "cancel": _cancel_way(order), "cancel_request": _asked_to_cancel(order),
+        "receipt": receipt.view(order),
     }
 
 
@@ -650,6 +651,14 @@ async def ask_cancel(db, token: str, raw: Any) -> dict:
     await orders._log(db, saved, "cancel_asked", ACTOR, {"reason": reason})
     await _tell_team(db, saved, f"{saved['order_number']}: the customer wants to cancel", f"{reason}. Cancel it or keep it on the order.")
     return saved
+
+
+async def received(db, token: str, got: bool, note: Any = "") -> dict:
+    """The customer's own answer on their order page: it arrived, or it hasn't."""
+    order = await orders.get_by_token(db, token)
+    if got:
+        return await receipt.confirm(db, order, receipt.BY_CUSTOMER, ACTOR)
+    return await receipt.dispute(db, order, str(note or ""), ACTOR)
 
 
 async def _tell_team(db, order: dict, title: str, text: str) -> None:

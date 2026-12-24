@@ -15,7 +15,7 @@ from app.agents.catalog import events, reservations
 from app.agents.catalog.items import effective_price, get_item, list_variants
 from app.agents.catalog.models import CatalogError, utcnow
 
-from . import notify, progress
+from . import receipt, notify, progress
 from .models import (
     AUDIT, AWAITING_CUSTOMER, CANCELLED, COMPLETED, CONFIRMED, COUNTERS, CURRENCY_MISMATCH, DEFAULT_PAYMENT_WINDOW_HOURS, DELIVERY_FAILED, DRAFT, EDITABLE,
     EXPIRED, FAILED, FULFILLED, IN_PROGRESS, LINE_FULFILMENT, MAX_LINES, NOT_STARTED, ON_THE_WAY, ORDERS, OPEN, PACKED, PARTIALLY_FULFILLED,
@@ -635,8 +635,13 @@ async def _fulfil(db, order: dict, line_ids: list[str], status: str, actor: str,
     summary = _summarise(order["lines"])
     done = summary == FULFILLED and order["payment_status"] == PAID
     now, note, at = utcnow(), " ".join(note.split())[:200], progress.stage(order)
+    # The shop handed it over: the customer says whether it arrived before it is complete (orders/receipt.py).
+    wait = done and receipt.asks_customer(order, actor) and (order.get(receipt.FIELD) or {}).get("state") != receipt.CONFIRMED
+    done = done and not wait
     change: dict[str, Any] = {"$set": {
         "lines": order["lines"], "fulfilment_status": summary, "updated_at": now,
+        **({receipt.FIELD: receipt.started(now)} if wait else {}),
+        **({receipt.FIELD: {"state": receipt.CONFIRMED, "by": receipt.BY_CODE, "at": now}} if done and actor == receipt.CHOWDECK else {}),
         "status": COMPLETED if done else IN_PROGRESS if summary != QUEUED else order["status"],
         **({f"steps.{at}": now} if at != before else {}),
         **({"delivery_note": note if status == ON_THE_WAY else ""} if status in (ON_THE_WAY, DELIVERY_FAILED) else {}),
@@ -648,6 +653,8 @@ async def _fulfil(db, order: dict, line_ids: list[str], status: str, actor: str,
     await _log(db, order, "fulfilment_updated", actor, {"line_id": line_ids[0], "status": status, "lines": len(line_ids)})
     if done:
         await _log(db, order, "completed", actor, {}, f"completed:{order['_id']}")
+    if wait:
+        await _log(db, order, "receipt_asked", actor, {}, f"asked:{order['_id']}:{now.isoformat()}")
     return order
 
 

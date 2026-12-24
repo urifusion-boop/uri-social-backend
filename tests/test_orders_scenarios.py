@@ -6,7 +6,7 @@ import pytest
 
 from app.agents.orders import service
 from app.agents.orders.models import ORDERS
-from tests.test_orders import _hook, _paid_order, draft, env, item, stock_of  # noqa: F401
+from tests.test_orders import _hook, _paid_order, customer_got, draft, env, item, stock_of  # noqa: F401
 
 
 def run(c):
@@ -67,6 +67,7 @@ def test_cancelling_a_paid_unfulfilled_order_puts_the_item_back_on_sale(env):
 def test_a_completed_order_cannot_be_cancelled_only_refunded(env):
     shoe, oid, line = _paid_order(env)
     env.post(f"/orders/{oid}/fulfilments", json={"line_id": line, "status": "fulfilled"})
+    customer_got(env, oid)
     assert get(env, oid)["status"] == "completed"
     assert env.post(f"/orders/{oid}/cancel", json={}).status_code == 409
 
@@ -226,6 +227,8 @@ def test_a_multi_line_order_completes_only_when_every_line_is_delivered_and_paid
     first = env.post(f"/orders/{oid}/fulfilments", json={"line_id": l1, "status": "fulfilled"}).json()
     assert first["status"] == "in_progress" and first["fulfilment_status"] == "partially_fulfilled"
     last = env.post(f"/orders/{oid}/fulfilments", json={"line_id": l2, "status": "fulfilled"}).json()
+    assert last["status"] == "in_progress" and last["receipt"]["state"] == "waiting"
+    last = customer_got(env, oid)
     assert last["status"] == "completed" and last["fulfilment_status"] == "fulfilled"
 
 
@@ -233,8 +236,8 @@ def test_a_failed_delivery_is_recorded_and_can_be_retried(env):
     shoe, oid, line = _paid_order(env)
     out = env.post(f"/orders/{oid}/fulfilments", json={"line_id": line, "status": "delivery_failed", "note": "no one home"}).json()
     assert out["status"] == "in_progress" and out["lines"][0]["fulfilment_status"] == "delivery_failed"
-    done = env.post(f"/orders/{oid}/fulfilments", json={"line_id": line, "status": "fulfilled"}).json()
-    assert done["status"] == "completed"
+    env.post(f"/orders/{oid}/fulfilments", json={"line_id": line, "status": "fulfilled"})
+    assert customer_got(env, oid)["status"] == "completed"
 
 
 def test_a_service_with_no_stock_can_be_paid_and_fulfilled(env):
@@ -322,6 +325,7 @@ def test_filters_show_each_order_where_the_team_expects_it(env):
     done = confirmed(env, shoe)
     pay(env, done["id"], done["total"])
     env.post(f"/orders/{done['id']}/fulfilments", json={"line_id": done["lines"][0]["id"], "status": "fulfilled"})
+    customer_got(env, done["id"])
 
     def ids(status):
         return {o["id"] for o in env.get("/orders", params={"status": status}).json()["orders"]}
@@ -336,6 +340,7 @@ def test_filters_show_each_order_where_the_team_expects_it(env):
 def test_every_order_event_is_in_the_timeline_in_order(env):
     shoe, oid, line = _paid_order(env)
     env.post(f"/orders/{oid}/fulfilments", json={"line_id": line, "status": "fulfilled"})
+    customer_got(env, oid)
     kinds = [e["type"] if "type" in e else e.get("kind") for e in env.get(f"/orders/{oid}/events").json()["events"]]
     assert kinds[0] == "created" and "confirmed" in kinds and "completed" in kinds and kinds.index("confirmed") < kinds.index("completed")
 
@@ -375,6 +380,8 @@ def test_the_customer_link_follows_the_order_to_the_end(env):
     token = get(env, oid)["public_token"]
     assert env.get(f"/orders/public/{token}").json()["payment_status"] == "paid"
     env.post(f"/orders/{oid}/fulfilments", json={"line_id": line, "status": "fulfilled"})
+    assert env.get(f"/orders/public/{token}").json()["status"] == "in_progress", "until the customer says it arrived"
+    customer_got(env, oid)
     assert env.get(f"/orders/public/{token}").json()["status"] == "completed"
     assert env.get(f"/orders/public/{token}x").status_code == 404
 
@@ -398,6 +405,7 @@ def test_a_refund_after_a_return_and_the_whole_story_reads_in_the_timeline(env, 
     monkeypatch.setenv("ORDERS_PAYMENT_WEBHOOK_SECRET", "s3cret")
     shoe, oid, line = _paid_order(env, qty=1, stock_qty=3)
     env.post(f"/orders/{oid}/fulfilments", json={"line_id": line, "status": "fulfilled"})
+    customer_got(env, oid)
     r = env.post(f"/orders/{oid}/returns", json={"line_id": line, "quantity": 1, "reason": "faulty"}).json()
     for step in ("approve", "receive"):
         env.post(f"/orders/returns/{r['id']}/{step}")

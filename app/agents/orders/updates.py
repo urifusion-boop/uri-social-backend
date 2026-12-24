@@ -49,6 +49,8 @@ def which(kind: str, order: dict, payload: dict) -> str:
         from .progress import way
         return {"packed": "ready" if way(order) == "pickup" else "packed", "on_the_way": "on_the_way", "fulfilled": "delivered",
                 "delivery_failed": "delivery_failed"}.get(status, "")
+    if kind == "receipt_asked":
+        return "delivered"              # the approved "Reply here if anything isn't right" message; the reply reopens the chat
     if kind == "cancelled":
         return "cancelled"
     if kind == "refund_status_changed":
