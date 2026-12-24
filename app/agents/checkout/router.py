@@ -133,6 +133,17 @@ async def use_code(token: str, response: Response, body: dict = Body(...), x_che
         _fail(e)
 
 
+@router.post("/{token}/received")
+async def received(token: str, response: Response, body: dict = Body(default={}), x_checkout_key: str = Header(default=""),
+                   db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """{got: true} it arrived; {got: false, note} it hasn't."""
+    _private(response)
+    try:
+        return await service.view(db, await service.received(db, token, body.get("got") is not False, body.get("note", "")), x_checkout_key)
+    except OrderError as e:
+        _fail(e)
+
+
 @router.post("/{token}/cancel")
 async def cancel(token: str, response: Response, body: dict = Body(...), x_checkout_key: str = Header(default=""),
                  db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:

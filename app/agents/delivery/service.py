@@ -395,6 +395,15 @@ async def run_tracker(get_db) -> None:
                 await DeliveryTopups(db).catch_up()
         except Exception as e:
             print(f"[Delivery] top-up check failed: {e}", flush=True)
+        try:                                      # customers who haven't said whether their order arrived
+            from app.agents.orders import receipt
+            db = get_db()
+            if await lease(db, "tracker:receipts", POLL_SECONDS - 10):
+                got = await receipt.sweep(db)
+                if any(got.values()):
+                    print(f"[Orders] receipts: {got}", flush=True)
+        except Exception as e:
+            print(f"[Orders] receipt check failed: {e}", flush=True)
         try:                                      # shops whose bank account Squad couldn't link when they saved it
             from app.agents.checkout.payments import accounts
             db = get_db()

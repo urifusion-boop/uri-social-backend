@@ -121,6 +121,8 @@ async def handle(db, conv: dict, message: dict, transport=None) -> Optional[dict
     """Answer a tap on one of our buttons. None when it isn't one, so Jane reads the message as usual."""
     from app.agents.inbox import labels
     parts = rich.tapped(message.get("button")).split(":")
+    if len(parts) == 3 and parts[1] in ("got", "notgot") and _ID.match(parts[2]):
+        return await _receipt(db, conv, parts[1], parts[2], str(message["_id"]))
     if len(parts) not in (3, 4) or parts[1] not in ("buy", "add") or not all(_ID.match(p) for p in parts[2:]):
         return None
     business_id = conv["workspace_id"]
@@ -162,6 +164,25 @@ async def handle(db, conv: dict, message: dict, transport=None) -> Optional[dict
         await db[ORDERS].update_one({"_id": bag["_id"]}, {"$set": {"awaiting_at": utcnow()}})      # they are being shown the total now
         await _lead(db, conv, item)
     return await _say(db, conv, text, f"tap:{tap}", extras, transport)
+
+
+async def _receipt(db, conv: dict, answer: str, order_id: str, tap: str) -> Optional[dict]:
+    """ "I've received it" / "Not received yet" under the delivered message. Only for an order from this same chat."""
+    from app.agents.orders import receipt
+    db = primary(db)
+    order = await db[ORDERS].find_one({"_id": order_id, "business_id": conv["workspace_id"], "source": "onebox",
+                                       "source_ref": str(conv["_id"])})
+    if not order:
+        return None
+    try:
+        if answer == receipt.GOT:
+            await receipt.confirm(db, order, receipt.BY_CUSTOMER, "customer")
+        else:
+            await receipt.dispute(db, order, "", "customer")
+    except OrderError as e:
+        print(f"[Checkout] receipt tap on {order['order_number']} not applied: {e.reason or e.detail}", flush=True)
+        return None                                             # Jane reads the words
+    return {"status": "button", "delivery": "handled"}           # the thank-you / sorry message goes out with the order event
 
 
 async def _lead(db, conv: dict, item: dict) -> None:
