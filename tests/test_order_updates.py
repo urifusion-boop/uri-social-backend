@@ -192,7 +192,8 @@ def test_what_a_return_refuses(env):
         assert ask(env, order, quantity=qty).status_code == 422
     rid = ask(env, order).json()["my_returns"][0]["id"]
     assert ask(env, order).status_code == 409
-    env.post(f"/orders/returns/{rid}/reject", json={})
+    assert env.post(f"/orders/returns/{rid}/reject", json={}).status_code == 422, "saying no needs a reason"
+    env.post(f"/orders/returns/{rid}/reject", json={"note": "Worn"})
     assert ask(env, order).status_code == 409, "after a no, the chat is the place to ask"
 
 
