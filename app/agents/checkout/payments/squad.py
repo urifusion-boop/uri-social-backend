@@ -176,10 +176,11 @@ class Squad:
             raise PaymentError("create-sub-users: no account_id")
         return payee
 
-    async def pretend(self, account_number: str, amount: int) -> None:
-        """Test mode's stand-in for a bank app. Squad takes this amount in naira."""
+    async def pretend(self, account_number: str, amount: int, page: bool = False) -> None:
+        """Test mode's stand-in for a bank app. Squad takes this amount in naira. A number from Squad's own page is
+        not one of our one-time accounts, so it goes without "dva" (staging 24 Dec 2026: with it, "Virtual account not found")."""
         await self._post("/virtual-account/simulate/payment",
-                         {"virtual_account_number": account_number, "amount": f"{amount / 100:.2f}".removesuffix(".00"), "dva": True})
+                         {"virtual_account_number": account_number, "amount": f"{amount / 100:.2f}".removesuffix(".00"), **({} if page else {"dva": True})})
 
 
 def kept(got: dict, amount: int) -> Optional[int]:
