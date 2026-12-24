@@ -238,7 +238,7 @@ async def view(db, order: dict, key: str = "") -> dict:
     editable = order["status"] in EDITABLE
     sums = ("subtotal", "discount_total", "fees_total", "tax_total", "total")
     fresh = _totals(order, lines, order["fees_total"]) if editable and not any(line["unit_amount"] is None for line in lines) else order
-    money, code = {k: fresh[k] for k in sums}, fresh.get("code")
+    money, code = {**{k: fresh[k] for k in sums}, "payment_fee": fresh.get("payment_fee", 0)}, fresh.get("code")
     mine, customer, place = knows_customer(order, key), order["customer"], order["delivery"]
     show = (lambda v: v) if mine else _hide
     has_details = bool(order.get("details_at"))
@@ -287,7 +287,7 @@ def _totals(order: dict, lines: list[dict], fees: int, code: Any = "same") -> di
     items = sum(line["line_total"] for line in lines)
     by_shop = min(items, max(0, order["discount_total"] - (had or {}).get("amount", 0)))
     off = codes.worth(code, items - by_shop)
-    money = orders.compute_totals(lines, fees, by_shop + off, order["tax_total"])
+    money = orders.compute_totals(lines, fees, by_shop + off, order["tax_total"], order.get("fee_rule"))
     return {**money, "due_amount": max(0, money["total"] - order["paid_amount"]),
             **({"code": {**code, "amount": off} if code else None} if had or code else {})}
 
@@ -494,9 +494,14 @@ async def choose_on_delivery(db, token: str) -> dict:
         raise CheckoutError("There is nothing to pay on this order.", 409, "nothing_due")
     if await _awaiting_shop(db, order) or not await _on_delivery(db, order):
         raise CheckoutError("This order can't be paid on delivery. Choose another way to pay.", 409, "no_on_delivery")
+    # Cash or a transfer at the door doesn't go through Squad, so Squad's part of the payment fee comes off.
+    rule = {**order["fee_rule"], "squad_bp": 0} if order.get("fee_rule") else None
+    money = orders.compute_totals(order["lines"], order["fees_total"], order["discount_total"], order["tax_total"], rule)
     won = await db[ORDERS].find_one_and_update(
-        {"_id": order["_id"], "status": {"$in": list(OPEN)}, "paid_amount": 0, "pay_on_delivery": {"$ne": True}},
-        {"$set": {"pay_on_delivery": True, "payment_due_at": None, "updated_at": utcnow()}}, return_document=ReturnDocument.AFTER)
+        {"_id": order["_id"], "status": {"$in": list(OPEN)}, "paid_amount": 0, "pay_on_delivery": {"$ne": True},
+         "updated_at": order["updated_at"]},
+        {"$set": {"pay_on_delivery": True, "payment_due_at": None, "fee_rule": rule, "payment_fee": money["payment_fee"],
+                  "total": money["total"], "due_amount": money["total"], "updated_at": utcnow()}}, return_document=ReturnDocument.AFTER)
     if not won:
         raise CheckoutError("Your order just changed. Here is the latest.", 409, "changed")
     try:
@@ -504,7 +509,8 @@ async def choose_on_delivery(db, token: str) -> dict:
             if line.get("reservation_id"):
                 await reservations.commit(db, won["business_id"], line["reservation_id"], ACTOR, won["_id"], paid=False)
     except CatalogError:
-        await db[ORDERS].update_one({"_id": won["_id"]}, {"$set": {"pay_on_delivery": False, "payment_due_at": order.get("payment_due_at")}})
+        await db[ORDERS].update_one({"_id": won["_id"]}, {"$set": {"pay_on_delivery": False, "payment_due_at": order.get("payment_due_at"),
+                                                                 **{k: order.get(k) for k in ("fee_rule", "payment_fee", "total", "due_amount")}}})
         raise CheckoutError("Something in your order just sold out, so it can't be kept for you. Ask in the chat.", 409, "sold_out")
     await orders._log(db, won, "pay_on_delivery", ACTOR, {"amount": won["due_amount"]})
     when = "collect it" if progress.way(won) == "pickup" else "deliver it"

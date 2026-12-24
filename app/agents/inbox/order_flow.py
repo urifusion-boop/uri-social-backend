@@ -52,6 +52,8 @@ def _text(order: dict) -> str:
     lines = "; ".join(f"{x['quantity']} x {x['snapshot']['name']}" + (f" ({x['snapshot']['variant']})" if x["snapshot"].get("variant") else "")
                       + f" at {ai_tools.money(x['unit_amount'] / 100, order['currency'])}" for x in order["lines"])
     fee = f", delivery {ai_tools.money(order['fees_total'] / 100, order['currency'])}" if order["fees_total"] else ""
+    if order.get("payment_fee"):
+        fee += f", payment fee {ai_tools.money(order['payment_fee'] / 100, order['currency'])}"
     return f"{lines}{fee}. Total {ai_tools.money(order['total'] / 100, order['currency'])}."
 
 

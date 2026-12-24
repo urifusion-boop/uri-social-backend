@@ -68,15 +68,21 @@ async def timeline(db, business_id: str, order_id: str) -> list[dict]:
 
 # ── totals ───────────────────────────────────────────────────────────────────
 
-def compute_totals(lines: list[dict], fees: int = 0, discount: int = 0, tax: int = 0) -> dict:
+def compute_totals(lines: list[dict], fees: int = 0, discount: int = 0, tax: int = 0, fee_rule: Optional[dict] = None) -> dict:
+    """fee_rule: the order's own payment fee rule (see checkout.payments.fee). With one, the customer pays the payment
+    fees on top, so the shop gets the price it set."""
+    from app.agents.checkout.payments.fee import payment_fee
     subtotal = sum(line["line_total"] for line in lines)
     discount = min(discount, subtotal)
-    return {"subtotal": subtotal, "discount_total": discount, "fees_total": fees, "tax_total": tax,
-            "total": subtotal - discount + fees + tax}
+    base = subtotal - discount + fees + tax
+    extra = payment_fee(subtotal - discount, base, fee_rule)
+    return {"subtotal": subtotal, "discount_total": discount, "fees_total": fees, "tax_total": tax, "payment_fee": extra,
+            "total": base + extra}
 
 
 def _money(order: dict) -> dict:
-    return compute_totals(order["lines"], order.get("fees_total", 0), order.get("discount_total", 0), order.get("tax_total", 0))
+    return compute_totals(order["lines"], order.get("fees_total", 0), order.get("discount_total", 0), order.get("tax_total", 0),
+                          order.get("fee_rule"))
 
 
 async def _snapshot_line(db, business_id: str, raw: dict, now: datetime) -> dict:
@@ -159,6 +165,7 @@ async def create_order(db, business_id: str, body: dict, actor: str, idempotency
            "status": DRAFT, "payment_status": UNPAID, "fulfilment_status": NOT_STARTED, "paid_amount": 0,
            "refunded_amount": 0, "assignee": "", "tags": [], "internal_notes": str(body.get("internal_notes") or "")[:2000],
            "created_by": actor, "created_at": now, "updated_at": now}
+    doc["fee_rule"] = await _fee_rule(db, business_id, doc["currency"], body)
     doc.update(_money(doc))
     doc["due_amount"] = doc["total"]
     if key:
@@ -169,6 +176,16 @@ async def create_order(db, business_id: str, body: dict, actor: str, idempotency
         return {**(await db[ORDERS].find_one({"business_id": business_id, "idempotency_key": key})), "idempotent_replay": True}
     await _log(db, doc, "created", actor, {"source": source, "source_ref": doc["source_ref"]}, f"created:{doc['_id']}")
     return doc
+
+
+async def _fee_rule(db, business_id: str, currency: str, body: dict) -> Optional[dict]:
+    """The shop's choice of who pays the payment fees, kept on the order. Only naira sales carry Uri's and Squad's fees."""
+    if currency != "NGN" or body.get("test"):
+        return None
+    from app.agents.checkout import switches
+    from app.agents.checkout.fees import since
+    from app.agents.checkout.payments.fee import rule
+    return rule((await switches.read(db, business_id))["fees_on_customer"], since() is not None)
 
 
 async def update_draft(db, business_id: str, order_id: str, body: dict, actor: str) -> dict:
@@ -212,7 +229,7 @@ async def set_quote_price(db, business_id: str, order_id: str, line_id: str, uni
         raise OrderError("That line isn't on this order.", 404)
     line.update(unit_amount=to_minor(unit_amount), needs_quote=False)
     line["line_total"] = line["unit_amount"] * line["quantity"]
-    totals = compute_totals(lines, order["fees_total"], order["discount_total"], order["tax_total"])
+    totals = compute_totals(lines, order["fees_total"], order["discount_total"], order["tax_total"], order.get("fee_rule"))
     await db[ORDERS].update_one({"_id": order_id}, {"$set": {"lines": lines, **totals, "due_amount": totals["total"] - order["paid_amount"],
                                                              "updated_at": utcnow()}})
     await _log(db, order, "quote_priced", actor, {"line_id": line_id, "unit_amount": line["unit_amount"]})
@@ -533,7 +550,7 @@ async def add_adjustment(db, business_id: str, order_id: str, kind: str, amount:
         raise OrderError(f"This order is {order['status']}.", 409)
     discount = order["discount_total"] + (amount if kind == "discount" else 0)
     fees = order["fees_total"] + (amount if kind == "fee" else 0)
-    totals = compute_totals(order["lines"], fees, discount, order["tax_total"])
+    totals = compute_totals(order["lines"], fees, discount, order["tax_total"], order.get("fee_rule"))
     if totals["total"] < order["paid_amount"]:
         raise OrderError("That would bring the total below what has already been paid. Refund the difference instead.", 409,
                          "below_paid")
