@@ -431,8 +431,8 @@ async def _updates(db, order: dict, customer: dict) -> Optional[dict]:
 def _tracking(order: dict, mine: bool) -> Optional[dict]:
     """The rider the shop booked: where to follow it, and the code to give the rider. The code only for the customer's own browser."""
     d = order.get("delivery") or {}
-    if order["status"] not in OPEN or not d.get("tracking_url"):
-        return None
+    if order["status"] not in OPEN or not d.get("tracking_url") or progress.stage(order) == FULFILLED:
+        return None                         # delivered: no rider to follow any more
     return {"tracking_url": d["tracking_url"], "code": str(d.get("pin") or "") if mine else "", "has_code": bool(d.get("pin"))}
 
 
