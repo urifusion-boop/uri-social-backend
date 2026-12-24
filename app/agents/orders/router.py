@@ -19,7 +19,7 @@ import os
 from fastapi import Request
 
 
-from . import notify, permissions, progress, returns, service
+from . import cases, notify, permissions, progress, returns, service
 from .indexes import ensure_indexes
 from .models import OPEN, REFUNDS, OrderError, positive_int
 
@@ -125,6 +125,17 @@ async def list_orders(q: str = "", status: str = "", payment_status: str = "", f
     return {"orders": [_clean({k: v for k, v in o.items() if k != "lines"} | {
                 "line_count": len(o["lines"]), "way": progress.way(o), "return_asked": o["_id"] in asked}) for o in out["orders"]],
             "total": out["total"]}
+
+
+@router.get("/cases")
+async def list_cases(state: str = "", type: str = "", q: str = "", ctx: Ctx = Depends(_ctx),
+                     db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """Compliance: cancels, returns, refunds, "not received" and failed deliveries, most pressing first."""
+    if state and state not in cases.STATES:
+        raise HTTPException(status_code=422, detail="Unknown state.")
+    if type and type not in cases.TYPES:
+        raise HTTPException(status_code=422, detail="Unknown case type.")
+    return _clean(await cases.list_cases(db, ctx["business_id"], state, type, q))
 
 
 @router.get("/waiting")
