@@ -74,6 +74,7 @@ async def offered(db, order: dict) -> Optional[dict]:
     last = tries[0]["online"]["state"] if tries else ""
     return {"test": on[0].test, "methods": list(METHODS), "last": last if last in (FAILED, RETURNED) else "",
             "waiting": any(p["online"]["state"] == "open" for p in tries),
+            "test_page": bool(on[0].test and not live and any(_page_open(p, order, now) for p in tries)),
             "account": {**live["online"]["account"], "amount": live["amount"], "expires_at": iso(live["online"]["expires_at"])} if live else None}
 
 
@@ -227,18 +228,35 @@ async def sweep(db) -> int:
     return paid
 
 
-async def pretend(db, order: dict) -> None:
-    """Testers have no bank app for test money: pay the open account number for them. Test mode only."""
+async def pretend(db, order: dict, account_number: str = "") -> None:
+    """Testers have no bank app for test money: pay the open account number for them. Test mode only.
+    Our own account number first; else the one Squad's own page showed (pasted by the tester), since that page gives
+    out its numbers in the browser only (staging 24 Dec 2026: Squad had no one-time numbers for us yet)."""
     on = await accounts.ready(db, order["business_id"])
     now = utcnow()
-    pay = next((p for p in await _attempts(db, order["_id"]) if p["online"].get("account") and _live(p, order, now)), None)
-    if not on or not on[0].test or not pay:
-        raise PayError("There is no test transfer to pay.", 409, "nothing_due")
+    tries = await _attempts(db, order["_id"]) if on and on[0].test else []
+    own = next((p for p in tries if p["online"].get("account") and _live(p, order, now)), None)
+    page = next((p for p in tries if _page_open(p, order, now)), None)
+    number = re.sub(r"\D", "", account_number or "")
+    if not own and not (page and len(number) == 10):
+        raise PayError("Paste the 10-digit account number Squad's page showed you." if page else "There is no test transfer to pay.",
+                       400 if page else 409, "account_number" if page else "nothing_due")
     try:
-        await on[0].pretend(pay["online"]["account"]["account_number"], pay["amount"])
+        if own:
+            await on[0].pretend(own["online"]["account"]["account_number"], own["amount"])
+        else:
+            await on[0].pretend(number, page["amount"], page=True)
     except PaymentError as e:
         print(f"[Checkout] test transfer failed: {e}", flush=True)
-        raise PayError("Squad's test bank didn't answer. Try again.", 502, "provider")
+        raise PayError("Squad's test bank didn't take that number. Check it matches Squad's page and that the page hasn't run out." if not own
+                       else "Squad's test bank didn't answer. Try again.", 502, "provider")
+
+
+def _page_open(pay: dict, order: dict, now: datetime) -> bool:
+    """A Squad page still waiting for money, set aside for a fresh one or not: the tester may be paying on either."""
+    o = pay["online"]
+    return o["state"] == "open" and bool(o.get("url")) and not o.get("account") and pay["amount"] == order["due_amount"] \
+        and not expired(o.get("expires_at"), now)
 
 
 # ── in the chat ──────────────────────────────────────────────────────────────
