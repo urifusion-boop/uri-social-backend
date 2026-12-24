@@ -153,7 +153,7 @@ Categories:
         return any(trigger in lower for trigger in ImageEditingService.UNDO_TRIGGERS)
 
     @staticmethod
-    def build_text_edit_prompt(user_feedback: str) -> str:
+    def build_text_edit_prompt(user_feedback: str, changes_block: str = "") -> str:
         """
         Build prompt for text-only edits
         PRD Section 4.2: Text Edit Prompt Template
@@ -199,7 +199,7 @@ EXCEPTION — THE BRAND LOGO/BADGE IS NOT TEXT TO REPLACE:
 NEW TEXT CONTENT (everything the image should say — replace all existing
 text with exactly this, adding nothing and keeping nothing else):
 
-{user_feedback}
+{user_feedback}{changes_block}
 
 FORMATTING RULES:
 - Maintain the EXACT same font families, weights, and styles as the original
@@ -623,8 +623,19 @@ RULES FOR THIS EDIT:
                     })
 
             # Step 5: Build the edit prompt based on category
+            text_changes: list = []
             if edit_category == 'text_edit':
-                edit_prompt = ImageEditingService.build_text_edit_prompt(feedback)
+                # Name the exact changes: told only the full new text, the edit model redrew a one-letter website
+                # fix with the old spelling (prod, 24 Dec 2026).
+                _now_url = slides[slide_index].get("image_url") if slide_index is not None else draft.get("image_url")
+                try:
+                    from . import image_text
+                    if _now_url:
+                        text_changes = image_text.changes(await image_text.read(_now_url), feedback)
+                except Exception as _read_e:
+                    print(f"[EDIT] Couldn't read the picture's text before the edit: {_read_e}", flush=True)
+                edit_prompt = ImageEditingService.build_text_edit_prompt(
+                    feedback, image_text.changes_block(text_changes) if text_changes else "")
             elif edit_category == 'style_edit':
                 edit_prompt = ImageEditingService.build_style_edit_prompt(feedback)
             elif edit_category == 'content_edit':
@@ -790,58 +801,79 @@ RULES FOR THIS EDIT:
             # then paste the real logo back at the very same spot and size. Only when that
             # isn't available (older posts) or fails do we fall back to clearing the logo's
             # region on the composite image and re-placing it afterwards.
-            edit_result = None
-            saved_background = (
-                slides[slide_index].get("background_image_url") if slide_index is not None
-                else draft.get("background_image_url")
-            )
-            saved_box = current_logo_placement or {}
-            if logo_url and saved_background and all(
-                isinstance(saved_box.get(k), (int, float)) for k in ("x", "y", "width", "height")
-            ):
-                try:
-                    bg_bytes = await ImageEditingService._download_image(saved_background)
-                    if bg_bytes:
-                        clean = await ImageEditingService._call_edit_api(
-                            image_bytes=bg_bytes,
-                            prompt=edit_prompt,
-                            size=size,
-                            exact_dimensions=(original_width, original_height),
-                            logo_url=None,
-                        )
-                        if clean and clean.get("image_url"):
-                            from .image_content_service import ImageContentService
-                            from app.utils.s3_upload import upload_base64
-                            relogo_b64 = await ImageContentService.composite_logo_at_position(
-                                clean["image_url"], logo_url,
-                                int(saved_box["x"]), int(saved_box["y"]),
-                                int(saved_box["width"]), int(saved_box["height"]),
-                            )
-                            final_url = await upload_base64(
-                                f"data:image/webp;base64,{relogo_b64}", folder="uri-social/content-drafts"
-                            )
-                            edit_result = {
-                                "image_url": final_url,
-                                "background_image_url": clean["image_url"],
-                                "logo_placement": {**saved_box},
-                            }
-                            print("[EDIT] Edited the logo-free background and re-placed the logo at its saved spot")
-                except Exception as _clean_e:
-                    print(f"[EDIT] Logo-free edit path failed, falling back: {_clean_e}")
-                    edit_result = None
-
-            if edit_result is None:
-                edit_result = await ImageEditingService._call_edit_api(
-                    image_bytes=image_bytes,
-                    prompt=edit_prompt,
-                    size=size,
-                    exact_dimensions=(original_width, original_height),
-                    logo_url=logo_url,
-                    logo_position=logo_position,
-                    logo_size=logo_size,
-                    logo_box=current_logo_placement,
-                    platform=draft.get("platform"),
+            async def _produce(_prompt: str):
+                edit_result = None
+                saved_background = (
+                    slides[slide_index].get("background_image_url") if slide_index is not None
+                    else draft.get("background_image_url")
                 )
+                saved_box = current_logo_placement or {}
+                if logo_url and saved_background and all(
+                    isinstance(saved_box.get(k), (int, float)) for k in ("x", "y", "width", "height")
+                ):
+                    try:
+                        bg_bytes = await ImageEditingService._download_image(saved_background)
+                        if bg_bytes:
+                            clean = await ImageEditingService._call_edit_api(
+                                image_bytes=bg_bytes,
+                                prompt=_prompt,
+                                size=size,
+                                exact_dimensions=(original_width, original_height),
+                                logo_url=None,
+                            )
+                            if clean and clean.get("image_url"):
+                                from .image_content_service import ImageContentService
+                                from app.utils.s3_upload import upload_base64
+                                relogo_b64 = await ImageContentService.composite_logo_at_position(
+                                    clean["image_url"], logo_url,
+                                    int(saved_box["x"]), int(saved_box["y"]),
+                                    int(saved_box["width"]), int(saved_box["height"]),
+                                )
+                                final_url = await upload_base64(
+                                    f"data:image/webp;base64,{relogo_b64}", folder="uri-social/content-drafts"
+                                )
+                                edit_result = {
+                                    "image_url": final_url,
+                                    "background_image_url": clean["image_url"],
+                                    "logo_placement": {**saved_box},
+                                }
+                                print("[EDIT] Edited the logo-free background and re-placed the logo at its saved spot")
+                    except Exception as _clean_e:
+                        print(f"[EDIT] Logo-free edit path failed, falling back: {_clean_e}")
+                        edit_result = None
+
+                if edit_result is None:
+                    edit_result = await ImageEditingService._call_edit_api(
+                        image_bytes=image_bytes,
+                        prompt=_prompt,
+                        size=size,
+                        exact_dimensions=(original_width, original_height),
+                        logo_url=logo_url,
+                        logo_position=logo_position,
+                        logo_size=logo_size,
+                        logo_box=current_logo_placement,
+                        platform=draft.get("platform"),
+                    )
+
+                return edit_result
+
+            edit_result = await _produce(edit_prompt)
+            if edit_result and text_changes:
+                # Check the new picture really shows the changes; if not, one more try with the misses named.
+                try:
+                    from . import image_text
+                    still = image_text.missed(await image_text.read(edit_result["image_url"]), text_changes)
+                    if still:
+                        print(f"[EDIT] Text edit missed {still}; trying once more", flush=True)
+                        again = await _produce(ImageEditingService.build_text_edit_prompt(
+                            feedback, image_text.changes_block(text_changes, still)))
+                        if again:
+                            left = image_text.missed(await image_text.read(again["image_url"]), text_changes)
+                            print(f"[EDIT] Second try missed {left}", flush=True)
+                            if len(left) <= len(still):
+                                edit_result = again
+                except Exception as _check_e:
+                    print(f"[EDIT] Couldn't check the text edit: {_check_e}", flush=True)
 
             if not edit_result:
                 return UriResponse.error_response("Image edit API call failed")
