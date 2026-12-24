@@ -119,3 +119,21 @@ def _onebox_off_for_other_inbox_tests(request, monkeypatch):
     if name.startswith("tests.test_inbox") and name != "tests.test_inbox_onebox":
         from app.agents.inbox import onebox
         monkeypatch.setattr(onebox, "ENFORCE", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_payment_fee_unless_asked(request, monkeypatch):
+    """Shops add the payment fees to the customer's price by default. Tests about payments, refunds and stock check
+    their sums against the item prices, so they run as a shop that pays the fees itself; tests marked `payment_fee`
+    get the real default."""
+    if request.node.get_closest_marker("payment_fee"):
+        return
+    from app.agents.orders import service
+
+    async def none(*_args, **_kwargs):
+        return None
+    monkeypatch.setattr(service, "_fee_rule", none)
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "payment_fee: run with the shop's real payment fee setting")
