@@ -46,7 +46,7 @@ def _fail(e: OrderError):
 
 def _public(order: dict) -> dict:
     keep = ("order_number", "status", "payment_status", "fulfilment_status", "currency", "subtotal", "discount_total",
-            "fees_total", "tax_total", "total", "paid_amount", "due_amount", "created_at", "confirmed_at", "payment_due_at")
+            "fees_total", "tax_total", "payment_fee", "total", "paid_amount", "due_amount", "created_at", "confirmed_at", "payment_due_at")
     lines = [{"name": x["snapshot"]["name"], "variant": x["snapshot"].get("variant", ""), "quantity": x["quantity"],
               "unit_amount": x["unit_amount"], "line_total": x["line_total"], "fulfilment_status": x["fulfilment_status"]}
              for x in order["lines"]]

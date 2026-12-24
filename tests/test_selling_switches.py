@@ -173,3 +173,20 @@ def test_paying_when_collecting_a_pickup(env):
     place(env, url)
     assert env.get(url).json()["pay"]["on_delivery"] == "pickup"
     assert env.post(f"{url}/pay-on-delivery").json()["pay"]["state"] == "on_delivery"
+
+
+@pytest.mark.payment_fee
+def test_paying_on_delivery_takes_squads_part_of_the_fee_off(env):
+    switch(env, on_delivery=True)
+    got = env.get("/checkout-settings/selling").json()
+    assert got["fees_on_customer"] is True, "customers pay the fees unless the shop says otherwise"
+    _, order, url = placed(env)
+    before = get(env, order["id"])
+    assert before["payment_fee"] > 0 and before["total"] == before["subtotal"] + before["fees_total"] + before["payment_fee"]
+    env.post(f"{url}/pay-on-delivery")
+    after = get(env, order["id"])
+    items = before["subtotal"] - before["discount_total"]
+    assert after["payment_fee"] == min(items * 2 // 100, 200_000) // 100 * 100 + (100 if min(items * 2 // 100, 200_000) % 100 else 0), \
+        "only Uri's part is left: cash at the door doesn't go through Squad"
+    assert after["total"] == after["due_amount"] == before["total"] - before["payment_fee"] + after["payment_fee"]
+    assert switch(env, fees_on_customer=False)["fees_on_customer"] is False

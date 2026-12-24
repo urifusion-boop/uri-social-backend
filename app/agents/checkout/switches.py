@@ -15,7 +15,9 @@ PAUSED, CHANNEL_OFF = "paused", "channel_off"
 async def read(db, business_id: str) -> dict:
     row = await db[SETTINGS].find_one({"_id": business_id}) or {}
     return {"buttons": row.get("buttons", True), "paused": bool(row.get("paused")), "bag_reminder": bool(row.get("bag_reminder")),
-            "channels_off": [c for c in row.get("channels_off") or [] if c in CHANNELS], "on_delivery": bool(row.get("on_delivery"))}
+            "channels_off": [c for c in row.get("channels_off") or [] if c in CHANNELS], "on_delivery": bool(row.get("on_delivery")),
+            # Who pays Squad's and Uri's fees. Customers, unless the shop chose to take them from its own price.
+            "fees_on_customer": row.get("fees_on_customer", True)}
 
 
 def stopped(switches: dict, channel: str) -> str:
@@ -32,7 +34,7 @@ async def stopped_for(db, business_id: str, channel: str) -> str:
 async def save(db, business_id: str, body: Any, actor: str) -> None:
     """Only the switches sent change; one left out keeps what it had."""
     body, change = body if isinstance(body, dict) else {}, {}
-    for key in ("buttons", "paused", "on_delivery", "bag_reminder"):
+    for key in ("buttons", "paused", "on_delivery", "bag_reminder", "fees_on_customer"):
         if key in body:
             if not isinstance(body[key], bool):
                 raise OrderError(f"{key} must be true or false.", 422, "bad_switch")
