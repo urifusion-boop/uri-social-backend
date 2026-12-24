@@ -74,14 +74,19 @@ async def _move(db, ret: dict, frm: str, to: str, actor: str, extra: dict) -> di
     if not won:
         raise OrderError(f"This return is {ret['status']}.", 409)
     order = await service.get_order(db, ret["business_id"], ret["order_id"])
+    decided = to in ("approved", "rejected")
     await service._log(db, order, "return_status_changed", actor, {
-        "status": to, "return_id": ret["_id"], "item": item_name(order, won), "note": won.get("decision_note", "") if to in ("approved", "rejected") else ""})
+        "status": to, "return_id": ret["_id"], "item": item_name(order, won), "note": won.get("decision_note", "") if decided else "",
+        **({"evidence": won.get("decision_evidence", []), "share": won.get("decision_shared", False)} if decided else {})})
     return won
 
 
-async def decide(db, business_id: str, return_id: str, approve: bool, note: str, actor: str) -> dict:
-    ret = await get_return(db, business_id, return_id)
-    return await _move(db, ret, "requested", "approved" if approve else "rejected", actor, {"decision_note": " ".join((note or "").split())[:300]})
+async def decide(db, business_id: str, return_id: str, approve: bool, note: str, actor: str, evidence: list | None = None,
+                 share: bool = False) -> dict:
+    """`evidence`: photo URLs backing the answer; `share`: they go to the customer with the message."""
+    ret, evidence = await get_return(db, business_id, return_id), list(evidence or [])
+    return await _move(db, ret, "requested", "approved" if approve else "rejected", actor, {
+        "decision_note": " ".join((note or "").split())[:300], "decision_evidence": evidence, "decision_shared": bool(share and evidence)})
 
 
 async def receive(db, business_id: str, return_id: str, actor: str) -> dict:

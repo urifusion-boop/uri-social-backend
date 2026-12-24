@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Response
+from fastapi import APIRouter, Body, Depends, File, Header, HTTPException, Query, Response, UploadFile
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.agents.catalog.models import iso
@@ -19,7 +19,7 @@ import os
 from fastapi import Request
 
 
-from . import cases, notify, permissions, progress, returns, service
+from . import cases, evidence, notify, permissions, progress, returns, service
 from .indexes import ensure_indexes
 from .models import OPEN, REFUNDS, OrderError, positive_int
 
@@ -38,6 +38,14 @@ def _clean(value: Any) -> Any:
     if isinstance(value, list):
         return [_clean(v) for v in value]
     return iso(value) if hasattr(value, "isoformat") else value
+
+
+def _reason(body: dict, what: str) -> str:
+    """Saying no to a customer always comes with a reason they can read."""
+    note = " ".join(str(body.get("note") or "").split())
+    if not note:
+        raise HTTPException(status_code=422, detail=f"Add a reason for {what}. The customer sees it.")
+    return note
 
 
 def _fail(e: OrderError):
@@ -313,7 +321,9 @@ async def keep_order(order_id: str, body: dict = Body(default={}), ctx: Ctx = De
     """Answers "please cancel" with no. Saying yes is /cancel."""
     _manager(ctx)
     try:
-        return _clean(await service.keep(db, ctx["business_id"], order_id, str(body.get("note") or ""), ctx["user_id"]))
+        note = _reason(body, "keeping the order")
+        shots = await evidence.urls(db, ctx["business_id"], order_id, body.get("evidence"))
+        return _clean(await service.keep(db, ctx["business_id"], order_id, note, ctx["user_id"], shots, bool(body.get("share"))))
     except OrderError as e:
         _fail(e)
 
@@ -357,7 +367,10 @@ async def return_action(return_id: str, action: str, body: dict = Body(default={
     biz, actor = ctx["business_id"], ctx["user_id"]
     try:
         if action in ("approve", "reject"):
-            return _clean(await returns.decide(db, biz, return_id, action == "approve", str(body.get("note") or ""), actor))
+            note = _reason(body, "turning down the return") if action == "reject" else str(body.get("note") or "")
+            ret = await returns.get_return(db, biz, return_id)
+            shots = await evidence.urls(db, biz, ret["order_id"], body.get("evidence"))
+            return _clean(await returns.decide(db, biz, return_id, action == "approve", note, actor, shots, bool(body.get("share"))))
         if action == "receive":
             return _clean(await returns.receive(db, biz, return_id, actor))
         if action == "resolve":
@@ -377,6 +390,53 @@ async def complete_refund(order_id: str, refund_id: str, body: dict = Body(defau
                                                     "manual:" + str(body.get("reference") or ""), ctx["user_id"]))
     except OrderError as e:
         _fail(e)
+
+
+@router.post("/{order_id}/evidence", status_code=201)
+async def add_evidence(order_id: str, file: UploadFile = File(...), ctx: Ctx = Depends(_ctx),
+                       db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """A photo backing a decision (dispatch photo, rider's proof, chat screenshot). Returns {id, url}."""
+    _manager(ctx)
+    try:
+        return await evidence.add(db, ctx["business_id"], order_id, await file.read(evidence.EVIDENCE_BYTES + 1), ctx["user_id"])
+    except OrderError as e:
+        _fail(e)
+
+
+# What the customer would be sent for each decision, before the shop sends it.
+_PREVIEW = {"keep": ("cancel_declined", {}), "cancel": ("cancelled", {"requested_by": "customer"}),
+            "reject_return": ("return_status_changed", {"status": "rejected"}),
+            "approve_return": ("return_status_changed", {"status": "approved"}),
+            "receive_return": ("return_status_changed", {"status": "received"}),
+            "resolve_return": ("return_status_changed", {"status": "resolved"}),
+            "refund_sent": ("refund_status_changed", {"status": "completed"}),
+            "ask_again": ("receipt_asked", {})}
+
+
+@router.post("/{order_id}/message-preview")
+async def message_preview(order_id: str, body: dict = Body(default={}), ctx: Ctx = Depends(_ctx),
+                          db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """{action, note, return_id, refund_id} → the exact text the customer would get, or "" when they get nothing."""
+    action = str(body.get("action") or "")
+    if action not in _PREVIEW:
+        return {"text": "", "to": ""}
+    try:
+        order = await service.get_order(db, ctx["business_id"], order_id)
+        kind, payload = _PREVIEW[action]
+        payload = {**payload, "note": " ".join(str(body.get("note") or "").split())[:300]}
+        if body.get("return_id"):
+            ret = await returns.get_return(db, ctx["business_id"], str(body["return_id"]))
+            payload |= {"item": returns.item_name(order, ret), "return_id": ret["_id"]}
+        if action == "refund_sent" and body.get("refund_id"):
+            ref = await db[REFUNDS].find_one({"_id": str(body["refund_id"]), "order_id": order_id})
+            payload |= {"amount": (ref or {}).get("amount", 0), "refund_id": str(body["refund_id"])}
+        if action == "cancel":
+            payload |= {"reason": payload["note"]}
+        _, text = notify.message_for(kind, order, payload, ctx["user_id"])
+    except OrderError as e:
+        _fail(e)
+    c = order.get("customer") or {}
+    return {"text": text, "to": c.get("name") or c.get("phone", "")}
 
 
 @router.get("/{order_id}/notifications")
@@ -407,7 +467,9 @@ async def decide_refund(order_id: str, refund_id: str, decision: str, body: dict
     if not await permissions.can_refund(db, ctx["business_id"], ctx["role"], order_id, asked["amount"], leave_out=refund_id):
         raise HTTPException(status_code=403, detail="This refund is above what you can approve. The owner can.")
     try:
+        note = _reason(body, "declining the refund") if decision == "decline" else str(body.get("note") or "")
+        shots = await evidence.urls(db, ctx["business_id"], order_id, body.get("evidence"))
         return _clean(await service.decide_refund(db, ctx["business_id"], order_id, refund_id, decision == "approve",
-                                                  str(body.get("note") or ""), ctx["user_id"]))
+                                                  note, ctx["user_id"], shots))
     except OrderError as e:
         _fail(e)

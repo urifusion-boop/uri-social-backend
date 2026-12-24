@@ -299,7 +299,7 @@ def test_a_paid_order_asks_the_shop_which_can_say_no_or_yes(env):
     assert got["cancel_request"]["status"] == "declined" and "cut to size" in got["cancel_request"]["note"]
     said = env.get(f"/orders/{order['id']}/notifications").json()["notifications"][-1]["text"]
     assert "still going ahead" in said and "cut to size" in said
-    assert env.post(f"/orders/{order['id']}/keep", json={}).status_code == 409
+    assert env.post(f"/orders/{order['id']}/keep", json={"note": "Again"}).status_code == 409
     cancel(env, url)
     env.post(f"/orders/{order['id']}/cancel", json={"reason": "ok"})
     got = page(env, order)
@@ -315,7 +315,8 @@ def test_answering_the_cancel_request_takes_the_chat_note_off(env):
         number = get(env, order["id"])["order_number"]
         assert conv["needs_human"] and conv["handoff_reason"].startswith(f"{number}: the customer wants to cancel")
         if answer == "keep":
-            assert env.post(f"/orders/{order['id']}/keep", json={}).status_code == 200
+            assert env.post(f"/orders/{order['id']}/keep", json={}).status_code == 422, "a reason is needed"
+            assert env.post(f"/orders/{order['id']}/keep", json={"note": "On its way"}).status_code == 200
         else:
             assert env.post(f"/orders/{order['id']}/cancel", json={"reason": "ok"}).status_code == 200
         conv = run(env.db[CONVERSATIONS].find_one({"_id": ObjectId(order["source_ref"])}))

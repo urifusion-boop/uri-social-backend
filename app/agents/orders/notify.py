@@ -151,6 +151,13 @@ async def _channel(db, order: dict) -> tuple[Optional[dict], Optional[dict]]:
     return conv, conv and {"platform": conv.get("platform"), "conversation_id": ref}
 
 
+def shared_photos(payload: dict) -> list[dict]:
+    """The shop's evidence, when it chose to send it with its answer."""
+    if not payload.get("share"):
+        return []
+    return [{"item_id": "", "name": "Photo", "url": u, "caption": ""} for u in payload.get("evidence") or [] if isinstance(u, str)][:6]
+
+
 async def maybe(db, order_id: str, kind: str, actor: str, payload: dict, transport=None) -> Optional[dict]:
     order = await db[ORDERS].find_one({"_id": order_id})
     if not order:
@@ -192,7 +199,7 @@ async def maybe(db, order_id: str, kind: str, actor: str, payload: dict, transpo
             extras = {"replies": replies(order)}
         record = await send_reply(db, order["business_id"], channel["conversation_id"], text, idempotency_key=f"order:{note['dedupe']}"[:120],
                                   actor_id=AGENT_ACTOR, transport=transport or meta_transport, account=await account_for(db, conv) or {},
-                                  order_update=True, extras=extras)
+                                  order_update=True, extras=extras, pictures=shared_photos(payload))
         return await _finish(db, note, "sent" if record.get("delivery") == "accepted" else f"not_sent:{record.get('failure_reason') or record.get('delivery')}")
     except Exception as e:                      # a message that can't go (closed window, bad token) never breaks the order
         return await _finish(db, note, f"not_sent:{str(e)[:120]}")
