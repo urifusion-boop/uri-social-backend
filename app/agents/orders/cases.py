@@ -30,9 +30,10 @@ def _who(order: dict) -> dict:
 
 def _case(order: dict, kind: str, key: str, state: str, title: str, opened, *, reason: str = "", note: str = "",
           photos: Optional[list] = None, amount: int = 0, ref: str = "", status: str = "", due=None, updated=None,
-          actions: tuple = ()) -> dict:
+          actions: tuple = (), evidence: Optional[list] = None, shared: bool = False) -> dict:
+    """`note`: the shop's answer (or what the customer said, for "not received"); `evidence`: the shop's photos."""
     return {"id": f"{kind}:{key}", "type": kind, "state": state, "title": title, "reason": reason, "note": note,
-            "photos": photos or [], "amount": amount, "currency": order.get("currency", "NGN"), "ref": ref, "status": status,
+            "photos": photos or [], "evidence": evidence or [], "evidence_shared": shared, "amount": amount, "currency": order.get("currency", "NGN"), "ref": ref, "status": status,
             "order_id": order["_id"], "order_number": order.get("order_number", ""), "order_status": order.get("status", ""),
             "order_total": order.get("total", 0), "paid_amount": order.get("paid_amount", 0),
             "opened_at": opened, "updated_at": updated or opened, "due_at": due, "actions": list(actions), **_who(order)}
@@ -55,7 +56,8 @@ def _order_cases(order: dict, refunding: set[str]) -> list[dict]:
                              reason=asked.get("reason", ""), status="asked", actions=("cancel", "keep")))
         else:
             out.append(_case(order, "cancel", order["_id"], CLOSED, "You kept the order", asked.get("at"),
-                             reason=asked.get("reason", ""), note=asked.get("note", ""), status="declined"))
+                             reason=asked.get("reason", ""), note=asked.get("note", ""), status="declined",
+                             evidence=asked.get("evidence"), shared=asked.get("shared", False), updated=asked.get("decided_at")))
     elif order["status"] == CANCELLED and order.get("cancel_requested_by") != "system":
         owed = order.get("refund_due") and order["_id"] not in refunding
         by_customer = order.get("cancel_requested_by") == "customer"
@@ -98,6 +100,7 @@ def _return_case(ret: dict, order: dict) -> dict:
                  reason=" · ".join(x for x in (f"{ret.get('quantity', 1)} × {name}" if name else "", ret.get("reason", ""),
                                                WANTS.get(ret.get("wants", ""), "")) if x),
                  note=ret.get("decision_note", ""), photos=ret.get("photos", []), ref=ret["_id"], status=st,
+                 evidence=ret.get("decision_evidence"), shared=ret.get("decision_shared", False),
                  updated=ret.get("updated_at") or ret.get("created_at"),
                  actions=actions)
 
@@ -110,6 +113,7 @@ def _refund_case(ref: dict, order: dict) -> dict:
     actions = {"asking": ("approve_refund", "decline_refund"), "requested": ("refund_sent",)}.get(st, ())
     return _case(order, "refund", ref["_id"], state, title, ref.get("created_at"), reason=ref.get("reason", ""),
                  note=ref.get("decision_note", ""), amount=ref.get("amount", 0), ref=ref["_id"], status=st,
+                 evidence=ref.get("decision_evidence"),
                  updated=ref.get("completed_at") or ref.get("decided_at") or ref.get("created_at"), actions=actions)
 
 
@@ -138,10 +142,13 @@ async def list_cases(db, business_id: str, state: str = "", kind: str = "", q: s
     cases += [_return_case(r, orders[r["order_id"]]) for r in rets if r["order_id"] in orders]
     cases += [_refund_case(r, orders[r["order_id"]]) for r in refs if r["order_id"] in orders]
     cases = [c for c in cases if c["state"] != CLOSED or (c["updated_at"] and c["updated_at"] >= since)]
-    counts = {s: sum(1 for c in cases if c["state"] == s) for s in STATES}
-    by_type = {t: sum(1 for c in cases if c["type"] == t and c["state"] != CLOSED) for t in TYPES}
-    rows = [c for c in cases if (not state or c["state"] == state) and (not kind or c["type"] == kind) and _matches(c, q)]
+    # Every number matches what a tap on it shows: tab counts follow the type and search, type counts follow the tab and search.
+    found = [c for c in cases if _matches(c, q)]
+    counts = {s: sum(1 for c in found if c["state"] == s and (not kind or c["type"] == kind)) for s in STATES}
+    by_type = {t: sum(1 for c in found if c["type"] == t and (not state or c["state"] == state)) for t in TYPES}
+    waiting = sum(1 for c in cases if c["state"] == NEEDS)
+    rows = [c for c in found if (not state or c["state"] == state) and (not kind or c["type"] == kind)]
     rank = {NEEDS: 0, MOVING: 1, CLOSED: 2}
     rows.sort(key=lambda c: c["updated_at"] or c["opened_at"] or since, reverse=True)
     rows.sort(key=lambda c: rank[c["state"]])
-    return {"cases": rows, "counts": counts, "by_type": by_type}
+    return {"cases": rows, "counts": counts, "by_type": by_type, "needs_action": waiting}

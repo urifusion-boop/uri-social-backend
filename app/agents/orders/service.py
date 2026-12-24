@@ -785,15 +785,19 @@ async def decline_held(db, business_id: str, order_id: str, reason: str, actor: 
     return await cancel(db, business_id, order_id, " ".join((reason or "").split())[:300] or "The shop couldn't take this order", actor)
 
 
-async def keep(db, business_id: str, order_id: str, note: str, actor: str) -> dict:
-    """The customer asked to cancel and the business is going ahead with it. They are told why."""
-    note = " ".join((note or "").split())[:300]
+async def keep(db, business_id: str, order_id: str, note: str, actor: str, evidence: Optional[list] = None,
+               share: bool = False) -> dict:
+    """The customer asked to cancel and the business is going ahead with it. They are told why.
+    `evidence`: photo URLs backing the answer; `share`: they go to the customer with it."""
+    note, evidence = " ".join((note or "").split())[:300], list(evidence or [])
     won = await db[ORDERS].find_one_and_update(
         {"_id": order_id, "business_id": business_id, "status": {"$in": list(OPEN)}, "cancel_request.status": "asked"},
-        {"$set": {"cancel_request.status": "declined", "cancel_request.note": note, "updated_at": utcnow()}}, return_document=ReturnDocument.AFTER)
+        {"$set": {"cancel_request.status": "declined", "cancel_request.note": note, "cancel_request.evidence": evidence,
+                  "cancel_request.shared": bool(share and evidence),
+                  "cancel_request.decided_at": utcnow(), "updated_at": utcnow()}}, return_document=ReturnDocument.AFTER)
     if not won:
         raise OrderError("Nobody is waiting for an answer on this order.", 409, "not_asked")
-    await _log(db, won, "cancel_declined", actor, {"note": note})
+    await _log(db, won, "cancel_declined", actor, {"note": note, "evidence": evidence, "share": bool(share and evidence)})
     await _settle_chat_note(db, won)
     return won
 
@@ -815,18 +819,21 @@ async def request_refund(db, business_id: str, order_id: str, amount: int, reaso
     return doc
 
 
-async def decide_refund(db, business_id: str, order_id: str, refund_id: str, approve: bool, note: str, actor: str) -> dict:
+async def decide_refund(db, business_id: str, order_id: str, refund_id: str, approve: bool, note: str, actor: str,
+                        evidence: Optional[list] = None) -> dict:
     """Someone allowed to approves or declines a refund that was asked for. Only one answer counts."""
     order = await get_order(db, business_id, order_id)
     status = "requested" if approve else "declined"
     won = await db[REFUNDS].find_one_and_update(
         {"_id": refund_id, "order_id": order_id, "business_id": business_id, "status": "asking"},
-        {"$set": {"status": status, "decided_by": actor, "decided_at": utcnow(), "decision_note": " ".join((note or "").split())[:300]}},
+        {"$set": {"status": status, "decided_by": actor, "decided_at": utcnow(), "decision_note": " ".join((note or "").split())[:300],
+                  "decision_evidence": list(evidence or [])}},
         return_document=ReturnDocument.AFTER)
     if not won:
         raise OrderError("Nobody is waiting for an answer on this refund.", 409, "not_asking")
     await _log(db, order, "refund_status_changed", actor, {"status": "approved" if approve else "declined", "amount": won["amount"],
-                                                            "refund_id": refund_id})
+                                                            "refund_id": refund_id, "note": won.get("decision_note", ""),
+                                                            "evidence": won.get("decision_evidence", [])})
     return won
 
 
