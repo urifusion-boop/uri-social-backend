@@ -10,7 +10,7 @@ from app.agents.orders import service
 from app.agents.orders.models import ORDERS
 from tests.test_checkout import bank, chat, details, orders_env, place, start  # noqa: F401
 from tests.test_checkout import env as checkout_env  # noqa: F401
-from tests.test_orders import item, stock_of
+from tests.test_orders import customer_got, item, stock_of
 from tests.test_orders_scenarios import get, run
 
 
@@ -135,6 +135,7 @@ def test_the_shop_records_the_money_before_it_is_delivered_and_uri_counts_the_sa
     total = get(env, order["id"])["total"]
     assert env.post(f"/orders/{order['id']}/payments", json={"amount": total}).status_code == 200
     assert env.post(f"/orders/{order['id']}/next-step", json={"status": "fulfilled"}).status_code == 200
+    customer_got(env, order["id"])
     assert get(env, order["id"])["status"] == "completed"
     line = run(env.db[fees.LEDGER].find_one({"_id": f"sale:{order['id']}"}))
     assert line and line["amount"] == 90_000, "2% of the items, as with any other sale"

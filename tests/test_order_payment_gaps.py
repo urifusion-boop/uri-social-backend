@@ -10,7 +10,7 @@ import pytest
 from app.agents.catalog import reservations
 from app.agents.orders import service
 from app.agents.orders.models import ORDERS, PAYMENTS
-from tests.test_orders import _hook, draft, env, item, stock_of  # noqa: F401
+from tests.test_orders import _hook, customer_got, draft, env, item, stock_of  # noqa: F401
 from tests.test_orders_scenarios import confirmed, get, pay, run
 
 FULL = 4_500_000
@@ -211,6 +211,7 @@ def test_money_for_a_finished_order_is_not_lost(env):
     oid = confirmed(env, item(env))["id"]
     paid(env, oid, "t1")
     env.post(f"/orders/{oid}/fulfilments", json={"line_id": get(env, oid)["lines"][0]["id"], "status": "fulfilled"})
+    customer_got(env, oid)
     assert get(env, oid)["status"] == "completed"
     assert paid(env, oid, "t2").status_code == 200
     got = get(env, oid)

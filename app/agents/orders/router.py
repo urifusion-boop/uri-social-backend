@@ -253,6 +253,16 @@ async def next_step(order_id: str, body: dict = Body(...), ctx: Ctx = Depends(_c
         _fail(e)
 
 
+@router.post("/{order_id}/receipt/ask-again")
+async def ask_again(order_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """After the customer said it hasn't arrived and the shop sorted it out: ask them once more."""
+    from app.agents.orders import receipt
+    try:
+        return _clean(await receipt.ask_again(db, await service.get_order(db, ctx["business_id"], order_id), ctx["user_id"]))
+    except OrderError as e:
+        _fail(e)
+
+
 @router.post("/{order_id}/cancel")
 async def cancel_order(order_id: str, body: dict = Body(default={}), ctx: Ctx = Depends(_ctx),
                        db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:

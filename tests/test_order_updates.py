@@ -10,7 +10,7 @@ from app.agents.inbox import order_flow, whatsapp
 from app.agents.inbox.entities import CHANNEL_ACCOUNTS, CONVERSATIONS, now
 from app.agents.orders import service, updates
 from tests.test_checkout import env, orders_env, start, details, place  # noqa: F401
-from tests.test_orders import _paid_order, draft, item
+from tests.test_orders import _paid_order, customer_got, draft, item
 from tests.test_orders_scenarios import get, run
 
 
@@ -101,6 +101,8 @@ def test_the_customer_sees_each_step_as_the_team_takes_it(env):
         last = [s for s in got["progress"] if s["done"]][-1]
         assert last["label"] == label and last["at"]
         assert ("Musa" in got["delivery_note"]) is (status == "on_the_way")
+    assert get(env, order["id"])["status"] == "in_progress", "delivered, waiting for the customer to say so"
+    customer_got(env, order["id"])
     final = get(env, order["id"])
     assert final["status"] == "completed" and final["next_step"] == ""
     assert step(env, order, "fulfilled").status_code == 409
@@ -139,7 +141,7 @@ def test_one_message_a_step_however_many_items_and_a_stale_tab_cannot_go_back(en
     assert len(sent) == 4, "one item of three is not a complete order"
     assert get(env, order["id"])["next_step"] == "fulfilled"
     step(env, order, "fulfilled")
-    assert len(sent) == 5 and "is complete" in sent[4]
+    assert len(sent) == 5 and "marked delivered. Did you get it?" in sent[4]
 
 
 def test_the_rest_of_a_part_delivered_order_keeps_moving(env):
@@ -150,7 +152,8 @@ def test_the_rest_of_a_part_delivered_order_keeps_moving(env):
     while nxt := get(env, order["id"])["next_step"]:
         seen.append(nxt)
         assert len(seen) < 5 and step(env, order, nxt).status_code == 200
-    assert seen == ["packed", "on_the_way", "fulfilled"] and get(env, order["id"])["status"] == "completed"
+    assert seen == ["packed", "on_the_way", "fulfilled"] and get(env, order["id"])["status"] == "in_progress"
+    assert customer_got(env, order["id"])["status"] == "completed"
 
 
 # ── returns ──────────────────────────────────────────────────────────────────
@@ -278,7 +281,7 @@ def test_instagram_goes_by_email_and_never_says_reply_here(env, meta):
     step(env, order, "fulfilled")
     to, subject, body = env.mail[-1]
     assert to == "ada@x.com" and order["order_number"] in subject and order["public_token"] in body
-    assert "is complete" in body and "just tell us here" not in body and "Reply here" not in body
+    assert "Did you get it?" in body and "just tell us here" not in body and "Reply here" not in body
 
 
 # ── Jane ─────────────────────────────────────────────────────────────────────

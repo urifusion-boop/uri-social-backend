@@ -44,6 +44,10 @@ A good shop attendant finds out what the customer wants before writing an order,
 - If OPEN_ORDER is present and the customer now clearly orders something different from it (another item, option or quantity), the intent is "order", and items lists everything they now want, using the recent conversation for any item or option they refer to as "it" or "that".
 - decline: OPEN_ORDER is present (awaiting their yes, or already confirmed) and the customer says no, wants to cancel it, or never mind.
 - accept applies only when OPEN_ORDER_STATE is awaiting_customer; a confirmed order needs no yes.
+- received: DELIVERED_AWAITING_CONFIRMATION is present and the customer clearly says they got that order ("I've received it",
+  "it came", "got it, thanks").
+- not_received: DELIVERED_AWAITING_CONFIRMATION is present and the customer clearly says that order has NOT reached them
+  ("I haven't got it", "nothing came", "the rider never came").
 - none: anything else, including questions about the shop, delivery or payment, and "maybe". When unsure between browse and
   picked, browse; between picked and order, picked; otherwise none."""
 
@@ -208,13 +212,30 @@ async def step(db, workspace_id: str, conv: dict, conversation_id: str, text: st
     except CatalogError:
         candidates = []
     bought = await _bought(db, workspace_id, conversation_id, text) if not order else []
-    if not candidates and not order:
+    from app.agents.orders import receipt
+    waiting_receipt = await db[ORDERS].find_one({"business_id": workspace_id, "source": "onebox", "source_ref": conversation_id,
+                                                 "status": IN_PROGRESS, f"{receipt.FIELD}.state": {"$in": [receipt.WAITING, receipt.DISPUTED]}},
+                                                sort=[("updated_at", -1)])
+    if not candidates and not order and not waiting_receipt:
         return bought
     data = await llm(_SYSTEM, json.dumps({
         "message": text, "recent_conversation": [{"from": m["direction"], "text": m["text"]} for m in history[-6:]],
         "CATALOG_ITEMS": candidates, "OPEN_ORDER": _text(order) if order and order["status"] in (AWAITING_CUSTOMER, CONFIRMED) else None,
-        "OPEN_ORDER_STATE": order["status"] if order else None}))
+        "OPEN_ORDER_STATE": order["status"] if order else None,
+        "DELIVERED_AWAITING_CONFIRMATION": f"{waiting_receipt['order_number']}: {_text(waiting_receipt)}" if waiting_receipt else None}))
     intent = str(data.get("intent") or "none")
+    if intent in ("received", "not_received") and waiting_receipt:
+        try:
+            if intent == "received":
+                await receipt.confirm(db, waiting_receipt, receipt.BY_CHAT, ACTOR)
+                return [_source(f"ORDER {waiting_receipt['order_number']} is now confirmed as received by the customer. Thank them "
+                                "warmly in a sentence; a separate thank-you was not sent.", event="receipt_confirmed")]
+            await receipt.dispute(db, waiting_receipt, text, ACTOR)
+            return [_source(f"The customer says ORDER {waiting_receipt['order_number']} hasn't reached them. The shop has been told. "
+                            "Say sorry, say the shop will check with the rider and sort it out with them here. Never promise a refund, "
+                            "a time, or say where it is.")]
+        except OrderError:
+            pass
     if intent == "accept" and order and order["status"] == AWAITING_CUSTOMER and _seen_summary(order, history):
         return await _accept(db, workspace_id, order)
     if intent == "decline" and order and order["status"] in (DRAFT, AWAITING_CUSTOMER):
