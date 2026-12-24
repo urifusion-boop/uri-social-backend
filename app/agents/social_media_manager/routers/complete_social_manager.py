@@ -8718,18 +8718,7 @@ async def get_video_publish_job(
     return UriResponse.get_single_data_response("publish_job", public_job_view(job))
 
 
-IMAGE_TEXT_PROMPT = (
-    "Copy out the design text on this image: every headline, sentence, call to action, price, date, phone number, "
-    "website and handle that is part of the post's design.\n"
-    "- Copy it EXACTLY as it is drawn, letter for letter. Keep every spelling mistake, wrong letter, missing letter "
-    "and odd capital just as it appears. Never correct, complete or improve anything: the owner needs to see the "
-    "mistakes to fix them.\n"
-    "- One line of the design per line, top to bottom, left to right. Miss nothing, however small.\n"
-    "- Leave out the words inside the brand logo or badge, and the words printed on products or their packaging "
-    "(labels, packets, bottles): those are part of the product photo, not the post's text.\n"
-    "- Return only the text: no quotes, no labels, no notes.\n"
-    "If there is no design text, return 'No text found'."
-)
+from app.agents.social_media_manager.services.image_text import PROMPT as IMAGE_TEXT_PROMPT  # noqa: E402
 
 
 @router.post("/extract-image-text")
@@ -8742,34 +8731,10 @@ async def extract_image_text(
     Used when user clicks 'Text' edit button to pre-fill with actual image text.
     """
     try:
-        from app.services.AIService import client as ai_client
-
-        # Live-reported 23 Dec 2026 (prod, Macariusville): the picture said "www.macsriusvilledates.com" but this
-        # returned the correct spelling, so there was nothing to fix, and it gave only 3 of the picture's lines.
-        # Whatever comes back is sent to the edit as the picture's complete text, so it must be every line, exactly as drawn.
-        prompt = IMAGE_TEXT_PROMPT
-
-        response = await asyncio.get_running_loop().run_in_executor(
-            None,
-            # DEEP, not SMALL: tried on the real picture 24 Dec 2026, the small model still "fixed" the typo in
-            # half its reads (and differently each time); DEEP copied it exactly in 6 of 6, in 2-5 seconds.
-            lambda: ai_client.chat.completions.create(
-                model=ai_models.DEEP,
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": prompt},
-                            {"type": "image_url", "image_url": {"url": image_url, "detail": "high"}}
-                        ]
-                    }
-                ],
-                max_tokens=800,
-                reasoning_effort="low",   # "none" skims: it read a misspelt website as the right one
-            )
-        )
-
-        extracted_text = response.choices[0].message.content.strip()
+        # Every design line exactly as drawn, typos kept (see image_text): this box is sent back as the picture's
+        # complete text, so a short or "corrected" read would wipe lines or hide the mistake.
+        from app.agents.social_media_manager.services import image_text
+        extracted_text = await image_text.read(image_url)
 
         return UriResponse.get_single_data_response("image_text", {
             "text": extracted_text,
