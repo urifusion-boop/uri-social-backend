@@ -27,6 +27,7 @@ FLAGS: dict[str, str] = {
     "website_playbook": "Website → Playbook (website-first setup and the Playbook panel)",
     "builder_products": "Builder: pick what you're advertising from the Playbook",
     "budget_suggestions": "Builder: suggested budgets",
+    "video_studio": "Video: the Studio tab (quick clips, adverts, edit and extend)",
     "competitors": "Competitors page (businesses, their ads, make one like this)",
 }
 

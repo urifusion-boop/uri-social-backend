@@ -16,6 +16,7 @@ ai_models.install()
 from app.middleware.sdk_cors import SdkCorsMiddleware
 from app.core.sentry_config import initialize_sentry
 from app.agents.social_media_manager.routers.complete_social_manager import router as social_media_router
+from app.agents.social_media_manager.routers.video_studio_router import router as video_studio_router
 from app.agents.social_media_manager.routers.whatsapp_router import router as whatsapp_router
 from app.agents.social_media_manager.routers.x_router import router as x_router
 from app.agents.social_media_manager.routers.linkedin_router import router as linkedin_router
@@ -389,6 +390,8 @@ app.include_router(
     prefix="/social-media",
     tags=["Social Media Manager"],
 )
+
+app.include_router(video_studio_router, prefix="/social-media")
 
 # Include auth under /social-media prefix for frontend compatibility
 app.include_router(

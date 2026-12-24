@@ -12,7 +12,7 @@ from app.core.config import settings
 from app.database import get_db
 from app.services import fal_errors
 from app.utils.s3_upload import upload_bytes, upload_file_path
-from app.agents.social_media_manager.services import video_job_recovery, yarngpt_tts_service
+from app.agents.social_media_manager.services import video_job_recovery, video_studio_service, yarngpt_tts_service
 from app.agents.social_media_manager.services.people_consistency import scene_has_people, with_face_stability
 
 # Model lineup matches the "URI_AI_Video_API_Model_Selection_Engineering_Brief"
@@ -194,6 +194,20 @@ OUTCOME_ROUTES: Dict[str, Dict[str, Any]] = {
         "fallback": _H3_MAX,
     },
 }
+
+# The Studio tab's clips (video_studio_service). No fallback: a clip that fails is refunded, not quietly remade with
+# something that may ignore the customer's photo, shape or sound. Prices are the providers' published 720p rates.
+MODEL_REGISTRY.update({
+    video_studio_service.WAN_TEXT: {"label": "Wan 3.0", "cost_per_second": 0.10},
+    video_studio_service.WAN_REFERENCE: {"label": "Wan 3.0", "cost_per_second": 0.10},
+    video_studio_service.OMNI_EDIT: {"label": "Gemini Omni Flash", "cost_per_second": 0.0819},
+    video_studio_service.OMNI_EXTEND: {"label": "Gemini Omni Flash", "cost_per_second": 0.0819},
+})
+OUTCOME_ROUTES.update({
+    outcome: {"label": "Studio", "description": f"Studio clip: {mode}.",
+              "primary": video_studio_service.MODEL_FOR_MODE[mode], "fallback": None}
+    for mode, outcome in video_studio_service.OUTCOMES.items()
+})
 
 DEFAULT_OUTCOME = "quick_video"
 
@@ -413,6 +427,7 @@ class ClipStillRendering(TimeoutError):
         super().__init__(message)
         self.request_id, self.handle, self.model = request_id, handle, model
         self.actual_seconds: Optional[float] = None
+        self.extends: Optional[str] = None   # the video this clip carries on from (Studio tab)
 
 
 # A late clip is watched for this long before it is given up on (and its credits returned by the settle sweep).
@@ -531,6 +546,7 @@ class VideoGenerationService:
         handle = await fal_client.AsyncClient().get_handle(model, request_id)
         late = ClipStillRendering(f"{model} was still rendering", request_id, handle, model)
         late.actual_seconds = clip.get("actual_seconds")
+        late.extends = clip.get("extends")
         VideoGenerationService._start_watcher(job_id, clip.get("scene_number"), late)
 
     @staticmethod
@@ -779,8 +795,10 @@ class VideoGenerationService:
     #    rather than pretending they share one shape. ───────────────────────
 
     @staticmethod
-    async def _store_clip(result: Dict[str, Any], model: str, actual_seconds: float) -> tuple[str, Optional[float]]:
-        """Download a finished clip from fal and save it to our own storage. Returns (our url, what it cost)."""
+    async def _store_clip(result: Dict[str, Any], model: str, actual_seconds: float,
+                          extends: Optional[str] = None) -> tuple[str, Optional[float]]:
+        """Download a finished clip from fal and save it to our own storage. Returns (our url, what it cost).
+        extends: the video this clip carries on from, so the customer gets the whole of it back."""
         info = MODEL_REGISTRY[model]
         video_url = result["video"]["url"]
 
@@ -800,11 +818,15 @@ class VideoGenerationService:
                         async for chunk in video_resp.aiter_bytes():
                             f.write(chunk)
 
-            stored_url = await upload_file_path(
-                tmp_path,
-                folder="uri-social/generated-videos",
-                resource_type="video",
-            )
+            stored_url = None
+            if extends:
+                stored_url = await video_studio_service.whole_video(tmp_path, extends, actual_seconds)
+            if not stored_url:
+                stored_url = await upload_file_path(
+                    tmp_path,
+                    folder="uri-social/generated-videos",
+                    resource_type="video",
+                )
         finally:
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
@@ -846,6 +868,7 @@ class VideoGenerationService:
             "pending_since": datetime.utcnow(),
             "fal_request_id": late.request_id,
             "actual_seconds": late.actual_seconds,
+            **({"extends": late.extends} if late.extends else {}),
             "latency_seconds": round(time.monotonic() - started, 2),
         }}})
         print(f"[VideoGenJob {job_id}] Scene {scene_num}: {late.model} is still rendering (request {late.request_id}); "
@@ -888,7 +911,8 @@ class VideoGenerationService:
             if result is not None:
                 try:
                     stored_url, cost = await VideoGenerationService._store_clip(
-                        result, model, late.actual_seconds or 5)
+                        result, model, late.actual_seconds or 5,
+                        **({"extends": late.extends} if late.extends else {}))
                 except Exception as e:
                     error = f"{model} finished but the clip could not be saved ({e})"
             col = _jobs_collection()
@@ -1112,11 +1136,31 @@ class VideoGenerationService:
             await asyncio.sleep(5)
 
     @staticmethod
+    async def _generate_studio_clip(scene: dict, model: str, job_id: Optional[str]) -> tuple[str, Optional[float]]:
+        """A clip from the Studio tab: its prompt and settings are already final (video_studio_service)."""
+        if settings.FAL_API_KEY:
+            os.environ["FAL_KEY"] = settings.FAL_API_KEY
+        arguments, seconds = video_studio_service.build_arguments(scene, model)
+        extends = scene["studio"]["video_url"] if model == video_studio_service.OMNI_EXTEND else None
+        try:
+            result = await VideoGenerationService._submit_and_poll(
+                model, arguments, _MODEL_TIMEOUT_OVERRIDES.get(model, _FAL_SUBSCRIBE_TIMEOUT_SECONDS),
+                scene.get("scene_number"), job_id)
+        except ClipStillRendering as late:
+            late.actual_seconds, late.extends = seconds, extends
+            raise
+        return await VideoGenerationService._store_clip(
+            result, model, seconds, **({"extends": extends} if extends else {}))
+
+    @staticmethod
     async def _generate_scene_fal(
         scene: dict, model: str, avatar_voice: str = DEFAULT_AVATAR_VOICE, job_id: Optional[str] = None,
         notes: Optional[dict] = None,
     ) -> tuple[str, Optional[float]]:
         import fal_client
+
+        if scene.get("studio"):
+            return await VideoGenerationService._generate_studio_clip(scene, model, job_id)
 
         frame_image_url = scene.get("frame_image_url")
         if not frame_image_url:

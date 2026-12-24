@@ -31,7 +31,7 @@ def test_high_quality_uses_omni_flash_and_has_no_fallback():
 
 def test_every_other_outcome_still_has_a_fallback_that_exists():
     for name, route in V.OUTCOME_ROUTES.items():
-        if name == "high_quality":
+        if name == "high_quality" or name.startswith("studio_"):   # no fallback on purpose: refunded instead
             continue
         assert route["fallback"] in V.MODEL_REGISTRY, name
 

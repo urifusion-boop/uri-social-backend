@@ -56,6 +56,10 @@ def video_type_for(outcome: str, avatar_voice: str = "") -> str:
         "quick_video": "quick_video", "animate_product": "animate_product", "social_video": "social_video",
         "high_quality": "high_quality", "complex_cinematic": "complex_cinematic",
         "advanced_references": "advanced_references",
+        # The Studio tab (video_studio_service): new clips cost what Complex / Cinematic does (the same model);
+        # changing or continuing a video costs what High Quality does.
+        "studio_text": "complex_cinematic", "studio_image": "complex_cinematic", "studio_reference": "complex_cinematic",
+        "studio_edit": "high_quality", "studio_extend": "high_quality",
     }
     return mapping.get(outcome, "quick_video")
 
