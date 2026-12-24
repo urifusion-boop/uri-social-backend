@@ -20,6 +20,7 @@ def test_the_reader_asks_for_every_line_exactly_as_drawn(monkeypatch):
     text, picture = seen["messages"][0]["content"]
     assert picture["image_url"] == {"url": "https://example.com/a.webp", "detail": "high"}
     assert seen["reasoning_effort"] == "low" and seen["max_tokens"] >= 800
+    assert seen["model"] == csm.ai_models.DEEP                               # the small model kept "fixing" typos
     for must in ("EXACTLY", "spelling mistake", "Never correct", "Miss nothing", "packaging", "logo"):
         assert must in text["text"]
 
