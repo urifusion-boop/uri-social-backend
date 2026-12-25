@@ -534,6 +534,8 @@ Return JSON with exactly these keys:
 - relationship: who is writing, judged from message_to_label and earlier_messages together. "customer" = anyone asking about, buying, using or complaining about what the business offers, or who could become a customer; "personal" = family, a friend or a partner writing privately to the person behind the business, about life, family, plans, favours or feelings rather than the business's products; "team" = a colleague, member of staff, freelancer or contractor of this business writing about its own internal work (tasks to do, content or designs to review or approve, reports, client lists, schedules, their pay), treating the business as their workplace; "unsure" = anything else, including a greeting, thanks, an emoji, a voice note or a short message that doesn't show who they are. When unsure, say "unsure": a customer wrongly called personal or team would never get an answer
 - relationship_sure: 0-100, how sure you are of relationship. Above 80 only when the words themselves show it (family terms or private plans for personal; internal tasks, reviews or reports for team)
 - wants_human: true ONLY if they ask to be put through to a human: a person, someone on the team, staff, a manager, the owner or customer care. Asking about, for, or how to use the business's own product or AI assistant (see product_and_assistant_names, e.g. "how can I access Jane?", "can I talk to Jane?") is NOT asking for a human, and neither is asking whether they are chatting with a bot
+- for_team: "" unless part of message_to_label needs a person on the team: a request for their money back, a payment that went wrong, a legal threat, a report of harm, a complaint the business must put right, or a request to be put through to a person. Then that part in a few plain words ("refund for the torn bag", "wants to speak to the manager")
+- also_asks: true when, besides the for_team part, message_to_label also asks or says something else the business could answer on its own (a product, price, delivery, hours, how to order, an order's status). false when the whole message is that one part
 - team_passed_back: false unless team_last_message is given (the last thing a PERSON on the team wrote in this chat). true when, in it, they hand the chat back to the assistant or tell the customer to carry on here with it ("Jane will help you from here", "our assistant will take it from here", "I'm done, you can continue with the bot"), or the customer's message now speaks to the assistant because the person said they were finished. A person simply answering, or saying goodbye, is not passing back
 - team_settled: false unless team_last_message is given. true when it settles what the person was handling (sent, fixed, refunded, booked, fully answered) and message_to_label doesn't reopen it (thanks, ok, an emoji or a new unrelated question). false when the customer is still unhappy, still waiting or asks more about it
 Do not infer age, gender, religion, ethnicity or any other personal trait."""
@@ -623,6 +625,22 @@ def _relationship(data: dict, text: str, intent: str) -> dict:
     return {"relationship": rel, "relationship_sure": sure}
 
 
+def _for_team(data: dict, exclusions: list[str]) -> dict:
+    """The part of a mixed message a person must take, when there is also something Jane can answer."""
+    part = re.sub(r"\s+", " ", str(data.get("for_team") or "")).strip()[:200]
+    also = data.get("also_asks") is True
+    serious = [e for e in exclusions if e in _SERIOUS]
+    if also and not part and serious:
+        # The words caught what the model didn't name: the team still gets that part, and the rest is answered.
+        part = "What they said about " + " and ".join(EXCLUSIONS[e].lower() for e in serious)
+    return {"for_team": part, "also_asks": also}
+
+
+def split_for_team(cls: dict) -> str:
+    """The part of this message that goes to the team while Jane answers the rest, or ''."""
+    return cls.get("for_team", "") if cls.get("for_team") and cls.get("also_asks") else ""
+
+
 def coerce_classification(data: dict, text: str) -> dict:
     def pick(value: Any, allowed: tuple, fallback: str) -> str:
         return value if value in allowed else fallback
@@ -661,6 +679,7 @@ def coerce_classification(data: dict, text: str) -> dict:
         "exclusions": exclusions,
         "confidence": confidence,
         "rationale": str(data.get("rationale") or "")[:300],
+        **_for_team(data, exclusions),
         "team_passed_back": data.get("team_passed_back") is True,
         "team_settled": data.get("team_settled") is True,
         **sit.signals(data, text),
@@ -706,6 +725,8 @@ async def classify(text: str, history: list[dict], llm: Llm, assistant_names: Op
         # The model alone said "wants a person": believe it only when the words say so too.
         if not re.search(_PEOPLE, (text or "").lower()) or _mentions(names, text):
             cls["wants_human"] = False
+    if cls.get("wants_human") and cls.get("also_asks") and not cls.get("for_team"):
+        cls["for_team"] = "Asked to speak to a person"
     return cls
 
 
@@ -775,10 +796,17 @@ def instructions_note(sources: list[dict]) -> str:
             "reply that does every part of each of them, its next step included, as well as answering.\n")
 
 
-def chat_note(notes: str, with_team: str, client: bool = False) -> str:
+def chat_note(notes: str, with_team: str, client: bool = False, team_part: str = "") -> str:
     """How to use what is known about the rest of this chat. Empty for a short chat with nothing
     passed to a person, so those get exactly the prompt they had before."""
     out = ""
+    if team_part:
+        out += ("   - for_the_team is the part of customer_message a person on the team is taking; it is already passed "
+                "to them. For that part only, this beats the hand-off cases in DECIDE: don't answer, decide or promise "
+                "anything about it (no refund, fix, exception or time), and say in one natural sentence, in your own "
+                "words, that you've passed it to the team and they'll reply here. When it is a problem, a complaint or "
+                "something that hurt them, say that first with a short, kind word. Then answer everything else they "
+                "asked in full from the sources, as normal. action \"answer\", and leave that part out of unanswered.\n")
     if notes:
         out += ("   - notes_on_earlier_chat are notes on what was said before conversation_so_far. When the customer "
                 "comes back to one of those topics, carry on from where it was left: don't ask again for what the "
@@ -997,7 +1025,7 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
                       language_rule: str = "", length_rule: str = "",
                       situation_note: str = "", assistant_names: Optional[list[str]] = None,
                       goal: str = "", examples: Optional[list[dict]] = None, notes: str = "",
-                      with_team: str = "", client: bool = False) -> dict:
+                      with_team: str = "", client: bool = False, team_part: str = "") -> dict:
     # Photos go only in a private chat; a public comment can't carry one.
     photos_ok = kind != Kind.COMMENT.value
     # Short ids: a model copying a 24-character FAQ id back garbles one often enough that
@@ -1011,7 +1039,7 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
         identity_note=identity_note(list(assistant_names or []), business_name),
         goal_note=goal_note(goal),
         instructions_note=instructions_note(sources),
-        chat_note=chat_note(notes, with_team, client),
+        chat_note=chat_note(notes, with_team, client, team_part),
         language_rule=language_rule or voice.ENGLISH_RULE,
         length_rule=length_rule or voice.DEFAULT_LENGTH_RULE,
         photo_rule=PHOTO_RULE.format(channel=platform.title()) if photos_ok else "",
@@ -1030,6 +1058,8 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
         payload["notes_on_earlier_chat"] = notes
     if with_team:
         payload["with_the_team"] = with_team
+    if team_part:
+        payload["for_the_team"] = team_part
     data = await llm(system, json.dumps(payload))
 
     known = {s["id"]: s for s in sources}
@@ -1138,19 +1168,24 @@ def decide_auto_reply(settings: dict, conv: dict, cls: dict, draft: dict,
     if blocked:
         return False, blocked
     exclusions = list(cls["exclusions"])
+    split = split_for_team(cls)
+    if split:
+        # "I want a refund, and do you have it in black?": the refund goes to a person and Jane answers
+        # the rest, saying the team has that part. Only the part, not the whole message, waits.
+        exclusions = [e for e in exclusions if e == "stock_or_price"]
     # A price the business itself approved in an FAQ isn't ambiguous. Every other
     # exclusion is absolute, and so is a price that only the Playbook states.
     if "stock_or_price" in exclusions and draft["sources"] and not draft["unanswered"]:
         exclusions.remove("stock_or_price")
     if exclusions:
         return False, "Always reviewed: " + ", ".join(EXCLUSIONS[e] for e in exclusions)
-    if draft.get("voice_handoff"):
+    if draft.get("voice_handoff") and not (split and draft["voice_handoff"] == sit.ASKED_FOR_PERSON):
         return False, draft["voice_handoff"]
     if cls["intent"] not in AUTO_INTENTS:
         return False, f"Needs a person: {cls['intent'].replace('_', ' ')}"
     # "I need it today, what time do you close?" is urgent and answerable: urgency alone only
     # holds a reply when something has gone wrong for the customer.
-    if cls["urgency"] == "high" and (cls["intent"] == "complaint" or cls["sentiment"] == "negative"):
+    if cls["urgency"] == "high" and (cls["intent"] == "complaint" or cls["sentiment"] == "negative") and not split:
         return False, "Marked urgent"
     if draft.get("action") == "handoff":
         return False, "Jane passed this to a person" + (f": {draft['handoff_reason']}" if draft.get("handoff_reason") else "")
@@ -1217,19 +1252,22 @@ async def think(text: str, earlier: list[dict], *, sources: list[dict], kind: st
     except Exception:                       # a half-filled Playbook must never stop a reply
         style, banned = "", []
 
+    team_part = split_for_team(cls)
+
     async def write(llm: Llm) -> dict:
         return await draft_reply(text, earlier, sources, kind, platform, business_name, llm, speak,
                                  style=style, banned=banned + compiled["banned"],
                                  language_rule=compiled["language_rule"], length_rule=compiled["length_rule"],
                                  situation_note=situation_section(compiled), assistant_names=names,
                                  goal=(settings.get("goal") or "") if settings.get("goal_enabled", True) and not client else "",
-                                 examples=examples, notes=notes, with_team=with_team, client=client)
+                                 examples=examples, notes=notes, with_team=with_team, client=client,
+                                 team_part=team_part)
 
     draft = await write(llms["reply"])
     # Before a customer is told "someone will get back to you", a stronger model gets one try.
     # Not for what must reach a person anyway (refunds, disputes, legal, safety, a request for
     # a person, spam): there the hand-off is the right answer.
-    settled = (set(cls["exclusions"]) & _SERIOUS) or cls.get("wants_human") or cls["intent"] == "spam"
+    settled = not team_part and ((set(cls["exclusions"]) & _SERIOUS) or cls.get("wants_human") or cls["intent"] == "spam")
     if llms.get("escalate") and not settled and _unsure(draft, settings.get("confidence_threshold", 90)):
         try:
             second = await write(llms["escalate"])
@@ -1803,8 +1841,9 @@ PAY_WITHOUT_DETAILS = "Customer wants to pay: add your payment details in Busine
 # (a low-confidence draft, no FAQ for it, outside hours, a label, a Personal/Team suggestion, a draft
 # waiting for approval) is shown in the app only: emailing the owner for every such message buried
 # the real escalations (17 Dec 2026).
+SPLIT_REASON = "Jane answered the rest; this part is for you"
 _ESCALATING_REASONS = ("Marked urgent", "Jane passed this to a person", "Always reviewed", "Customer wants to pay",
-                       "Customer confirmed an order", "Jane answered what she could")
+                       "Customer confirmed an order", "Jane answered what she could", SPLIT_REASON)
 
 
 def is_escalation(cls: dict, situation: str, reason: str, voice_handoff: str = "") -> bool:
@@ -2019,12 +2058,14 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
                               "at": now()}}})
     # Something for a person even though Jane answered: a fact to confirm, an order to take payment for.
     confirmed = accepted and bool(result.get("order_confirmed"))
-    follow_up = accepted and (draft["unanswered"] or confirmed)
+    split = split_for_team(cls)
+    follow_up = accepted and (draft["unanswered"] or confirmed or bool(split))
     # Answering "hello" doesn't settle what the team still has.
     waiting = handover.open_handover(conv)
     await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {
         "needs_human": (not accepted) or bool(follow_up) or bool(waiting),
         "handoff_reason": ("Customer confirmed an order: send the payment details" if confirmed else
+                           f"{SPLIT_REASON}: {split}" if split else
                            "Jane answered what she could and said the team will confirm the rest"
                            if follow_up else (waiting or {}).get("reason", "")) if accepted else
         f"Auto-reply didn't go through: {record.get('failure_reason') or record.get('delivery')}",
@@ -2037,6 +2078,7 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
                          why, "", settings)
     elif follow_up:
         reason = ("Customer confirmed an order and needs the payment details" if confirmed else
+                  f"{SPLIT_REASON}: {split}" if split else
                   "Jane answered what she could; a person should confirm the rest")
         note = await _hand_over(db, workspace_id, result, reason, said=draft["text"])
         await _tell_team(db, workspace_id, conv, result["target"], note, reason, draft["text"], settings)
