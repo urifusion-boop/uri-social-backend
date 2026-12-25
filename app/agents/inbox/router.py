@@ -27,7 +27,7 @@ from .channels import (
     begin_replace, finish_replace, in_sync_with_connections, link_workspace_channels,
     release_channels, subscription_issue,
 )
-from . import agent, instructions, labels, phone_app, rules
+from . import agent, instructions, labels, phone_app, rules, team_topics
 from .forward import FORWARD_HEADER, claimed_by_staging, forward_delivery, forward_url, handled_remotely
 from .meta_transport import meta_transport
 from .send import SendRefused, send_reply
@@ -312,6 +312,8 @@ def _agent_view(conv: dict) -> dict:
         "situation": conv.get("situation") or "",
         "situation_label": conv.get("situation_label") or "",
         "voice_name": conv.get("voice_name") or "",
+        # What people on the team are handling for this customer (team_topics.py), oldest first.
+        "team_topics": team_topics.shown(conv),
     }
 
 
@@ -330,7 +332,15 @@ async def list_messages(
         "conversation_id": conversation_id,
     }).sort("received_at", -1).to_list(500)          # the newest 500, shown oldest first
     rows = agent.oldest_first(rows)
-    return {"messages": [{
+    talking = None
+    conv = await db[CONVERSATIONS].find_one({"_id": ObjectId(conversation_id),
+                                             "workspace_id": brand_ctx.get("brand_id")}) \
+        if ObjectId.is_valid(conversation_id) else None
+    if conv:
+        history = [{**r, "direction": r.get("direction"), "actor_id": r.get("actor_id", ""), "text": r.get("text", "")}
+                   for r in rows]
+        talking = agent.who_is_talking(await agent.load_settings(db, brand_ctx.get("brand_id")), conv, history)
+    return {"talking": talking, "messages": [{
         "id": str(r["_id"]),
         "direction": r.get("direction"),
         "text": shown_text(r.get("text", "")),
@@ -355,6 +365,29 @@ async def create_indexes(
     """The uniqueness that makes Meta's redelivery harmless. Safe to re-run."""
     await ensure_indexes(db)
     return {"status": "ok"}
+
+
+@router.post("/conversations/{conversation_id}/team-topics/{topic_id}/done")
+async def mark_team_topic_done(
+    conversation_id: str,
+    topic_id: str,
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """Someone on the team settled one thing they were handling. When nothing else is open, the chat
+    no longer waits for a person."""
+    if not ObjectId.is_valid(conversation_id):
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    conv = await db[CONVERSATIONS].find_one({"_id": ObjectId(conversation_id),
+                                             "workspace_id": brand_ctx.get("brand_id")})
+    rows = team_topics.mark_done(conv, topic_id) if conv else None
+    if rows is None:
+        raise HTTPException(status_code=404, detail="That topic is already done or no longer open.")
+    changes: dict = {team_topics.FIELD: rows}
+    if not team_topics.active({team_topics.FIELD: rows}):
+        changes.update(needs_human=False, handoff_reason="", handover=None)
+    await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": changes})
+    return {"status": "ok", "team_topics": team_topics.shown({team_topics.FIELD: rows})}
 
 
 @router.post("/conversations/{conversation_id}/hand-back")
