@@ -47,6 +47,7 @@ _WANTS_HUMAN = (r"\b(speak|talk|chat)\s+(to|with)\s+(a\s+|an\s+|the\s+|your\s+|o
                 r"(person|human|manager|staff|agent)\b|"
                 r"\bhuman (agent|being)\b|\bcall me\b|\b(customer care|customer service) (number|line|please)\b|"
                 r"\bget (a )?call (from|back)\b|\bcan (someone|somebody|anyone) (call|contact|reach) me\b")
+ASKED_FOR_PERSON = "Customer asked to speak to a person"
 _ASKS_IF_AI = (r"\b(are|r) (you|u) (a |an )?(bot|robot|ai|human|real|person|machine)\b|"
                r"\bis this (a )?(bot|robot|ai|automated|human)\b|\bam i (talking|chatting) (to|with) (a )?(bot|human|person)\b")
 _PRICE_OBJECTION = (r"too (expensive|much|costly|high)|so expensive|\breduce\b|\bdiscount\b|"
@@ -69,7 +70,8 @@ def signals(data: dict, text: str) -> dict:
     return {
         "emotion": emotion,
         "hurry": bool(data.get("hurry")) or _hit(_HURRY, text),
-        # Asking for a person is honoured whatever the model thought.
+        # Asking for a person is honoured whatever the model thought. In a mixed message only that part
+        # waits for the team now (agent.split_for_team): Jane still answers the rest.
         "wants_human": bool(data.get("wants_human")) or _hit(_WANTS_HUMAN, text),
         "asks_if_ai": _hit(_ASKS_IF_AI, text),
     }
@@ -244,7 +246,7 @@ def handoff_for(situation: str, cls: dict, policy: Optional[dict] = None) -> str
     """A reason this turn must go to a person because of the brand's own policy, or ''."""
     policy = policy or {}
     if cls.get("wants_human"):
-        return "Customer asked to speak to a person"
+        return ASKED_FOR_PERSON
     if situation == "abuse" and policy.get("abuse") in ("escalate", "close"):
         return "Abusive message: your Brand Voice says a person handles these"
     if situation in ("complaint", "delivery_issue") and "escalate" in (policy.get("anger_first") or []):
