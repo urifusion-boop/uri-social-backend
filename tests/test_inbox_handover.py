@@ -524,3 +524,42 @@ def test_with_payment_details_saved_jane_answers_herself(world):
     out = world.run(world.says("Send the account number"), _llm(draft={
         "reply": "Pay to GTBank, 0123456789.", "action": "answer", "confidence": 95, "cited": ["S1"]}))
     assert out["status"] == "auto_sent" and world.sent == ["Pay to GTBank, 0123456789."] and not world.alerts
+
+
+# ── No email storm in a live chat (24 Dec 2026: 8 emails in 17 minutes while the owner was replying) ──
+
+ANGRY = {"intent": "complaint", "sentiment": "negative"}
+
+
+def test_no_email_while_a_person_is_answering_in_the_chat(world):
+    world.run(world.says("My order never arrived"), _llm(ANGRY))
+    assert len(world.alerts) == 1
+    world.says("So sorry, checking now", direction="outbound", actor="u1", ago=60)
+    _run(agent.record_outcome(world.db, WS, str(world.id), "u1", "So sorry, checking now"))
+    world.run(world.says("This is the third time"), _llm(ANGRY))
+    assert len(world.alerts) == 1
+
+
+def test_a_reply_typed_on_the_business_phone_also_counts(world):
+    world.says("Omo chai sorry", direction="outbound", actor=None, ago=120)
+    world.run(world.says("My order never arrived"), _llm(ANGRY))
+    assert world.alerts == [] and len(world.bell) == 1
+
+
+def _emailed(world, hours_ago):
+    _run(world.db["notifications"].insert_one({
+        "user_id": "u1", "metadata": {"event": "inbox_needs_reply", "dedupe_key": str(world.id)},
+        "created_at": datetime.utcnow() - timedelta(hours=hours_ago)}))
+
+
+def test_one_email_per_chat_every_two_hours(world):
+    _emailed(world, 1)
+    world.run(world.says("My order never arrived"), _llm(ANGRY))
+    assert world.alerts == [] and len(world.bell) == 1
+
+
+def test_a_chat_emailed_long_ago_is_emailed_again(world):
+    _emailed(world, 3)
+    world.says("Hi, how can I help?", direction="outbound", actor="u1", ago=3600)
+    world.run(world.says("My order never arrived"), _llm(ANGRY))
+    assert len(world.alerts) == 1
