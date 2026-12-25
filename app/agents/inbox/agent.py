@@ -86,10 +86,21 @@ AUTO_INTENTS = tuple(i for i in INTENTS if i != "spam")
 # (2026-12-10). MAX_IN_ANY_HOUR is the stop for a loop that doesn't look like one.
 MAX_AUTO_REPLIES_PER_HOUR = 10
 MAX_IN_ANY_HOUR = 60
-# After a person replies, the agent stays out of that conversation for this long, so
-# it never talks over someone mid-conversation but does pick up a customer who comes
-# back days later.
-HUMAN_HANDOFF = timedelta(hours=24)
+# After a person replies, Jane stays out of that chat while they are in it, so she never talks over
+# someone mid-conversation. It used to be a whole day, so a customer with a simple question after the
+# team's reply waited for nobody (25 Dec 2026). The shop sets it (step_back_minutes); this is the default.
+HUMAN_HANDOFF = timedelta(minutes=30)
+STEP_BACK_RANGE = (5, 24 * 60)
+
+
+def step_back(settings: Optional[dict]) -> timedelta:
+    try:
+        minutes = int((settings or {}).get("step_back_minutes") or 0)
+    except (TypeError, ValueError):
+        minutes = 0
+    if not minutes:
+        return HUMAN_HANDOFF
+    return timedelta(minutes=max(STEP_BACK_RANGE[0], min(STEP_BACK_RANGE[1], minutes)))
 
 # "i'm interested" is a lead, and came back as engagement — which never auto-replies,
 # so the one message a business most wants answered fast waited for a person.
@@ -124,6 +135,7 @@ _REFUND_WANTED = (r"\b(want|need|give me|send me|waiting for|process)\b.{0,15}\b
 DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_reply_enabled": False,
     "confidence_threshold": 90,
+    "step_back_minutes": 30,
     # Comments are public, so a wrong auto-reply there is seen by everyone.
     "auto_reply_channels": {"dm": True, "comment": False},
     "business_hours": {
@@ -224,6 +236,7 @@ def normalize_settings(raw: Optional[dict]) -> dict:
         "auto_reply_enabled": bool(raw.get("auto_reply_enabled", False)),
         # Never below 50: under that, the model is guessing and the UI won't offer it.
         "confidence_threshold": max(50, min(99, threshold)),
+        "step_back_minutes": int(step_back(raw).total_seconds() // 60),
         "auto_reply_channels": {
             k: bool(channels_in.get(k, v)) for k, v in base["auto_reply_channels"].items()},
         "business_hours": {
@@ -309,7 +322,7 @@ async def save_settings(db, workspace_id: str, raw: dict, actor_id: str) -> dict
     stored = None
     # A screen that doesn't show a setting mustn't wipe it by saving: the alert emails,
     # the two fixed messages, the goal switch and the per-day hours keep their stored values when absent.
-    for key in ("alert_emails", "away_message", "ad_lead_welcome", "goal_enabled"):
+    for key in ("alert_emails", "away_message", "ad_lead_welcome", "goal_enabled", "step_back_minutes"):
         if key not in raw:
             stored = stored or await load_settings(db, workspace_id)
             fields.pop(key)
@@ -521,6 +534,8 @@ Return JSON with exactly these keys:
 - relationship: who is writing, judged from message_to_label and earlier_messages together. "customer" = anyone asking about, buying, using or complaining about what the business offers, or who could become a customer; "personal" = family, a friend or a partner writing privately to the person behind the business, about life, family, plans, favours or feelings rather than the business's products; "team" = a colleague, member of staff, freelancer or contractor of this business writing about its own internal work (tasks to do, content or designs to review or approve, reports, client lists, schedules, their pay), treating the business as their workplace; "unsure" = anything else, including a greeting, thanks, an emoji, a voice note or a short message that doesn't show who they are. When unsure, say "unsure": a customer wrongly called personal or team would never get an answer
 - relationship_sure: 0-100, how sure you are of relationship. Above 80 only when the words themselves show it (family terms or private plans for personal; internal tasks, reviews or reports for team)
 - wants_human: true ONLY if they ask to be put through to a human: a person, someone on the team, staff, a manager, the owner or customer care. Asking about, for, or how to use the business's own product or AI assistant (see product_and_assistant_names, e.g. "how can I access Jane?", "can I talk to Jane?") is NOT asking for a human, and neither is asking whether they are chatting with a bot
+- team_passed_back: false unless team_last_message is given (the last thing a PERSON on the team wrote in this chat). true when, in it, they hand the chat back to the assistant or tell the customer to carry on here with it ("Jane will help you from here", "our assistant will take it from here", "I'm done, you can continue with the bot"), or the customer's message now speaks to the assistant because the person said they were finished. A person simply answering, or saying goodbye, is not passing back
+- team_settled: false unless team_last_message is given. true when it settles what the person was handling (sent, fixed, refunded, booked, fully answered) and message_to_label doesn't reopen it (thanks, ok, an emoji or a new unrelated question). false when the customer is still unhappy, still waiting or asks more about it
 Do not infer age, gender, religion, ethnicity or any other personal trait."""
 
 
@@ -646,6 +661,8 @@ def coerce_classification(data: dict, text: str) -> dict:
         "exclusions": exclusions,
         "confidence": confidence,
         "rationale": str(data.get("rationale") or "")[:300],
+        "team_passed_back": data.get("team_passed_back") is True,
+        "team_settled": data.get("team_settled") is True,
         **sit.signals(data, text),
     }
 
@@ -661,14 +678,30 @@ def _mentions(names: list[str], text: str) -> bool:
     return any(re.search(r"\b" + re.escape(n.lower()) + r"\b", low) for n in names if n)
 
 
+def _by_a_person(m: dict) -> bool:
+    """Written by someone on the team (in the app or on the business phone), not by Jane or a machine."""
+    return (m.get("direction") == Direction.OUTBOUND.value and m.get("actor_id") != AGENT_ACTOR
+            and not m.get("approved_draft") and not m.get("automatic"))
+
+
+def _speaker(m: dict) -> str:
+    if m["direction"] == "inbound":
+        return "Customer"
+    return "Business (a person on the team)" if _by_a_person(m) else "Business"
+
+
 async def classify(text: str, history: list[dict], llm: Llm, assistant_names: Optional[list[str]] = None,
                    business: str = "") -> dict:
-    convo = "\n".join(f"{'Customer' if m['direction'] == 'inbound' else 'Business'}: {m['text']}"
-                      for m in history[-6:])
+    convo = "\n".join(f"{_speaker(m)}: {m['text']}" for m in history[-6:])
     names = list(assistant_names or [])
-    user = json.dumps({"business": business, "product_and_assistant_names": names,
-                       "earlier_messages": convo, "message_to_label": text})
-    cls = coerce_classification(await llm(_CLASSIFY_SYSTEM, user), text)
+    payload = {"business": business, "product_and_assistant_names": names,
+               "earlier_messages": convo, "message_to_label": text}
+    person = next((m for m in reversed(history[-12:]) if _by_a_person(m)), None)
+    if person and (person.get("text") or "").strip():
+        payload["team_last_message"] = person["text"][:600]
+    cls = coerce_classification(await llm(_CLASSIFY_SYSTEM, json.dumps(payload)), text)
+    if not person:
+        cls["team_passed_back"] = cls["team_settled"] = False
     if cls.get("wants_human") and not re.search(sit._WANTS_HUMAN, (text or "").lower()):
         # The model alone said "wants a person": believe it only when the words say so too.
         if not re.search(_PEOPLE, (text or "").lower()) or _mentions(names, text):
@@ -760,7 +793,8 @@ def chat_note(notes: str, with_team: str, client: bool = False) -> str:
                 "If the customer asks about one of those topics and the sources don't settle it, say in fresh words that "
                 "the team has it and will reply here, without a time (action \"answer\", unanswered []); if the team "
                 "already told them something about it, you may remind them of that. Hand off again only for something "
-                "new that needs a person.\n")
+                "new that needs a person. Add \"team_topic\" to your JSON: the name of the topic in with_the_team the "
+                "customer is asking about, exactly as written there, or \"\" when they asked about none of them.\n")
     if client:
         out += ("   - This person is ALREADY a customer. Help them like one: answer, sort out what they need, take an "
                 "order if they ask. Never invite them to sign up, start a trial, book a demo or get started, and never "
@@ -1053,6 +1087,7 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
         "text": reply,
         "action": action,
         "handoff_reason": handoff_reason,
+        "team_topic": str(data.get("team_topic") or "").strip()[:120] if with_team else "",
         "model": getattr(llm, "model", ""),
         "sources": [{"id": c, "label": known[c]["label"], "approved": known[c]["approved"]}
                     for c in cited],
@@ -1416,10 +1451,15 @@ def _aware(at: Optional[datetime]) -> Optional[datetime]:
     return at.replace(tzinfo=timezone.utc) if at and at.tzinfo is None else at
 
 
-def _handoff_since(conv: Optional[dict], at: datetime) -> datetime:
-    """Team-member replies older than this no longer count as a takeover: the last
-    24 hours, or since the owner handed the conversation back to URI if that is later."""
-    since = at - HUMAN_HANDOFF
+# The welcome and away messages stay off for a day after a person wrote: "we're closed" an hour after the
+# owner was chatting would read oddly, whatever Jane's own step-back is.
+_FIXED_STEP_BACK = {"step_back_minutes": 24 * 60}
+
+
+def _handoff_since(conv: Optional[dict], at: datetime, settings: Optional[dict] = None) -> datetime:
+    """Team-member replies older than this no longer count as a takeover: the shop's step-back time,
+    or since the chat was handed back to Jane if that is later."""
+    since = at - step_back(settings)
     resumed = _aware((conv or {}).get("agent_resumed_at"))
     return max(since, resumed) if resumed else since
 
@@ -1441,7 +1481,8 @@ def _looks_automatic(history: list[dict], at: datetime) -> bool:
     return (len(quick) >= 6 and quick[len(quick) // 2] < 4) or (len(long_ones) >= 6 and len(set(long_ones)) <= 2)
 
 
-def _activity(history: list[dict], at: datetime, conv: Optional[dict] = None) -> tuple[int, bool]:
+def _activity(history: list[dict], at: datetime, conv: Optional[dict] = None,
+              settings: Optional[dict] = None) -> tuple[int, bool]:
     outbound = [m for m in history if m["direction"] == Direction.OUTBOUND.value]
     auto_sent = sum(1 for m in outbound if m["actor_id"] == AGENT_ACTOR
                     and (_aware(m.get("received_at")) or at) > at - timedelta(hours=1))
@@ -1450,7 +1491,7 @@ def _activity(history: list[dict], at: datetime, conv: Optional[dict] = None) ->
     # Sending URI's draft unchanged is approving it, not taking the conversation over.
     human_replied = any(
         m["actor_id"] != AGENT_ACTOR and not m.get("approved_draft") and not m.get("automatic")
-        and (_aware(m.get("received_at")) or at) > _handoff_since(conv, at)
+        and (_aware(m.get("received_at")) or at) > _handoff_since(conv, at, settings)
         for m in outbound)
     return auto_sent, human_replied
 
@@ -1459,7 +1500,7 @@ def verdict(settings: dict, conv: dict, history: list[dict], cls: dict, draft: d
             at: Optional[datetime] = None) -> tuple[bool, str]:
     """The auto-reply decision for this conversation as it stands."""
     at = at or now()
-    return decide_auto_reply(settings, conv, cls, draft, *_activity(history, at, conv), at)
+    return decide_auto_reply(settings, conv, cls, draft, *_activity(history, at, conv, settings), at)
 
 
 # A message the agent can't answer still gets a reply: silence reads as being ignored. The line is
@@ -1486,7 +1527,7 @@ def should_hold(settings: dict, conv: dict, history: list[dict],
     every time they write: going quiet after "someone will get back to you" reads as being ignored.
     MAX_HOLDING_PER_HOUR only stops a loop."""
     at = at or now()
-    if gate(settings, conv, *_activity(history, at, conv), at):
+    if gate(settings, conv, *_activity(history, at, conv, settings), at):
         return False
     lately = [m for m in history if m["direction"] == Direction.OUTBOUND.value and m.get("holding")
               and (_aware(m.get("received_at")) or at) > at - timedelta(hours=1)]
@@ -1537,7 +1578,7 @@ async def _stay_out(db, workspace_id: str, conv: dict, message_id: str, settings
         return out
     rows = await _history(db, workspace_id, str(conv["_id"]))
     target = next((m for m in rows if m["id"] == message_id), None)
-    if not target or _activity(rows, now(), conv)[1]:
+    if not target or _activity(rows, now(), conv, settings)[1]:
         return out                              # a person is already in this chat
     reason = f"Labelled {why['label']}, so Jane leaves it to you"
     await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {"needs_human": True, "handoff_reason": reason}})
@@ -1639,7 +1680,7 @@ async def send_fixed_replies(db, workspace_id: str, conversation_id: str, settin
         {"conversation_id": conversation_id, "direction": Direction.OUTBOUND.value}
     ).to_list(500)
     if any(m.get("actor_id") not in (AGENT_ACTOR, None, "") and not m.get("approved_draft") and
-           (_aware(m.get("received_at")) or at) > _handoff_since(conv, at) for m in outbound):
+           (_aware(m.get("received_at")) or at) > _handoff_since(conv, at, _FIXED_STEP_BACK) for m in outbound):
         return []
     ident = await db[IDENTITIES].find_one({"_id": ObjectId(conv["contact_identity_id"])}) \
         if ObjectId.is_valid(conv.get("contact_identity_id", "")) else None
@@ -1723,7 +1764,7 @@ async def _to_a_person(db, workspace_id: str, conv: dict, message_id: str, setti
     if not target:
         return
     line = already_told
-    if not line and not waiting and not _activity(rows, now(), conv)[1]:
+    if not line and not waiting and not _activity(rows, now(), conv, settings)[1]:
         line = HOLDING_REPLIES["human"]
         try:
             record = await send_reply(db, workspace_id, str(conv["_id"]), line, idempotency_key=f"hold:{message_id}",
@@ -1799,9 +1840,12 @@ async def _tell_team(db, workspace_id: str, conv: dict, target: dict, note: dict
     if alert:
         # Several messages arriving together are processed side by side: only the run that
         # claims the alert sends it (five emails in two minutes, 15 Dec 2026).
+        # A hand-over a team reply cleared is null, and "handover.x": null doesn't match a null parent
+        # on every database: say so, or the next hand-over's alert is never claimed.
+        unclaimed = {"$or": [{"handover": None}, {"handover": {"$exists": False}}]} if not stored else \
+            {"handover.alerted_at": stored.get("alerted_at"), "handover.emailed_at": stored.get("emailed_at")}
         claimed = await db[CONVERSATIONS].update_one(
-            {"_id": conv["_id"], "handover.alerted_at": stored.get("alerted_at"),
-             "handover.emailed_at": stored.get("emailed_at")},
+            {"_id": conv["_id"], **unclaimed},
             {"$set": {"handover": record, team_topics.FIELD: topics}})
         if claimed is not None and not getattr(claimed, "modified_count", 1):
             alert = email = False
@@ -1814,6 +1858,19 @@ async def _tell_team(db, workspace_id: str, conv: dict, target: dict, note: dict
                              handover.alert_text(note, raw_text=target.get("raw_text", target.get("text", "")),
                                                  attachments=target.get("attachments"), told=told),
                              settings["alert_emails"], email=email)
+
+
+async def _follow_the_team(db, conv: dict, cls: dict) -> dict:
+    """Do what the team's last message says, as a colleague would: "Jane will help you from here" gives
+    the chat back to Jane at once, and a topic the team settled is no longer waiting on them."""
+    changes: dict[str, Any] = {}
+    if cls.get("team_passed_back"):
+        changes.update(agent_resumed_at=now(), agent_resumed_by="team_message", assignee_id="")
+    if cls.get("team_settled"):
+        changes.update({team_topics.FIELD: team_topics.settle_latest(conv), "handover": None,
+                        "needs_human": False, "handoff_reason": ""})
+    await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": changes})
+    return {**conv, **changes}
 
 
 async def _someone_answered(db, workspace_id: str, conversation_id: str, history: list[dict]) -> bool:
@@ -1858,6 +1915,8 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
         return await _stay_out(db, workspace_id, fresh, result["target"]["id"], settings, why)
     if await _someone_answered(db, workspace_id, conversation_id, history):
         return {"status": "answered_by_person"}
+    if cls.get("team_passed_back") or cls.get("team_settled"):
+        conv = await _follow_the_team(db, fresh, cls)
 
     result["llm"] = roles(llm)["reply"]
     send, reason = verdict(settings, conv, history, cls, draft)
@@ -1981,6 +2040,18 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
                   "Jane answered what she could; a person should confirm the rest")
         note = await _hand_over(db, workspace_id, result, reason, said=draft["text"])
         await _tell_team(db, workspace_id, conv, result["target"], note, reason, draft["text"], settings)
+    elif accepted and draft.get("team_topic") and not waiting:
+        # Back on something the team has, after they replied: Jane said it's with them, and they hear
+        # it in the app, so the customer isn't left chasing nobody.
+        name = await _customer_name(db, conv)
+        topic = next((x for x in team_topics.active(conv) if x.get("title") == draft["team_topic"]),
+                     (team_topics.active(conv) or [{}])[-1])
+        note = {"title": f"{name} asked again: {topic.get('title') or draft['team_topic']}"[:90],
+                "summary": topic.get("summary", ""), "next_step": "Open the chat and reply to them.", "new": False}
+        await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {
+            "needs_human": True, "handoff_reason": "Asked again about something the team has"}})
+        await _tell_team(db, workspace_id, conv, result["target"], note, "Asked again about something the team has",
+                         draft["text"], settings, escalate=False)
     elif accepted and waiting and handover.should_alert(waiting, False, False):
         # They are still writing and nobody has picked it up.
         name = await _customer_name(db, conv)
@@ -2160,7 +2231,7 @@ async def _ask_to_wait(db, workspace_id: str, conv: dict, message_id: str, trans
     if conv.get("assignee_id") or handover.open_handover(conv):
         return
     rows = await _history(db, workspace_id, str(conv["_id"]))
-    if _activity(rows, now(), conv)[1]:
+    if _activity(rows, now(), conv, await load_settings(db, workspace_id))[1]:
         return
     try:
         await send_reply(db, workspace_id, str(conv["_id"]), WAIT_LINE, idempotency_key=f"wait:{message_id}",
