@@ -2018,6 +2018,30 @@ async def _owner_of(db, workspace_id: str) -> str:
     return (brand or {}).get("owner_user_id", "")
 
 
+# A person who answered in the chat this recently is still there: an email would only interrupt them.
+IN_CHAT_FOR = timedelta(minutes=30)
+# Each reply from the team closes the hand-over, so in a live back-and-forth every customer message
+# opened a new one and emailed again (8 emails in 17 minutes, 24 Dec 2026). At most one email per chat
+# in this window; everything else still reaches the app's bell.
+EMAIL_GAP = timedelta(hours=2)
+
+
+async def _email_worth_it(db, workspace_id: str, user_id: str, conv: dict) -> bool:
+    cid = str(conv["_id"])
+    at = now()
+    person = await db[MESSAGES].find_one({
+        "workspace_id": workspace_id, "conversation_id": cid, "direction": Direction.OUTBOUND.value,
+        # Replies typed on the business phone come back with no sender id: they count too.
+        "actor_id": {"$ne": AGENT_ACTOR}, "automatic": {"$ne": True},
+        "received_at": {"$gte": at - IN_CHAT_FOR}})
+    if person:
+        return False
+    emailed = await db["notifications"].find_one({
+        "user_id": user_id, "metadata.event": "inbox_needs_reply", "metadata.dedupe_key": cid,
+        "created_at": {"$gte": (at - EMAIL_GAP).replace(tzinfo=None)}})
+    return not emailed
+
+
 async def notify_needs_reply(db, workspace_id: str, conv: dict, title: str, message: str,
                              also_email: Optional[list[str]] = None, email: bool = True) -> None:
     """Tell the business a customer is waiting on a person. When to tell them, and that it isn't
@@ -2031,6 +2055,8 @@ async def notify_needs_reply(db, workspace_id: str, conv: dict, title: str, mess
         return
     base = (app_settings.WEB_APP_URL or "https://www.urisocial.com").strip("'\"").rstrip("/")
     link = f"{base}/workspace/?tab=messages&conversation={conv['_id']}"
+    if email and not await _email_worth_it(db, workspace_id, user_id, conv):
+        email = False
     if not email:
         try:
             await brand_notifier.notify_in_app(db, user_id, workspace_id, "inbox_needs_reply", title, message,
