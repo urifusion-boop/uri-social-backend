@@ -137,3 +137,22 @@ def for_jane(conv: Optional[dict], at: Optional[datetime] = None) -> str:
             line += " Nobody on the team has replied about this yet."
         lines.append(line)
     return "\n".join(lines)
+
+
+def mark_done(conv: Optional[dict], topic_id: str, at: Optional[datetime] = None) -> Optional[list[dict]]:
+    """Someone on the team marked one topic done in the app. None when there is no such open topic."""
+    at = at or _now()
+    rows = topics(conv)
+    hit = next((t for t in rows if t.get("id") == topic_id and t.get("status") != DONE), None)
+    if not hit:
+        return None
+    hit["status"], hit["done_at"] = DONE, at
+    return rows
+
+
+def shown(conv: Optional[dict], at: Optional[datetime] = None) -> list[dict]:
+    """The open topics as the chat screen shows them, oldest first."""
+    return [{"id": t.get("id", ""), "title": t.get("title") or "A question", "summary": t.get("summary", ""),
+             "status": t.get("status", WITH_TEAM), "opened_at": t.get("opened_at"), "last_at": t.get("last_at"),
+             "team_said": [s for s in t.get("team_said") or [] if s.get("text")][-KEEP_SAID:]}
+            for t in active(conv, at)]

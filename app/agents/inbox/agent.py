@@ -2363,6 +2363,25 @@ def schedule(coro) -> None:
     task.add_done_callback(_PENDING.discard)
 
 
+def who_is_talking(settings: dict, conv: dict, history: list[dict], at: Optional[datetime] = None) -> dict:
+    """For the chat screen: is Jane answering, is a person in the chat (and until when Jane stays out),
+    or is Jane off here and why. Uses the same rules as the reply itself."""
+    at = at or now()
+    if conv.get("assignee_id"):
+        return {"by": "person", "until": None, "why": "Assigned to a team member"}
+    auto_sent, human_replied = _activity(history, at, conv, settings)
+    if human_replied:
+        since = _handoff_since(conv, at, settings)
+        last = max((_aware(m.get("received_at")) for m in history if _by_a_person(m)
+                    and (_aware(m.get("received_at")) or at) > since), default=None)
+        return {"by": "person", "until": (last + step_back(settings)) if last else None,
+                "why": "A team member is in this chat"}
+    blocked = gate(settings, conv, auto_sent, False, at)
+    if blocked:
+        return {"by": "off", "until": None, "why": blocked}
+    return {"by": "jane", "until": None, "why": ""}
+
+
 async def hand_back(db, workspace_id: str, conversation_id: str, actor_id: str) -> bool:
     """Give a conversation back to URI: earlier team-member replies and any assignee
     stop blocking auto-replies. Only the next customer message is answered; nothing is
