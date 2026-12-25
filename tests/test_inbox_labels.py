@@ -304,3 +304,15 @@ def test_picked_people_are_labelled_with_their_chats(w):
     assert row["label"] == "Personal"
     with pytest.raises(HTTPException):
         run(workdesk.add_people(people="", label="Personal", picked=[], db=w.db, brand_ctx=CTX))
+
+
+def test_a_reply_from_the_phone_is_kept_on_what_the_team_has_and_resolving_settles_it(w):
+    from app.agents.inbox import team_topics
+    _, conv = w.message(STRANGER, "Can I speak to someone")
+    assert team_topics.active(conv)
+    w.from_phone("smb_message_echoes", _echo(STRANGER, "Hi, it's me. Call you at 5"))
+    conv = run(w.db[CONVERSATIONS].find_one({"_id": conv["_id"]}))
+    topic = team_topics.active(conv)[-1]
+    assert topic["status"] == team_topics.TEAM_REPLIED and topic["team_said"][0]["text"] == "Hi, it's me. Call you at 5"
+    run(workdesk.update_desk(str(conv["_id"]), body={"status": "resolved"}, db=w.db, brand_ctx=CTX))
+    assert team_topics.active(run(w.db[CONVERSATIONS].find_one({"_id": conv["_id"]}))) == []

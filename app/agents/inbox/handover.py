@@ -44,7 +44,7 @@ Return JSON:
 - title: the subject of the alert to the business, at most 60 characters. Who and what they want, e.g. "Tolu wants to buy the Pro Plan" or "Ada says her order hasn't arrived". Use customer_name exactly as given.
 - summary: 1 to 3 short sentences to the business owner, like a colleague telling them what is going on: what the customer wants, anything from the chat that matters, and what is missing. Only what the chat shows.
 - next_step: one short sentence telling the owner what to do, starting with a verb, e.g. "Send them the payment details." Never tell them to promise anything.
-- new: true if this message brings something already_told_team doesn't cover; false if it only repeats or chases it. true when already_told_team is empty.
+- new: true if this message brings something already_told_team and team_already_has don't cover; false if it only repeats, chases or adds to one of them. true when both are empty.
 
 Plain, warm, everyday English for title, summary and next_step. No dashes as punctuation, no buzzwords, no system words (escalation, handoff, intent, spam, confidence, flagged, AI draft). Files are called "Attachment 1", "Attachment 2" and so on, as in attachments; mention what one shows in a few words only when it matters."""
 
@@ -178,11 +178,12 @@ def fallback_alert(name: str, reason: str) -> dict:
 async def compose(llm: Optional[Llm], *, name: str, text: str, raw_text: str, attachments: Optional[list],
                   history: list[dict], notes: str, reason: str, business: str, language: str = "en",
                   kind: str = "question", earlier: Optional[dict] = None, said: str = "",
-                  banned: Optional[list[str]] = None) -> dict:
+                  banned: Optional[list[str]] = None, team_has: str = "") -> dict:
     """{"customer_line", "title", "summary", "next_step", "new"}; always usable, even with no model.
-    said: what Jane has already told the customer about this, when her reply went out."""
+    said: what Jane has already told the customer about this, when her reply went out.
+    team_has: the topics the team already has in this chat (team_topics.for_jane)."""
     recent = [m["text"] for m in history if m.get("holding")]
-    out = {**fallback_alert(name, reason), "customer_line": fixed_line(kind, recent), "new": not earlier}
+    out = {**fallback_alert(name, reason), "customer_line": fixed_line(kind, recent), "new": not earlier and not team_has}
     if llm is None:
         return out
     convo = "\n".join(f"{'Customer' if m['direction'] == 'inbound' else 'Business'}: {m['text'][:500]}"
@@ -194,6 +195,8 @@ async def compose(llm: Optional[Llm], *, name: str, text: str, raw_text: str, at
         payload["notes_on_earlier_chat"] = notes
     if earlier:
         payload["already_told_team"] = earlier.get("summary", "")
+    if team_has:
+        payload["team_already_has"] = team_has
     if recent:
         payload["told_customer_before"] = recent[-1]
     if said:
@@ -212,7 +215,7 @@ async def compose(llm: Optional[Llm], *, name: str, text: str, raw_text: str, at
     title, summary, step = _clean(data.get("title"), 90), _clean(data.get("summary"), 500), _clean(data.get("next_step"), 200)
     if title and summary:
         out.update(title=title.rstrip("."), summary=summary, next_step=step or out["next_step"])
-    if earlier:
+    if earlier or team_has:
         out["new"] = data.get("new") is True
     return out
 
