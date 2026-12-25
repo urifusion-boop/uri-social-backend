@@ -28,7 +28,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.dependencies import get_active_brand_context, get_db_dependency
 
-from . import labels
+from . import labels, team_topics
 from .entities import AUDIT, CONVERSATIONS, IDENTITIES, Status, now
 
 router = APIRouter(prefix="/inbox", tags=["Unified Inbox — desk"])
@@ -125,6 +125,7 @@ async def update_desk(
         changes["status"] = status
         if status == Status.RESOLVED.value:
             changes["handover"] = None          # settled: the next message starts afresh
+            changes[team_topics.FIELD] = team_topics.all_done(conv)
             changes["resolved_at"] = now()
     if "queue" in body:
         queue = str(body["queue"] or "")
@@ -143,6 +144,7 @@ async def update_desk(
         if labels.has(changes, labels.PERSONAL) and not labels.has(conv, labels.PERSONAL):
             # A private chat isn't waiting on the team, and Jane's draft has no place in it.
             changes.update(needs_human=False, handoff_reason="", handover=None, ai_suggestion=None)
+            changes[team_topics.FIELD] = team_topics.all_done(conv)
     if "lead_stage" in body:
         stage = str(body["lead_stage"] or "")
         if stage not in LEAD_STAGES:
