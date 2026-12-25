@@ -31,7 +31,7 @@ from zoneinfo import ZoneInfo
 
 from bson import ObjectId
 
-from . import handover, labels, memory
+from . import handover, labels, memory, team_topics
 from . import situation as sit
 from . import voice
 from .entities import CONVERSATIONS, IDENTITIES, MESSAGES, OUTBOX, Direction, Kind, now
@@ -753,10 +753,13 @@ def chat_note(notes: str, with_team: str, client: bool = False) -> str:
                 "business: prices and policies come from the SOURCES as they are now. Don't bring up an old topic they "
                 "didn't mention.\n")
     if with_team:
-        out += ("   - with_the_team is what a person on the team is already looking at for this customer. Keep helping "
-                "with everything else as normal (action \"answer\"): new questions, greetings, thanks. If they ask about "
-                "that same thing and the sources don't settle it, say in fresh words that the team still has it and "
-                "will reply here, without a time (action \"answer\", unanswered []). Hand off again only for something "
+        out += ("   - with_the_team lists what people on the team are handling for this customer, each with what the team "
+                "has already told them. You are the colleague who keeps the rest of the chat going: help with everything "
+                "else as normal (action \"answer\"): new questions, greetings, thanks. Stay in line with what the team "
+                "said: never contradict it, never decide or add to it, and don't repeat their words as your own promise. "
+                "If the customer asks about one of those topics and the sources don't settle it, say in fresh words that "
+                "the team has it and will reply here, without a time (action \"answer\", unanswered []); if the team "
+                "already told them something about it, you may remind them of that. Hand off again only for something "
                 "new that needs a person.\n")
     if client:
         out += ("   - This person is ALREADY a customer. Help them like one: answer, sort out what they need, take an "
@@ -1358,7 +1361,7 @@ async def suggest(db, workspace_id: str, conversation_id: str, llm: Llm = openai
                           platform=conv.get("platform", "facebook"), business_name=ctx["business_name"],
                           profile=ctx["profile"], settings=settings, llms=steps, voice_for=ctx["voice_for"],
                           examples=ctx["examples"], notes=memory.as_text(remembered),
-                          with_team=(waiting or {}).get("summary", ""), client=labels.has(conv, labels.CLIENTS),
+                          with_team=team_topics.for_jane(conv) or (waiting or {}).get("summary", ""), client=labels.has(conv, labels.CLIENTS),
                           language_preference=conv.get("reply_language") or "")
     cls, situation, compiled, draft, brand_voice = (thought["classification"], thought["situation"],
                                                     thought["compiled"], thought["draft"], thought["brand_voice"])
@@ -1751,7 +1754,7 @@ async def _hand_over(db, workspace_id: str, result: dict, reason: str, said: str
         attachments=target.get("attachments"), history=result.get("earlier") or [], notes=result.get("notes", ""),
         reason=reason, business=result.get("business_name", ""), language=result.get("language", "en"),
         kind=holding_kind(cls, result.get("situation", "")), earlier=handover.open_handover(conv), said=said,
-        banned=result.get("banned"))
+        banned=result.get("banned"), team_has=team_topics.for_jane(conv))
 
 
 PAY_WITHOUT_DETAILS = "Customer wants to pay: add your payment details in Business details so Jane can send them"
@@ -1786,6 +1789,8 @@ async def _tell_team(db, workspace_id: str, conv: dict, target: dict, note: dict
     if earlier and fresh and earlier.get("summary") and note["summary"] not in earlier["summary"]:
         summary = f"{earlier['summary']} {note['summary']}"[-900:]
     alert = alert or email
+    topics = team_topics.noted(conv, title=note.get("title", ""), summary=summary, reason=reason,
+                               new=bool(note.get("new")) or not (earlier or team_topics.active(conv)))
     stored = (conv.get("handover") or {})
     record = {"summary": summary, "reason": reason, "told": told or (earlier or {}).get("told", ""),
               "at": (earlier or {}).get("at") or now(),
@@ -1797,13 +1802,13 @@ async def _tell_team(db, workspace_id: str, conv: dict, target: dict, note: dict
         claimed = await db[CONVERSATIONS].update_one(
             {"_id": conv["_id"], "handover.alerted_at": stored.get("alerted_at"),
              "handover.emailed_at": stored.get("emailed_at")},
-            {"$set": {"handover": record}})
+            {"$set": {"handover": record, team_topics.FIELD: topics}})
         if claimed is not None and not getattr(claimed, "modified_count", 1):
             alert = email = False
             current = ((await db[CONVERSATIONS].find_one({"_id": conv["_id"]}, {"handover": 1})) or {}).get("handover") or {}
             record = {**record, "alerted_at": current.get("alerted_at"), "emailed_at": current.get("emailed_at")}
     if not alert:
-        await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {"handover": record}})
+        await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {"handover": record, team_topics.FIELD: topics}})
         return
     await notify_needs_reply(db, workspace_id, conv, note["title"],
                              handover.alert_text(note, raw_text=target.get("raw_text", target.get("text", "")),
@@ -2222,8 +2227,10 @@ async def record_outcome(db, workspace_id: str, conversation_id: str,
                         "sent_len": len(sent_text.strip()),
                         # What the team actually said: Jane's examples for similar messages.
                         "sent_text": sent_text.strip()[:1000]}}})
+    # The wait is answered, but the topic stays: Jane must know what the customer was told.
     await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {
-        "ai_suggestion": None, "needs_human": False, "handoff_reason": "", "handover": None}})
+        "ai_suggestion": None, "needs_human": False, "handoff_reason": "", "handover": None,
+        team_topics.FIELD: team_topics.team_replied(conv, sent_text)}})
     return kind
 
 

@@ -17,7 +17,7 @@ from typing import Iterator, Optional
 
 import httpx
 
-from . import labels
+from . import labels, team_topics
 from .entities import CONVERSATIONS, IDENTITIES, MESSAGES, Delivery, Direction, Kind, Platform, now
 from .whatsapp import OBJECT, _text_of, _ts
 
@@ -120,6 +120,7 @@ async def record_reply(db, account: dict, m: dict) -> Optional[str]:
     changed: dict = {"last_activity_at": at}
     if not automatic:                           # a person has it: nothing is waiting on the team any more
         changed.update(needs_human=False, handoff_reason="", handover=None, ai_suggestion=None)
+        changed[team_topics.FIELD] = team_topics.team_replied(conv, doc["text"])
     await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": changed})
     return str(res.inserted_id)
 
