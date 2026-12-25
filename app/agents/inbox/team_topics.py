@@ -103,9 +103,31 @@ def all_done(conv: Optional[dict], at: Optional[datetime] = None) -> list[dict]:
     return rows
 
 
+def settle_latest(conv: Optional[dict], at: Optional[datetime] = None) -> list[dict]:
+    """The team settled what they were handling: the newest open topic is done."""
+    at = at or _now()
+    rows = topics(conv)
+    still = active({FIELD: rows}, at)
+    if still:
+        for t in rows:
+            if t.get("id") == still[-1].get("id"):
+                t["status"], t["done_at"] = DONE, at
+    return rows
+
+
+def recently_settled(conv: Optional[dict], at: Optional[datetime] = None) -> list[dict]:
+    at = at or _now()
+    return [t for t in topics(conv) if t.get("status") == DONE and t.get("team_said")
+            and (_aware(t.get("done_at")) or at) > at - STALE_AFTER]
+
+
 def for_jane(conv: Optional[dict], at: Optional[datetime] = None) -> str:
     """What the team has, in words for Jane's prompt ("with_the_team"), or ""."""
     lines = []
+    for t in recently_settled(conv, at)[-2:]:
+        said = [s.get("text", "") for s in t.get("team_said") or [] if s.get("text")]
+        lines.append(f"- Settled by the team: {t.get('title') or 'A question'}. They told the customer: "
+                     + " / ".join(f'"{s}"' for s in said[-2:]))
     for t in active(conv, at):
         line = f"- {t.get('title') or 'A question'}: {t.get('summary') or ''}".strip()
         said = [s.get("text", "") for s in t.get("team_said") or [] if s.get("text")]
