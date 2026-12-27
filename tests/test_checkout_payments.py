@@ -397,7 +397,7 @@ def test_nothing_online_unless_the_business_turned_it_on(env):
     _, order, url = start(env)
     details(env, url)
     body = place(env, url).json()
-    assert body["pay"]["online"] is None and body["pay"]["methods"][0]["account_number"] == "0123456789"
+    assert body["pay"]["online"] is None and body["pay"]["methods"] == [] and body["pay"]["state"] == "unavailable"
     assert pay(env, url, "card").status_code == 409 and not env.squad.calls
 
 

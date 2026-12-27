@@ -24,8 +24,8 @@ from .payments.base import ANY, FAILED, Ask, PaymentError
 from .payments.fee import uri_fee
 
 LEDGER, ACCOUNTS, PAYINS = "uri_fees", "uri_fee_accounts", "uri_fee_payments"
-LIMIT = 1_000_000                               # kobo owed at which direct transfer pauses
-AFTER = timedelta(days=30)                      # or once a fee is this old
+LIMIT = 1_000_000                               # shown on the page only; nothing pauses since every payment goes through Squad
+AFTER = timedelta(days=30)
 LEAST = 10_000                                  # too little to be worth a payment, or a pause
 CURRENCY = "NGN"
 MINUTES, SPARE, GIVE_UP = 30, timedelta(minutes=10), timedelta(hours=24)
@@ -119,34 +119,20 @@ async def _recount(db, business_id: str) -> None:
     raise RuntimeError(f"fees for {business_id} kept changing")     # the outbox tries again
 
 
-def _paused(account: dict, now: datetime) -> bool:
-    balance, at = account.get("balance", 0), account.get("due_since")
-    return balance >= LIMIT or bool(balance >= LEAST and at and at.replace(tzinfo=None) <= (now - AFTER).replace(tzinfo=None))
-
-
-async def direct_allowed(db, business_id: str) -> bool:
-    """May customers be shown the shop's own ways to be paid? The one place that decides it, for the order page and Jane."""
-    return settings.CHECKOUT_DIRECT_TRANSFER and not await behind(db, business_id)
-
-
-async def behind(db, business_id: str) -> bool:
-    """Owes too much, or for too long. Money that reaches the shop without passing a payment company waits until it's paid."""
-    return since() is not None and _paused(await db[ACCOUNTS].find_one({"_id": business_id}) or {}, utcnow())
-
-
 async def statement(db, business_id: str, can_pay: bool, before: str = "") -> dict:
     start = since()
     if start is None:
         return {"available": False}
     await refresh(db, business_id)
-    a, now = await db[ACCOUNTS].find_one({"_id": business_id}) or {}, utcnow()
+    a = await db[ACCOUNTS].find_one({"_id": business_id}) or {}
     last = await db[LEDGER].find_one({"_id": before, "business_id": business_id}) if before else None
     older = {"$or": [{"at": {"$lt": last["at"]}}, {"at": last["at"], "_id": {"$lt": last["_id"]}}]} if last else {}
     rows = await db[LEDGER].find({"business_id": business_id, **older}).sort([("at", -1), ("_id", -1)]).to_list(PAGE + 1)
     company = await accounts.provider()
-    balance, at = a.get("balance", 0), a.get("due_since")
-    return {"available": True, "balance": balance, "limit": LIMIT, "days": AFTER.days, "paused": _paused(a, now),
-            "direct": settings.CHECKOUT_DIRECT_TRANSFER, "pause_at": iso(at + AFTER) if at and balance >= LEAST else None,
+    balance = a.get("balance", 0)
+    return {"available": True, "balance": balance, "limit": LIMIT, "days": AFTER.days, "paused": False,
+            # Nothing is paused any more: every payment goes through Squad. Kept for pages from before.
+            "direct": False, "pause_at": None,
             "can_pay": can_pay and balance >= LEAST and company is not None, "can_edit": can_pay, "test": bool(company and company.test),
             "lines": [{"id": r["_id"], "kind": r["kind"], "order_number": r.get("order_number", ""), "sale": r.get("sale", 0), "fee": r.get("fee", 0),
                        "taken": r.get("taken", 0), "amount": r["amount"], "at": iso(r["at"])} for r in rows[:PAGE]],
@@ -233,29 +219,10 @@ async def heard(db, payload: Any) -> None:
 
 
 async def sweep(db) -> None:
-    """Payments whose page was closed, and shops that have just reached the limit."""
+    """Payments whose page was closed."""
     now = utcnow()
     for p in await db[PAYINS].find({"online.next_check_at": {"$lte": now}}).sort("online.next_check_at", 1).to_list(60):
         try:
             await _check(db, p)
         except Exception as e:
             print(f"[Fees] {p['_id']} not settled: {type(e).__name__}: {e}", flush=True)
-    if since() is None or not settings.CHECKOUT_DIRECT_TRANSFER:
-        return
-    due = {"$or": [{"balance": {"$gte": LIMIT}}, {"balance": {"$gte": LEAST}, "due_since": {"$lte": now - AFTER}}]}
-    for a in await db[ACCOUNTS].find({**due, "told": {"$ne": True}}).to_list(100):
-        if (await db[ACCOUNTS].update_one({"_id": a["_id"], "told": {"$ne": True}}, {"$set": {"told": True}})).modified_count:
-            await _tell_owner(db, a["_id"], a["balance"])
-    await db[ACCOUNTS].update_many({"told": True, "$nor": due["$or"]}, {"$set": {"told": False}})
-
-
-async def _tell_owner(db, business_id: str, balance: int) -> None:
-    try:
-        from app.agents.inbox.agent import _owner_of
-        from app.services.brand_notifier import notify_in_app
-        if user_id := await _owner_of(db, business_id):
-            await notify_in_app(db, user_id, business_id, "uri_fees", "Pay your Uri fees to turn direct transfer back on",
-                                f"You owe ₦{balance / 100:,.0f}. Until it's paid, customers don't see your own bank details. "
-                                "Pay it in Business details, under Payments.", "/workspace")
-    except Exception as e:                      # the page says it too
-        print(f"[Fees] {business_id} not told: {type(e).__name__}: {e}", flush=True)
