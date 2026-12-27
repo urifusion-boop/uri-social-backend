@@ -156,8 +156,9 @@ async def handle(db, conv: dict, message: dict, transport=None) -> Optional[dict
             return None                                         # Jane or the team takes it from the words
         what = name + (f" ({chosen['variant']['name']})" if chosen["variant"] else "")
         count = sum(x["quantity"] for x in bag["lines"])
-        total = _money(bag["total"], bag["currency"])
-        text = f"{what} is in your bag. " + (f"You have {count} items, {total} in total." if count > 1 else f"The total is {total}.")
+        # What the items come to. Delivery and the processing fee are added on the order page, never spelled out here.
+        total = _money(bag["subtotal"] - bag["discount_total"], bag["currency"])
+        text = f"{what} is in your bag. " + (f"You have {count} items, {total} so far." if count > 1 else f"That's {total}.")
         link = checkout_link(bag)
         text += f" You can finish your order here:\n{link}" if link else " Reply yes to confirm."
         extras = {"link_label": "Check out"}

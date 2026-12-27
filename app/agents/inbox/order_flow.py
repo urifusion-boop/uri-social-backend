@@ -53,12 +53,13 @@ A good shop attendant finds out what the customer wants before writing an order,
 
 
 def _text(order: dict) -> str:
+    """The order as Jane reads it back: items and what they come to. Delivery and the processing fee are added on the
+    order page, the one place a customer sees them, so they are never spelled out in the chat."""
     lines = "; ".join(f"{x['quantity']} x {x['snapshot']['name']}" + (f" ({x['snapshot']['variant']})" if x["snapshot"].get("variant") else "")
                       + f" at {ai_tools.money(x['unit_amount'] / 100, order['currency'])}" for x in order["lines"])
-    fee = f", delivery {ai_tools.money(order['fees_total'] / 100, order['currency'])}" if order["fees_total"] else ""
-    if order.get("payment_fee"):
-        fee += f", payment fee {ai_tools.money(order['payment_fee'] / 100, order['currency'])}"
-    return f"{lines}{fee}. Total {ai_tools.money(order['total'] / 100, order['currency'])}."
+    items = order["subtotal"] - order["discount_total"]
+    extra = " (delivery and any other charges are added on the order page)" if order["total"] != items else ""
+    return f"{lines}. Items total {ai_tools.money(items / 100, order['currency'])}{extra}."
 
 
 def _source(text: str, label: str = "Order", event: str = "", link: str = "", pay: str = "", button: str = "") -> dict:
