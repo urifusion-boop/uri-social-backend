@@ -145,6 +145,18 @@ def bag(env, cid):
     return run(env.db[ORDERS].find({"source_ref": cid}).to_list(9))
 
 
+@pytest.mark.payment_fee
+def test_the_bag_message_gives_what_the_items_come_to_and_never_a_fee(out):
+    """The processing fee is a line in the order page's totals, never something the chat spells out."""
+    shoe, cid = item(out, initial_quantity=5), chat(out)
+    tap(out, cid, f"uri:buy:{shoe['id']}")
+    order, = bag(out, cid)
+    assert order["payment_fee"] > 0 and order["total"] > 4_500_000, "the shop lets customers pay the fee"
+    text = out.sent[-1][1]
+    assert "That's ₦45,000." in text and "fee" not in text.lower()
+    assert f"₦{order['total'] // 100:,}" not in text, "the total with the fee shows only on the order page"
+
+
 def test_buy_now_makes_the_bag_and_sends_the_checkout_button(out):
     shoe, cid = item(out, initial_quantity=5), chat(out)
     got, mid = tap(out, cid, f"uri:buy:{shoe['id']}")
