@@ -139,16 +139,17 @@ def test_things_that_are_not_delivered_need_no_address(env):
 
 # ── placing it ───────────────────────────────────────────────────────────────
 
-def test_placing_holds_the_stock_and_shows_how_to_pay_the_shop(env):
+def test_the_shops_own_bank_account_is_never_offered(env):
+    """Every payment goes through Squad: saved bank details stay in the shop's settings but customers never see them."""
     bank(env)
     shoe, order, url = start(env)
     details(env, url)
     done = place(env, url).json()
-    assert done["status"] == "confirmed" and done["pay"]["state"] == "ready" and done["pay"]["methods"][0]["account_number"] == "0123456789"
-    assert done["pay"]["reference"] == "ORD-00001" and stock_of(env, shoe["id"])["available"] == 1
+    assert done["status"] == "confirmed" and done["pay"]["methods"] == [] and done["pay"]["note"] == "" and done["pay"]["reference"] == ""
+    assert done["pay"]["state"] == "unavailable", "no Squad payouts yet, so there is no way to pay"
     again = place(env, url)
     full = get(env, order["id"])
-    assert again.status_code == 200 and len(full["payments"]) == 1 and full["paid_amount"] == 0 and full["delivery"]["address"] == ADA["address"]
+    assert again.status_code == 200 and full["payments"] == [] and full["paid_amount"] == 0 and full["delivery"]["address"] == ADA["address"]
 
 
 def test_a_new_price_is_shown_before_it_is_agreed(env):
@@ -162,10 +163,10 @@ def test_a_new_price_is_shown_before_it_is_agreed(env):
     assert place(env, url, 5_000_000).json()["total"] == 5_000_000
 
 
-def test_without_saved_payment_details_the_page_says_the_shop_will_send_them(env):
+def test_without_online_payments_the_page_says_the_shop_cant_take_payment_yet(env):
     _, order, url = start(env)
     details(env, url)
-    assert place(env, url).json()["pay"]["state"] == "shop_sends"
+    assert place(env, url).json()["pay"]["state"] == "unavailable"
     assert get(env, order["id"])["payments"] == []
 
 
@@ -196,17 +197,25 @@ def test_a_price_quoted_by_the_shop_is_the_price_paid(env):
     assert done.status_code == 200 and done.json()["total"] == 12_000_000
 
 
-def test_saying_i_have_paid_never_marks_it_paid(env):
+def test_i_have_paid_is_gone_and_never_marks_it_paid(env):
     bank(env)
     _, order, url = start(env)
-    assert env.post(f"{url}/payment-sent").status_code == 409
     details(env, url)
     place(env, url)
-    assert env.post(f"{url}/payment-sent").json()["pay"]["state"] == "claimed"
-    env.post(f"{url}/payment-sent")
+    res = env.post(f"{url}/payment-sent")
+    assert res.status_code == 410 and res.json()["detail"]["reason"] == "no_claim"
     full = get(env, order["id"])
-    assert full["payment_status"] == "pending" and full["paid_amount"] == 0
-    assert [e["type"] for e in env.get(f"/orders/{order['id']}/events").json()["events"]].count("payment_claimed") == 1
+    assert full["payment_status"] != "paid" and full["paid_amount"] == 0 and not full.get("payment_claimed_at")
+    assert "payment_claimed" not in [e["type"] for e in env.get(f"/orders/{order['id']}/events").json()["events"]]
+    assert not [t for t, _ in env.alerts if t.startswith("Payment sent")]
+
+
+def test_an_order_that_said_i_have_paid_before_keeps_saying_so(env):
+    _, order, url = start(env)
+    details(env, url)
+    place(env, url)
+    run(env.db.orders.update_one({"_id": order["id"]}, {"$set": {"payment_claimed_at": service.utcnow()}}))
+    assert env.get(url).json()["pay"]["state"] == "claimed"
 
 
 def test_a_placed_order_cannot_be_changed_from_the_page(env):
@@ -259,14 +268,14 @@ def chat(env):
     return str(cid)
 
 
-def test_the_team_is_told_when_it_is_placed_and_when_payment_is_sent(env):
+def test_the_team_is_told_when_it_is_placed(env):
     bank(env)
     cid = chat(env)
     _, _, url = start(env, source_ref=cid)
     details(env, url)
     place(env, url)
-    env.post(f"{url}/payment-sent")
-    assert [t for t, _ in env.alerts] == ["New order ORD-00001", "Payment sent for ORD-00001?"]
+    assert [t for t, _ in env.alerts] == ["New order ORD-00001"]
+    assert "payout account" in env.alerts[0][1], "no Squad payouts: the team is told how to start taking payments"
     assert run(env.db[CONVERSATIONS].find_one({}))["needs_human"]
     note = next(n for n in run(env.db.order_notifications.find({}).to_list(9)) if n["kind"] == "confirmed")
     assert "https://shop.test/order/?t=" in note["text"] and "payment details shortly" not in note["text"]

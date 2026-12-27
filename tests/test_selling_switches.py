@@ -1,4 +1,4 @@
-"""The shop's switches for buying: pause checkout, buying on each chat app, and paying on delivery."""
+"""The shop's switches for buying: pause checkout and buying on each chat app. Paying on delivery was taken away."""
 from datetime import timedelta
 
 import pytest
@@ -70,7 +70,7 @@ def test_a_placed_order_can_still_be_paid_while_paused(env):
     place(env, url)
     switch(env, paused=True)
     page = env.get(url).json()
-    assert page["stopped"] == "" and page["pay"]["methods"], "what was agreed before the pause stands"
+    assert page["stopped"] == "" and page["pay"] is not None and page["pay"]["state"] != "shop_first", "what was agreed before the pause stands"
 
 
 def test_buying_can_be_off_on_one_chat_app_only(env):
@@ -104,33 +104,24 @@ def placed(env, **over):
     return shoe, order, url
 
 
-def test_pay_on_delivery_is_only_offered_when_the_shop_allows_it(env):
+def test_pay_on_delivery_cannot_be_turned_on(env):
+    """Every payment goes through Squad, so the switch is gone: it reads off and turning it on is refused."""
+    res = env.put("/checkout-settings/selling", json={"on_delivery": True})
+    assert res.status_code == 422 and "Squad" in str(res.json()["detail"])
+    run(env.db["checkout_chat_settings"].update_one({"_id": "b1"}, {"$set": {"on_delivery": True}}, upsert=True))
+    assert env.get("/checkout-settings/selling").json()["on_delivery"] is False, "an old saved switch counts as off"
+    assert switch(env, on_delivery=False)["on_delivery"] is False, "sending it off is fine"
     _, order, url = placed(env)
-    assert env.get(url).json()["pay"]["on_delivery"] == "" and env.post(f"{url}/pay-on-delivery").status_code == 409
-    switch(env, on_delivery=True)
-    pay = env.get(url).json()["pay"]
-    assert pay["state"] == "ready" and pay["on_delivery"] == "delivery", "it's a way to pay even with no bank details saved"
+    assert env.get(url).json()["pay"]["on_delivery"] == ""
+    res = env.post(f"{url}/pay-on-delivery")
+    assert res.status_code == 410 and not get(env, order["id"]).get("pay_on_delivery")
+    assert "pay_on_delivery" not in events(env, order["id"])
 
 
-def test_choosing_it_keeps_the_items_for_the_customer_and_the_order_never_lapses(env):
-    switch(env, on_delivery=True)
-    shoe, order, url = placed(env)
-    got = env.post(f"{url}/pay-on-delivery").json()
-    assert got["pay"]["state"] == "on_delivery" and got["status"] == "confirmed"
-    assert env.post(f"{url}/pay-on-delivery").status_code == 200, "a second tap is fine"
-    full = get(env, order["id"])
-    assert full["pay_on_delivery"] and full["payment_due_at"] is None and full["paid_amount"] == 0
-    assert stock_of(env, shoe["id"])["on_hand"] == 2, "sold from stock, so nobody else can buy it"
-    assert events(env, order["id"]).count("pay_on_delivery") == 1
-    assert any("Pay on delivery" in t for t, _ in env.alerts), "the team is told to collect the money"
-    run(service.expire_due(env.db, "b1", utcnow() + timedelta(days=30)))
-    assert get(env, order["id"])["status"] == "confirmed"
-
-
-def test_the_shop_records_the_money_before_it_is_delivered_and_uri_counts_the_sale(env):
-    switch(env, on_delivery=True)
+def test_an_order_that_chose_it_before_is_still_collected_and_counted(env):
     _, order, url = placed(env)
-    env.post(f"{url}/pay-on-delivery")
+    run(env.db[ORDERS].update_one({"_id": order["id"]}, {"$set": {"pay_on_delivery": True, "payment_due_at": None}}))
+    assert env.get(url).json()["pay"]["state"] == "on_delivery"
     assert env.post(f"/orders/{order['id']}/next-step", json={"status": "fulfilled"}).status_code == 409, "not delivered before it's paid"
     total = get(env, order["id"])["total"]
     assert env.post(f"/orders/{order['id']}/payments", json={"amount": total}).status_code == 200
@@ -141,53 +132,7 @@ def test_the_shop_records_the_money_before_it_is_delivered_and_uri_counts_the_sa
     assert line and line["amount"] == 90_000, "2% of the items, as with any other sale"
 
 
-def test_cancelling_it_puts_the_stock_back(env):
-    switch(env, on_delivery=True)
-    shoe, order, url = placed(env)
-    env.post(f"{url}/pay-on-delivery")
-    env.post(f"/orders/{order['id']}/cancel", json={"reason": "No answer"})
-    assert stock_of(env, shoe["id"])["on_hand"] == 3
-
-
-def test_never_for_services_or_while_the_shop_owes_uri(env, monkeypatch):
-    switch(env, on_delivery=True)
-    guide = item(env, name="Guide", sku="G", item_type="digital", availability_type="unlimited", initial_quantity=None)
-    _, _, url = start(env, shoe=guide)
-    details(env, url, method="", address="")
-    place(env, url)
-    assert env.get(url).json()["pay"]["on_delivery"] == ""
-    _, _, url = placed(env)
-
-    async def owes(db, business_id):
-        return True
-    monkeypatch.setattr(fees, "behind", owes)
-    assert env.get(url).json()["pay"]["on_delivery"] == "" and env.post(f"{url}/pay-on-delivery").status_code == 409
-
-
-def test_paying_when_collecting_a_pickup(env):
-    from app.agents.inbox import business
-    run(business.save(env.db, "b1", {"delivery": {"pickup": "18 Herbert Macaulay Way"}}))
-    switch(env, on_delivery=True)
-    shoe = item(env, sku="P")
-    _, order, url = start(env, shoe=shoe)
-    details(env, url, method="pickup", address="")
-    place(env, url)
-    assert env.get(url).json()["pay"]["on_delivery"] == "pickup"
-    assert env.post(f"{url}/pay-on-delivery").json()["pay"]["state"] == "on_delivery"
-
-
 @pytest.mark.payment_fee
-def test_paying_on_delivery_takes_squads_part_of_the_fee_off(env):
-    switch(env, on_delivery=True)
-    got = env.get("/checkout-settings/selling").json()
-    assert got["fees_on_customer"] is True, "customers pay the fees unless the shop says otherwise"
-    _, order, url = placed(env)
-    before = get(env, order["id"])
-    assert before["payment_fee"] > 0 and before["total"] == before["subtotal"] + before["fees_total"] + before["payment_fee"]
-    env.post(f"{url}/pay-on-delivery")
-    after = get(env, order["id"])
-    items = before["subtotal"] - before["discount_total"]
-    assert after["payment_fee"] == min(items * 2 // 100, 200_000) // 100 * 100 + (100 if min(items * 2 // 100, 200_000) % 100 else 0), \
-        "only Uri's part is left: cash at the door doesn't go through Squad"
-    assert after["total"] == after["due_amount"] == before["total"] - before["payment_fee"] + after["payment_fee"]
+def test_customers_pay_the_fees_unless_the_shop_says_otherwise(env):
+    assert env.get("/checkout-settings/selling").json()["fees_on_customer"] is True
     assert switch(env, fees_on_customer=False)["fees_on_customer"] is False

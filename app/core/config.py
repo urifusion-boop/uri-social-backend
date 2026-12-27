@@ -216,8 +216,6 @@ class Settings(BaseSettings):
     SQUAD_SANDBOX_SECRET_KEY: Optional[str] = None
     SQUAD_SANDBOX_PUBLIC_KEY: Optional[str] = None
 
-    # May customers pay a shop directly, outside the checkout? False hides every shop's own bank details at once.
-    CHECKOUT_DIRECT_TRANSFER: bool = True
     # Uri's 2% is owed on sales confirmed from this day (YYYY-MM-DD). Empty: not charged, except on staging.
     URI_FEES_FROM: str = ""
 

@@ -13,6 +13,7 @@ from app.agents.orders.models import ORDERS
 from tests.test_checkout import bank, details, env, orders_env, place, start  # noqa: F401
 from tests.test_order_updates import ask, bought, chat, connect, meta, page, shop, step  # noqa: F401
 from tests.test_orders import item, stock_of
+from app.agents.catalog.models import utcnow
 from tests.test_orders_scenarios import get, run
 
 LINK = "https://shop.test/order/?t=abc_-1"
@@ -340,7 +341,9 @@ def test_too_late_once_the_rider_has_it_and_a_claimed_payment_is_never_dropped(e
     _, _, url = start(env, shoe=item(env, sku="C"))
     details(env, url)
     place(env, url)
-    env.post(f"{url}/payment-sent")
+    # "I've paid" is gone, but an order that said so before keeps being treated as maybe paid
+    token = url.rsplit("/", 1)[1]
+    run(env.db["orders"].update_one({"public_token": token}, {"$set": {"payment_claimed_at": utcnow()}}))
     assert cancel(env, url).json()["status"] == "confirmed"
 
 

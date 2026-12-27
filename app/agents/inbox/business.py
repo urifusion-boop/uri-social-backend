@@ -94,8 +94,8 @@ def _clean_payments(raw: Any) -> dict:
     return {"methods": cleaned, "note": _tidy(raw.get("note"), FIELDS["payments"]["note"][1])}
 
 
-# What a section needs before it counts as set up. A note alone ("We only take cash on delivery") counts.
-_NEEDS = {"payments": lambda s: any(method_ready(m) for m in s.get("methods") or []) or bool(s.get("note") or s.get("online")),
+# What a section needs before it counts as set up. Payments count only once Squad can pay the business.
+_NEEDS = {"payments": lambda s: bool(s.get("online")),     # a payout account for Squad: the only way customers pay
           "delivery": lambda s: bool(s.get("areas") or s.get("fees") or s.get("pickup")),
           "orders": lambda s: any(s.values()),
           "returns": lambda s: bool(s.get("policy")),
@@ -139,11 +139,10 @@ async def load(db, workspace_id: str) -> dict:
 
 
 async def for_customers(db, workspace_id: str) -> dict:
-    """What customers may be told, by Jane or on the order page. The shop's own bank details go while direct payment is off."""
-    from app.agents.checkout import fees
+    """What customers may be told, by Jane or on the order page. Every payment goes through Squad, so the shop's own
+    bank details and payment note are never shown, even if some were saved before that."""
     details = await load(db, workspace_id)
-    if not await fees.direct_allowed(db, workspace_id):
-        details["payments"].update(methods=[], note="")
+    details["payments"].update(methods=[], note="")
     return details
 
 
@@ -178,22 +177,11 @@ def sources(details: dict, business: str = "") -> list[dict]:
     """The details as facts Jane may quote, word for word for the numbers."""
     who = business or "the business"
     out = []
-    p = details.get("payments") or {}
-    if is_set(details, "payments"):
-        ready = [m for m in p.get("methods") or [] if method_ready(m)]
-        lines = [f"- {describe_method(m)}" + (" (preferred)" if m.get("preferred") and len(ready) > 1 else "")
-                 for m in ready]
-        text = f"How to pay {who}:"
-        if p.get("online"):
-            text += ("\n- Online by card, bank transfer or USSD, once they have an order: the link and account number are added to the chat "
-                     "automatically. Without an order yet, ask what they want to buy; never make up an account number or link.")
-        if lines:
-            text += "\n" + "\n".join(lines)
-        if p.get("note"):
-            text += "\nNote: " + p["note"]
-        if len(ready) > 1:
-            text += ("\nIf the customer asks for a currency, country or way of paying, give the method that fits. "
-                     "Otherwise give the preferred one and say the others are available.")
+    if (details.get("payments") or {}).get("online"):
+        text = (f"How to pay {who}: only online, by card, bank transfer or USSD through the order page, once they have an order. "
+                "The link and account number are added to the chat automatically. Without an order yet, ask what they want to buy. "
+                f"Never give a bank account number, a payment link or any other way to pay {who} yourself, and never offer to "
+                "take payment on delivery.")
         out.append({"id": "business:payments", "label": "Business details · Payments", "text": text,
                     "approved": True, "price_or_stock": False})
     for section in ("delivery", "orders", "returns", "contact"):
@@ -283,8 +271,8 @@ async def checklist(db, workspace_id: str) -> dict:
         item("products", "Add your products or services", products,
              "Jane quotes prices and sends photos from here.", important=True,
              detail=(f"{products - with_photo} without a photo" if products and with_photo < products else "")),
-        item("payments", "Add your payment details", is_set(details, "payments"),
-             "So Jane can tell a customer how to pay the moment they're ready.", important=True),
+        item("payments", "Turn on online payments", is_set(details, "payments"),
+             "Add the account Squad pays your sales into, so customers can pay the moment they're ready.", important=True),
         item("delivery", "Delivery and pickup", is_set(details, "delivery"),
              "Areas, fees and how long it takes."),
         item("returns", "Returns and refunds", is_set(details, "returns"),
