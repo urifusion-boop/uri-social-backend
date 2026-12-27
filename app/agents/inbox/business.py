@@ -141,8 +141,13 @@ async def load(db, workspace_id: str) -> dict:
 async def for_customers(db, workspace_id: str) -> dict:
     """What customers may be told, by Jane or on the order page. Every payment goes through Squad, so the shop's own
     bank details and payment note are never shown, even if some were saved before that."""
+    from app.agents.delivery import pricing
     details = await load(db, workspace_id)
     details["payments"].update(methods=[], note="")
+    if await pricing.by_distance(db, workspace_id):
+        # Delivered through Chowdeck: the price is for the customer's own address, so a fee typed here is never quoted.
+        details["delivery"] = {**(details.get("delivery") or {}), "fees": ""}
+        details["by_distance"] = True
     return details
 
 
@@ -184,6 +189,12 @@ def sources(details: dict, business: str = "") -> list[dict]:
                 "take payment on delivery.")
         out.append({"id": "business:payments", "label": "Business details · Payments", "text": text,
                     "approved": True, "price_or_stock": False})
+    if details.get("by_distance"):
+        out.append({"id": "business:delivery_price", "label": "Business details · Delivery price",
+                    "text": (f"Delivery price at {who}: worked out for each customer from the distance between {who}'s pickup "
+                             "point and their address. They see the exact price on their order page once they type their "
+                             "address. Never say or guess a delivery price in the chat."),
+                    "approved": True, "price_or_stock": True})
     for section in ("delivery", "orders", "returns", "contact"):
         values = details.get(section) or {}
         lines = [f"{FIELDS[section][k][0]}: {v}" for k, v in values.items() if v]
