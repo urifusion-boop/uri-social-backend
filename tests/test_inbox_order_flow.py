@@ -346,3 +346,13 @@ def test_one_match_is_shown_first_not_ordered():
         out = await order_flow.step(db, W, conv, cid, "do you have shoes", [msg("inbound", "do you have shoes")], "m1", llm_says("browse"))
         assert "the one thing the shop has that fits is Air Max" in out[0]["text"] and await db[ORDERS].count_documents({}) == 0
     run(go())
+
+
+def test_a_read_back_gives_the_items_total_and_never_spells_out_a_fee():
+    order = {"currency": "NGN", "subtotal": 4_500_000, "discount_total": 0, "fees_total": 170_000, "payment_fee": 145_400,
+             "total": 4_815_400, "lines": [{"quantity": 1, "unit_amount": 4_500_000, "snapshot": {"name": "Bone straight wig", "variant": "22 inch"}}]}
+    text = order_flow._text(order)
+    assert "Items total" in text and "45,000" in text and "1,454" not in text and "48,154" not in text
+    assert "fee" not in text.lower() and "added on the order page" in text
+    plain = {**order, "fees_total": 0, "payment_fee": 0, "total": 4_500_000}
+    assert "added on the order page" not in order_flow._text(plain), "nothing to add, nothing said"
