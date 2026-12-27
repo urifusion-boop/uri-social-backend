@@ -23,6 +23,8 @@ from app.agents.catalog.models import AWAITING, RESERVATIONS, CatalogError, iso,
 from app.agents.inbox import business
 from app.agents.checkout import codes, pickup, switches
 from app.agents.checkout.payments import flow
+from app.agents.delivery import pricing
+from app.agents.delivery.models import DeliveryError
 from app.agents.orders import receipt, progress, returns, service as orders, update_route
 from app.agents.orders.models import (
     CANCELLED, COMPLETED, CONFIRMED, DELIVERY_FAILED, EDITABLE, EXPIRED, FULFILLED, NOT_STARTED, ON_THE_WAY, OPEN, ORDERS, PAID, PAYMENTS, PENDING, QUEUED, REFUNDS, RETURNED,
@@ -121,12 +123,20 @@ def _delivery_fee(order: dict) -> int:
     return order.get("delivery_fee", order["fees_total"])
 
 
-def _delivery_options(order: dict, details: dict) -> list[dict]:
+def _delivery_options(order: dict, details: dict, distance: Optional[dict] = None) -> list[dict]:
+    """With distance (the shop delivers through Chowdeck) delivery has no set fee: it is priced for the customer's own
+    address, and the fee shown is the price for the address already on the order, or 0 until there is one."""
     if not _needs_address(order):
         return []
     info = details.get("delivery") or {}
-    options = [{"method": "delivery", "fee": _delivery_fee(order), "areas": info.get("areas", ""), "fees": info.get("fees", ""),
-                "time": info.get("time", "")}]
+    if distance:
+        q = pricing.kept(order, (order.get("delivery") or {}).get("address", ""), distance["pickup_address"])
+        options = [{"method": "delivery", "fee": q["price"] if q else 0, "by_distance": True,
+                    "from": pricing.area(distance["pickup_address"]), "areas": info.get("areas", ""), "fees": "",
+                    "time": info.get("time", "")}]
+    else:
+        options = [{"method": "delivery", "fee": _delivery_fee(order), "areas": info.get("areas", ""), "fees": info.get("fees", ""),
+                    "time": info.get("time", "")}]
     if info.get("pickup"):
         options.append({"method": "pickup", "fee": 0, "where": info["pickup"]})
     return options
@@ -135,7 +145,7 @@ def _delivery_options(order: dict, details: dict) -> list[dict]:
 async def _ways(db, order: dict, details: dict) -> list[dict]:
     """The shop's own ways: its delivery price, and pickup. A rider the shop books later is paid from its delivery balance.
     Pickup comes with the times customers can choose, while they can still choose one."""
-    options = _delivery_options(order, details)
+    options = _delivery_options(order, details, await pricing.by_distance(db, order["business_id"]))
     for o in options:
         if o["method"] == "pickup" and _details_open(order):
             o["times"] = pickup.slots(await pickup.read(db, order["business_id"]))
@@ -393,13 +403,39 @@ async def save_details(db, token: str, raw: Any, key: str = "") -> tuple[dict, s
         delivery["pickup_at"] = at
     key = key if knows_customer(order, key) else secrets.token_urlsafe(24)
     changes: dict[str, Any] = {"customer": customer, "delivery": delivery, "details_at": utcnow(), "checkout_key": _hash(key)}
-    if order["status"] in EDITABLE and options:
-        own = _delivery_fee(order)
+    distance = await pricing.by_distance(db, order["business_id"]) if options else None
+    # A chat order the customer already said yes to gets its delivery price too, while nothing has been paid on it.
+    priced = order["status"] in EDITABLE or (distance and order["status"] == CONFIRMED and not order["paid_amount"])
+    if priced and options:
+        if distance and delivery["method"] == "delivery":
+            try:
+                q = await pricing.price(db, order, delivery["address"], distance)
+            except DeliveryError as e:
+                raise CheckoutError(e.detail, 422, "details", {"address": e.detail}) from e
+            own, changes[pricing.FIELD] = q["price"], q
+        else:
+            own = _delivery_fee(order) if not distance else (order.get("delivery_fee") or 0)
         fee = own if delivery["method"] == "delivery" else 0
         changes.update(delivery_fee=own, **_totals(order, order["lines"], fee))
     saved = await _save(db, order, changes, (*EDITABLE, CONFIRMED))
     await orders._log(db, saved, "updated", ACTOR, {"fields": ["customer", "delivery"]})
     return saved, key
+
+
+async def delivery_price(db, token: str, address: Any) -> dict:
+    """The price to deliver this order to an address the customer is typing, before they save their details: from where
+    to where, and how much. Only for a shop that delivers through Chowdeck."""
+    order = await orders.get_by_token(db, token)
+    if not _details_open(order):
+        raise CheckoutError("This order is already placed. Ask in the chat to change the address.", 409, "placed")
+    distance = await pricing.by_distance(db, order["business_id"]) if _needs_address(order) else None
+    if not distance:
+        raise CheckoutError("This shop sets its own delivery fee.", 409, "not_by_distance")
+    try:
+        return pricing.shown(await pricing.price(db, order, str(address or ""), distance))
+    except DeliveryError as e:
+        raise CheckoutError(e.detail, e.status if e.status in (400, 422, 429, 503) else 422, e.reason or "unpriced",
+                            {"address": e.detail}) from e
 
 
 async def _updates(db, order: dict, customer: dict) -> Optional[dict]:

@@ -63,6 +63,16 @@ async def save_details(token: str, response: Response, body: dict = Body(...), x
         _fail(e)
 
 
+@router.post("/{token}/delivery-price")
+async def delivery_price(token: str, response: Response, body: dict = Body(...), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """What delivery to this address costs, from the shop's pickup point. Asked while the customer types their address."""
+    _private(response)
+    try:
+        return await service.delivery_price(db, token, body.get("address"))
+    except OrderError as e:
+        _fail(e)
+
+
 @router.post("/{token}/place")
 async def place(token: str, response: Response, body: dict = Body(...), x_checkout_key: str = Header(default=""),
                 db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
