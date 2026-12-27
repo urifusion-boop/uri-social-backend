@@ -30,17 +30,30 @@ def test_details_are_saved_cleaned_and_kept_per_section(db):
     bank, link = d["payments"]["methods"]
     assert bank["account_number"] == "0123 456 789" and bank["bank_name"] == "GTBank" and bank["preferred"]
     assert link["type"] == "link" and link["url"] == "https://paystack.com/pay/np"
-    assert d["returns"]["policy"].startswith("Exchanges") and business.is_set(d, "payments")
+    assert d["returns"]["policy"].startswith("Exchanges") and not business.is_set(d, "payments"), "only Squad payouts count now"
     assert not business.is_set(d, "delivery")
 
 
-def test_jane_can_quote_the_payment_details_exactly(db):
+def online(monkeypatch):
+    """Squad payouts set up for the business: the only way its customers pay."""
+    from app.agents.checkout.payments import accounts
+
+    async def ready(db, business_id):
+        return ("squad", {"on": True})
+    monkeypatch.setattr(accounts, "ready", ready)
+
+
+def test_jane_never_gives_the_shops_own_bank_details(db, monkeypatch):
+    """Every payment goes through Squad: saved bank details and notes stay saved but Jane never sees them."""
     run(business.save(db, WS, {"payments": {"bank_name": "GTBank", "account_name": "Naomi's Prestige",
                                             "account_number": "0123456789", "note": "Send proof of payment here."}}))
-    src = business.sources(run(business.load(db, WS)), "Naomi's Prestige")
+    assert business.sources(run(business.for_customers(db, WS)), "Naomi's Prestige") == [], "no Squad yet: nothing to say"
+    online(monkeypatch)
+    src = business.sources(run(business.for_customers(db, WS)), "Naomi's Prestige")
     pay = next(s for s in src if s["id"] == "business:payments")
-    assert "GTBank" in pay["text"] and "0123456789" in pay["text"] and "proof of payment" in pay["text"]
-    assert pay["approved"] and not agent.foreign_contacts("Pay to GTBank 0123456789", src)
+    assert "0123456789" not in pay["text"] and "GTBank" not in pay["text"] and "proof of payment" not in pay["text"]
+    assert "only online" in pay["text"] and "Never give a bank account number" in pay["text"] and "on delivery" in pay["text"]
+    assert pay["approved"] and agent.foreign_contacts("Pay to GTBank 0123456789", src), "an account number Jane wrote is caught"
 
 
 def test_several_methods_any_country_and_currency(db):
@@ -58,10 +71,9 @@ def test_several_methods_any_country_and_currency(db):
     assert [m["type"] for m in p["methods"]] == ["bank", "bank", "mobile", "link", "cash"]
     assert [m["preferred"] for m in p["methods"]] == [False, True, False, False, False]
     assert p["methods"][1]["currency"] == "GBP" and p["methods"][3]["url"] == "https://paypal.me/naomi"
-    text = next(s for s in business.sources({"payments": p}, "Naomi") if s["id"] == "business:payments")["text"]
-    for bit in ("GB29 NWBK 6016 1331 9268 19", "Sort code 60-16-13", "M-Pesa: +254 712 345678",
-                "PayPal", "Cash or POS on delivery in Lagos: POS available", "(preferred)", "currency"):
-        assert bit in text, bit
+    text = " ".join(s["text"] for s in business.sources({"payments": {**p, "online": True}}, "Naomi"))
+    for bit in ("GB29 NWBK 6016 1331 9268 19", "Sort code 60-16-13", "M-Pesa", "PayPal", "POS available"):
+        assert bit not in text, f"{bit}: kept in settings, never given to customers"
 
 
 @pytest.mark.parametrize("payments", [
@@ -69,8 +81,10 @@ def test_several_methods_any_country_and_currency(db):
     {"methods": [{"type": "mobile", "provider": "MTN MoMo", "number": "024 123 4567"}]},
     {"note": "We only take cash on delivery."},
 ])
-def test_cash_mobile_money_or_a_note_count_as_set_up(db, payments):
+def test_cash_mobile_money_or_a_note_no_longer_count_as_set_up(db, payments, monkeypatch):
     run(business.save(db, WS, {"payments": payments}))
+    assert not business.is_set(run(business.load(db, WS)), "payments")
+    online(monkeypatch)
     d = run(business.load(db, WS))
     assert business.is_set(d, "payments")
     assert run(business.note_asks(db, WS, "c1", "How do I pay?", d)) == []
@@ -116,12 +130,12 @@ def test_questions_without_an_answer_set_up_become_a_nudge_once_per_chat(db):
     assert run(business.recent_asks(db, WS)) == {"payments": 2, "delivery": 2}
 
 
-def test_a_question_already_answered_by_the_details_is_not_noted(db):
-    run(business.save(db, WS, {"payments": {"account_number": "0123456789"}}))
+def test_a_question_already_answered_by_the_details_is_not_noted(db, monkeypatch):
+    online(monkeypatch)
     assert run(business.note_asks(db, WS, "c1", "Where can I pay?", run(business.load(db, WS)))) == []
 
 
-def test_the_checklist_shows_what_is_missing_and_what_customers_asked(db):
+def test_the_checklist_shows_what_is_missing_and_what_customers_asked(db, monkeypatch):
     run(db[CHANNEL_ACCOUNTS].insert_one({"workspace_id": WS, "platform": "whatsapp"}))
     run(db["catalog_items"].insert_one({"business_id": WS, "status": "active", "name": "Bonestraight", "images": []}))
     run(business.note_asks(db, WS, "c1", "Where can I pay?", run(business.load(db, WS))))
@@ -131,6 +145,8 @@ def test_the_checklist_shows_what_is_missing_and_what_customers_asked(db):
     assert not by["payments"]["done"] and by["payments"]["important"] and by["payments"]["asked"] == 1
     assert "payments" in c["important_missing"] and c["asked"][0]["section"] == "payments"
     run(business.save(db, WS, {"payments": {"account_number": "0123456789"}}))
+    assert "payments" in run(business.checklist(db, WS))["important_missing"], "a bank account isn't a way to pay any more"
+    online(monkeypatch)
     c = run(business.checklist(db, WS))
     assert c["asked"] == [] and "payments" not in c["important_missing"]
 

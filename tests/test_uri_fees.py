@@ -154,35 +154,32 @@ def shown(env, url):
     return bool((env.get(url).json()["pay"] or {}).get("methods")), "0123456789" in facts
 
 
-def test_bank_details_pause_at_the_limit_and_come_back_when_paid(env):
+def test_a_big_balance_never_hides_anything_and_is_paid_through_squad(env):
+    """Every payment goes through Squad, so there are no bank details to pause: owing only means a balance to pay."""
     env.put("/checkout-settings/payouts", json={"on": True, "bank_code": "058", "account_number": "0123456789", "account_name": "Naya"})
     _, url = sold(env, pay=False)
-    for _ in range(4):
+    assert shown(env, url) == (False, False), "the shop's own bank details are never given out"
+    for _ in range(5):
         sold(env, price=500_000)
-    assert shown(env, url) == (True, True) and not owes(env)["paused"]
-    sold(env, price=500_000)
     got = owes(env)
-    assert got["balance"] == 1_000_000 and got["paused"] and got["can_pay"]
-    assert shown(env, url) == (False, False), "neither the page nor Jane gives them out"
-    assert env.get(url).json()["pay"]["online"], "paying online still works"
-    assert run(business.load(env.db, "b1"))["payments"]["methods"], "and the shop's own settings keep them"
+    assert got["balance"] == 1_000_000 and not got["paused"] and got["can_pay"] and got["direct"] is False and got["pause_at"] is None
+    assert shown(env, url) == (False, False)
+    assert env.get(url).json()["pay"]["online"], "paying online works whatever is owed"
+    assert run(business.load(env.db, "b1"))["payments"]["methods"], "the shop's old settings are kept, just never shown"
     link = env.post("/checkout-settings/fees/pay").json()["url"]
     assert env.post("/checkout-settings/fees/pay").json()["url"] == link, "one page for one balance"
     path, body = env.squad.calls[-1] if env.squad.calls[-1][0] == "/transaction/initiate" else next(c for c in reversed(env.squad.calls) if c[0] == "/transaction/initiate")
     assert body["amount"] == 1_000_000 and body["payment_channels"] == ["card", "transfer", "ussd"] and "sub_merchant_id" not in body
-    assert owes(env)["paused"], "opening the page isn't paying"
     squad_says(env)
     got = owes(env)
-    assert got["balance"] == 0 and not got["paused"] and got["lines"][0]["kind"] == "payment" and shown(env, url) == (True, True)
+    assert got["balance"] == 0 and got["lines"][0]["kind"] == "payment"
     assert owes(env)["balance"] == 0, "counted once"
 
 
-def test_an_old_fee_pauses_too_but_not_pennies(env):
+def test_an_old_fee_pauses_nothing_and_pennies_wait(env):
     sold(env)
-    age(env, 29)
-    assert not owes(env)["paused"]
     age(env, 31)
-    assert owes(env)["paused"]
+    assert not owes(env)["paused"]
     run(env.db[fees.LEDGER].update_many({}, {"$set": {"amount": 9_000}}))
     age(env, 60)
     got = owes(env)
@@ -199,10 +196,8 @@ def test_payments_clear_the_oldest_sales_first(env):
     assert got["balance"] == 90_000 and not got["paused"], "what's left is from today"
 
 
-def test_one_switch_removes_direct_transfer_for_everyone(env, monkeypatch):
+def test_no_shop_gives_out_its_own_bank_details(env):
     _, url = sold(env, pay=False)
-    assert shown(env, url) == (True, True)
-    monkeypatch.setattr(fees.settings, "CHECKOUT_DIRECT_TRANSFER", False)
     assert shown(env, url) == (False, False)
     sold(env)
     assert owes(env)["balance"] == 90_000 and owes(env)["direct"] is False
@@ -231,23 +226,3 @@ def test_squad_being_down_is_said_plainly(env):
     assert env.post("/checkout-settings/fees/pay").status_code == 502
     env.squad.up = True
     assert env.post("/checkout-settings/fees/pay").status_code == 200
-
-
-def test_the_owner_is_told_once_each_time_it_pauses(env, monkeypatch):
-    told = []
-
-    async def tell(db, biz, balance):
-        told.append(balance)
-    monkeypatch.setattr(fees, "_tell_owner", tell)
-    sold(env)
-    run(fees.sweep(env.db))
-    assert told == []
-    age(env, 31)
-    for _ in range(2):
-        run(fees.sweep(env.db))
-    assert told == [90_000]
-    age(env, 1)
-    run(fees.sweep(env.db))
-    age(env, 31)
-    run(fees.sweep(env.db))
-    assert told == [90_000, 90_000]
