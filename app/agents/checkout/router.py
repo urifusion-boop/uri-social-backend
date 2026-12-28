@@ -13,11 +13,12 @@ from app.agents.orders import service as orders, updates
 from app.agents.orders.models import OrderError
 from app.agents.orders.router import _db_ready
 
-from . import codes, fees, insights, money_in, pickup, service, switches, test_order
+from . import codes, fees, insights, money_in, pickup, service, shop, switches, test_order
 from .payments import accounts, flow
 
 router = APIRouter(prefix="/checkout", tags=["Checkout"])
 settings_router = APIRouter(prefix="/checkout-settings", tags=["Checkout"])
+shop_router = APIRouter(prefix="/shop", tags=["Checkout"])
 
 
 def _private(response: Response) -> None:
@@ -69,6 +70,25 @@ async def delivery_price(token: str, response: Response, body: dict = Body(...),
     _private(response)
     try:
         return await service.delivery_price(db, token, body.get("address"))
+    except OrderError as e:
+        _fail(e)
+
+
+@router.get("/{token}/shop")
+async def order_shop(token: str, response: Response, db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """The shop's items, for "Add more items" on the order page."""
+    _private(response)
+    try:
+        return await shop.for_order(db, token)
+    except OrderError as e:
+        _fail(e)
+
+
+@router.post("/{token}/shop/items")
+async def order_shop_add(token: str, response: Response, body: dict = Body(...), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    _private(response)
+    try:
+        return await shop.add_to_order(db, token, body)
     except OrderError as e:
         _fail(e)
 
@@ -366,3 +386,25 @@ async def delete_code(code: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatab
     _manager(ctx)
     await codes.delete(db, ctx["business_id"], code)
     return await _selling(db, ctx)
+
+
+# ── the shop page a chat links to ────────────────────────────────────────────
+
+@shop_router.get("/{token}")
+async def shop_page(token: str, response: Response, db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """Everything the shop sells: photo, description, options and price, never how many are left."""
+    _private(response)
+    try:
+        return await shop.view(db, token)
+    except OrderError as e:
+        _fail(e)
+
+
+@shop_router.post("/{token}/items")
+async def shop_add(token: str, response: Response, body: dict = Body(...), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """Into this chat's bag. Answers with the bag: how many items, what they come to, and its order link token."""
+    _private(response)
+    try:
+        return await shop.add(db, token, body)
+    except OrderError as e:
+        _fail(e)
