@@ -101,11 +101,11 @@ def test_records_other_currencies_and_older_sales_are_free(env, monkeypatch):
     sold(env)
     assert owes(env)["balance"] == 0
     monkeypatch.setattr(fees.settings, "URI_FEES_FROM", "")
-    for name, day in (("production", None), ("", None), ("development", datetime(2026, 12, 21))):
+    for name, day in (("production", datetime(2026, 12, 28)), ("", datetime(2026, 12, 28)), ("development", datetime(2026, 12, 21))):
         monkeypatch.setenv("APP_ENV", name)
         assert fees.since() == day
     monkeypatch.setenv("APP_ENV", "production")
-    assert owes(env) == {"available": False} and env.post("/checkout-settings/fees/pay").status_code == 404
+    assert owes(env)["available"] is True               # production charges the fee from 28 Dec 2026
     monkeypatch.setattr(fees.settings, "URI_FEES_FROM", "soon")
     assert fees.since() is None
 

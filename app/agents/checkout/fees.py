@@ -41,7 +41,7 @@ def _staging() -> bool:
 
 def since() -> Optional[datetime]:
     """Sales confirmed from this day carry the fee; None while it isn't charged here. Nothing older is ever billed."""
-    day = (settings.URI_FEES_FROM or "").strip() or ("2026-12-21" if _staging() else "")
+    day = (settings.URI_FEES_FROM or "").strip() or ("2026-12-21" if _staging() else "2026-12-28")
     try:
         return datetime.strptime(day, "%Y-%m-%d") if day else None
     except ValueError:
