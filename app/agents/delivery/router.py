@@ -22,7 +22,7 @@ from .payments import DeliveryTopups
 router = APIRouter(prefix="/delivery", tags=["Delivery"])
 
 _JOB_FIELDS = ("status", "price", "tracking_url", "delivery_pin", "driver", "dropoff_address", "created_at", "booked_at",
-               "refunded", "cancel_reason", "failure", "needs_review", "order_id")
+               "refunded", "cancel_reason", "failure", "needs_review", "order_id", "history", "rider_at", "charged")
 
 
 def _db(db: AsyncIOMotorDatabase = Depends(get_db_dependency)) -> AsyncIOMotorDatabase:

@@ -444,12 +444,22 @@ async def _updates(db, order: dict, customer: dict) -> Optional[dict]:
     return {**offered, "chosen": customer.get("updates_via") or offered["default"]} if offered else None
 
 
+RIDER_STEPS = {"booking": "booked", "preparing": "booked", "awaiting_pickup": "at_pickup", "in_transit": "on_the_way"}
+
+
 def _tracking(order: dict, mine: bool) -> Optional[dict]:
-    """The rider the shop booked: where to follow it, and the code to give the rider. The code only for the customer's own browser."""
+    """The rider the shop booked: where to follow it, the code to give the rider, and who the rider is once Chowdeck has
+    assigned one. The code and the rider's phone only for the customer's own browser."""
     d = order.get("delivery") or {}
     if order["status"] not in OPEN or not d.get("tracking_url") or progress.stage(order) == FULFILLED:
         return None                         # delivered: no rider to follow any more
-    return {"tracking_url": d["tracking_url"], "code": str(d.get("pin") or "") if mine else "", "has_code": bool(d.get("pin"))}
+    r = d.get("rider") or {}
+    rider = {k: r[k] for k in ("name", "vehicle", "plate", "photo") if r.get(k)}
+    if mine and r.get("phone"):
+        rider["phone"] = r["phone"]
+    return {"tracking_url": d["tracking_url"], "code": str(d.get("pin") or "") if mine else "", "has_code": bool(d.get("pin")),
+            "step": RIDER_STEPS.get(d.get("rider_status") or "", "booked"), "assigned": bool(r.get("name") or r.get("phone")),
+            **({"rider": rider} if rider else {})}
 
 
 # ── placing it ───────────────────────────────────────────────────────────────
