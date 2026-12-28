@@ -1,0 +1,75 @@
+"""Messages with something to tap: a button to an order, buy buttons under a product, a list of options.
+
+WhatsApp, Messenger and Instagram each have their own shape and limits. Whatever a platform won't take goes
+out as the plain words instead, so a button is never the only way to go on: everything here can also be typed.
+
+`extras` travel on the conversation given to a transport (send.py), never stored on it:
+  link_label  what the button to the order says
+  replies     [(id, title)] quick answers under the message
+  choices     {"body", "button", "rows": [(id, title, detail)]} a list to pick from"""
+from __future__ import annotations
+
+import re
+from typing import Any, Optional
+
+PREFIX = "uri:"                 # every id Uri puts on a button; a tap on anyone else's button is just words
+TITLE = 20
+WHATSAPP_BODY, META_BODY = 1024, 640
+_ORDER_LINK = re.compile(r"\s*(https?://[^\s]+/order/?\?t=[\w-]+)\s*$")
+
+
+def tapped(value: Any) -> str:
+    """The id of a button Uri sent, "" for anything else."""
+    value = str(value or "")
+    return value[:200] if value.startswith(PREFIX) else ""
+
+
+def short(text: str, limit: int = TITLE) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
+def split_link(text: str) -> tuple[str, str]:
+    """("the words", "the order's link") when a message ends with one."""
+    found = _ORDER_LINK.search(text or "")
+    return (text[:found.start()].rstrip(), found.group(1)) if found else (text, "")
+
+
+def whatsapp(text: str, extras: dict) -> Optional[dict]:
+    """The interactive message for this text, None when plain words are right."""
+    choices, replies = extras.get("choices"), extras.get("replies")
+    if choices:
+        rows = [{"id": i, "title": short(t, 24), **({"description": short(d, 72)} if d else {})} for i, t, d in choices["rows"][:10]]
+        return {"type": "list", "body": {"text": choices["body"][:WHATSAPP_BODY]},
+                "action": {"button": short(choices["button"]), "sections": [{"rows": rows}]}}
+    if replies and text and len(text) <= WHATSAPP_BODY:
+        return {"type": "button", "body": {"text": text}, "action": {"buttons": _reply_buttons(replies)}}
+    body, link = split_link(text)
+    if link and body and len(body) <= WHATSAPP_BODY:
+        return {"type": "cta_url", "body": {"text": body},
+                "action": {"name": "cta_url", "parameters": {"display_text": short(extras.get("link_label") or "See your order"), "url": link}}}
+    return None
+
+
+def _reply_buttons(replies: list) -> list[dict]:
+    return [{"type": "reply", "reply": {"id": i, "title": short(t)}} for i, t in replies[:3]]
+
+
+def whatsapp_photo(url: str, caption: str, replies: list) -> dict:
+    """A product photo with buy buttons under it."""
+    return {"type": "button", "header": {"type": "image", "image": {"link": url}}, "body": {"text": caption[:WHATSAPP_BODY]},
+            "action": {"buttons": _reply_buttons(replies)}}
+
+
+def meta(platform: str, text: str, extras: dict) -> Optional[dict]:
+    """The `message` for Messenger or Instagram, None when plain words are right."""
+    choices = extras.get("choices")
+    replies = [(i, t) for i, t, _ in choices["rows"]] if choices else extras.get("replies")
+    if replies:                # the words show everywhere; Instagram on a computer leaves out the buttons
+        return {"text": text, "quick_replies": [{"content_type": "text", "title": short(t), "payload": i} for i, t in replies[:13]]}
+    body, link = split_link(text)
+    # Instagram's website doesn't show a message with a link button at all, so there the link stays in the words.
+    if platform == "facebook" and link and body and len(body) <= META_BODY:
+        return {"attachment": {"type": "template", "payload": {"template_type": "button", "text": body, "buttons": [
+            {"type": "web_url", "url": link, "title": short(extras.get("link_label") or "See your order")}]}}}
+    return None

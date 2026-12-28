@@ -373,12 +373,17 @@ def _history(*rows):
             for i, (d, a, t) in enumerate(rows)]
 
 
-def test_a_team_reply_blocks_auto_replies_for_a_day_not_forever():
+def test_a_team_reply_makes_jane_step_back_only_while_they_are_in_the_chat():
     s = _settings()
-    recent = _history(("outbound", "user_1", OPEN_HOURS - timedelta(hours=2)), ("inbound", "", OPEN_HOURS))
-    old = _history(("outbound", "user_1", OPEN_HOURS - timedelta(days=3)), ("inbound", "", OPEN_HOURS))
-    assert agent.verdict(s, _conv(), recent, _cls(), _draft(), OPEN_HOURS)[0] is False
-    assert agent.verdict(s, _conv(), old, _cls(), _draft(), OPEN_HOURS) == (True, "")
+    live = _history(("outbound", "user_1", OPEN_HOURS - timedelta(minutes=10)), ("inbound", "", OPEN_HOURS))
+    gone = _history(("outbound", "user_1", OPEN_HOURS - timedelta(minutes=45)), ("inbound", "", OPEN_HOURS))
+    assert agent.verdict(s, _conv(), live, _cls(), _draft(), OPEN_HOURS)[0] is False
+    assert agent.verdict(s, _conv(), gone, _cls(), _draft(), OPEN_HOURS) == (True, "")
+    # The shop can give its people longer.
+    longer = {**s, "step_back_minutes": 120}
+    assert agent.verdict(longer, _conv(), gone, _cls(), _draft(), OPEN_HOURS)[0] is False
+    assert agent.normalize_settings({"step_back_minutes": 1})["step_back_minutes"] == agent.STEP_BACK_RANGE[0]
+    assert agent.normalize_settings({})["step_back_minutes"] == 30
 
 
 def test_a_customer_writing_again_while_they_wait_is_never_met_with_silence():
@@ -547,12 +552,12 @@ def test_a_hello_after_an_unanswered_question_is_answered_not_held():
 def test_handing_a_conversation_back_ends_the_takeover():
     at = OPEN_HOURS
     history = [{"direction": "outbound", "actor_id": "person_1", "approved_draft": False,
-                "received_at": at - timedelta(hours=2)}]
+                "received_at": at - timedelta(minutes=20)}]
     assert agent._activity(history, at)[1] is True
-    handed_back = {"agent_resumed_at": at - timedelta(hours=1)}
+    handed_back = {"agent_resumed_at": at - timedelta(minutes=15)}
     assert agent._activity(history, at, handed_back)[1] is False
     later = history + [{"direction": "outbound", "actor_id": "person_1", "approved_draft": False,
-                        "received_at": at - timedelta(minutes=10)}]
+                        "received_at": at - timedelta(minutes=5)}]
     assert agent._activity(later, at, handed_back)[1] is True
 
 

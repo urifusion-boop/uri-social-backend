@@ -207,6 +207,11 @@ class Settings(BaseSettings):
     SQUAD_SANDBOX_SECRET_KEY: Optional[str] = None
     SQUAD_SANDBOX_PUBLIC_KEY: Optional[str] = None
 
+    # May customers pay a shop directly, outside the checkout? False hides every shop's own bank details at once.
+    CHECKOUT_DIRECT_TRANSFER: bool = True
+    # Uri's 2% is owed on sales confirmed from this day (YYYY-MM-DD). Empty: not charged, except on staging.
+    URI_FEES_FROM: str = ""
+
     # Live credentials (for production)
     SQUAD_LIVE_SECRET_KEY: Optional[str] = None
     SQUAD_LIVE_PUBLIC_KEY: Optional[str] = None
@@ -224,6 +229,16 @@ class Settings(BaseSettings):
     # Webhook secret (same for both modes)
     SQUAD_WEBHOOK_SECRET: Optional[str] = None
     SQUAD_CALLBACK_URL: str = "https://www.urisocial.com/checkout/callback"
+
+    # Onebox delivery through Uri's own Chowdeck Relay account. Empty key = delivery stays off (the
+    # endpoints answer 503 and the tracker sleeps). Prices are kobo; the margin is added on top of
+    # Chowdeck's price before it is charged to the business's prepaid delivery balance.
+    CHOWDECK_API_KEY: str = ""
+    CHOWDECK_BASE_URL: str = "https://api.chowdeck.com"
+    DELIVERY_MARGIN_PCT: float = 10
+    DELIVERY_MIN_TOPUP_NGN: int = 2000
+    DELIVERY_WALLET_ALERT_NGN: int = 20000
+    CHOWDECK_WEBHOOK_SECRET: str = ""      # from Chowdeck's dashboard; when set, webhook calls must be signed with it
 
     # SSL (optional for local dev)
     SSL_KEY_PATH: str = ""

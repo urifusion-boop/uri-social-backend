@@ -127,6 +127,8 @@ def test_fulfilment_is_separate_from_payment(env):
     assert mid["status"] == "in_progress" and mid["payment_status"] == "unpaid"
     env.post(f"/orders/{oid}/payments", json={"amount": 4_500_000})
     done = env.post(f"/orders/{oid}/fulfilments", json={"line_id": line, "status": "fulfilled"}).json()
+    assert done["status"] == "in_progress" and done["receipt"]["state"] == "waiting", "the customer says it arrived"
+    done = customer_got(env, oid)
     assert done["status"] == "completed" and done["fulfilment_status"] == "fulfilled" and done["payment_status"] == "paid"
 
 
@@ -224,7 +226,7 @@ def _hook(env, event, secret="s3cret", sign=True):
     import hashlib
     import hmac
     import json
-    raw = json.dumps(event).encode()
+    raw = json.dumps({"currency": "NGN", **event}).encode()
     sig = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest() if sign else "sha256=bad"
     return env.post("/orders/webhooks/payments", content=raw, headers={"x-uri-signature": sig, "content-type": "application/json"})
 
@@ -342,3 +344,11 @@ def test_two_businesses_with_the_same_order_number_can_both_ask_for_payment(env)
         assert res.status_code == 201, res.text
         refs.append(res.json()["reference"])
     assert refs[0] != refs[1] and all(r.startswith("ORD-00001-P1-") for r in refs)
+
+
+def customer_got(env, oid, business_id="b1"):
+    """The customer says the order arrived: what completes it once the shop has marked it delivered."""
+    import asyncio
+    from app.agents.orders import receipt, service
+    order = asyncio.run(service.get_order(env.db, business_id, oid))
+    return asyncio.run(receipt.confirm(env.db, order, receipt.BY_CUSTOMER, "customer"))

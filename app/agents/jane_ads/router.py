@@ -1071,7 +1071,12 @@ async def wallet_webhook(
     if not await payments.verify_webhook_signature(raw_body, signature):
         print("[JaneAdsWallet] rejected webhook with a missing/invalid signature", flush=True)
         raise HTTPException(status_code=401, detail="invalid signature")
-    return await payments.handle_webhook(json.loads(raw_body))
+    payload = json.loads(raw_body)
+    # Onebox delivery top-ups are paid into this same Squad merchant, so their webhooks arrive here too.
+    from app.agents.delivery.payments import DeliveryTopups, is_delivery_payment
+    if is_delivery_payment(payload):
+        return await DeliveryTopups(db).handle_webhook(payload)
+    return await payments.handle_webhook(payload)
 
 
 @router.get("/wallet/{business_id}/balance")

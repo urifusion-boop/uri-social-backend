@@ -234,7 +234,7 @@ async def _human_handling(db, workspace_id: str, conv: dict) -> bool:
         return False
     from . import agent
     history = await agent._history(db, workspace_id, str(conv["_id"]))
-    return agent._activity(history, now(), conv)[1]
+    return agent._activity(history, now(), conv, await agent.load_settings(db, workspace_id))[1]
 
 
 async def run_rules(db, workspace_id: str, conversation_id: str, message_id: str,

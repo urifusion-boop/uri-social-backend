@@ -151,6 +151,7 @@ def test_the_photo_follows_the_reply_and_shows_in_the_chat(db, sent):
     photo = [m for m in shown if m["attachments"]][0]
     assert photo["attachments"][0]["catalog_item_id"] == "wig1"
     assert media.for_display(photo["attachments"][0], message_id=str(photo["_id"]))["url"] == WIG
+    assert run(db[CONVERSATIONS].find_one({"_id": ObjectId(cid)})).get("item_shown_at"), "Insights counts this chat as interested"
 
 
 def test_a_photo_that_fails_never_unsends_the_reply(db, sent):
@@ -161,6 +162,7 @@ def test_a_photo_that_fails_never_unsends_the_reply(db, sent):
                          picture_transport=broken))
     assert rec["delivery"] == "accepted" and rec["pictures"][0]["delivery"] == "failed"
     assert "bad image" in rec["pictures"][0]["failure_reason"]
+    assert not run(db[CONVERSATIONS].find_one({"_id": ObjectId(cid)})).get("item_shown_at")
 
 
 def test_photos_can_be_sent_on_their_own(db, sent):

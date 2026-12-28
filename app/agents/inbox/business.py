@@ -95,7 +95,7 @@ def _clean_payments(raw: Any) -> dict:
 
 
 # What a section needs before it counts as set up. A note alone ("We only take cash on delivery") counts.
-_NEEDS = {"payments": lambda s: any(method_ready(m) for m in s.get("methods") or []) or bool(s.get("note")),
+_NEEDS = {"payments": lambda s: any(method_ready(m) for m in s.get("methods") or []) or bool(s.get("note") or s.get("online")),
           "delivery": lambda s: bool(s.get("areas") or s.get("fees") or s.get("pickup")),
           "orders": lambda s: any(s.values()),
           "returns": lambda s: bool(s.get("policy")),
@@ -131,18 +131,39 @@ def _clean(section: str, raw: Any) -> dict:
 
 async def load(db, workspace_id: str) -> dict:
     doc = await db[DETAILS].find_one({"workspace_id": workspace_id}) or {}
-    return {section: _clean(section, doc.get(section)) for section in FIELDS}
+    details = {section: _clean(section, doc.get(section)) for section in FIELDS}
+    from app.agents.checkout.payments import accounts
+    if await accounts.ready(db, workspace_id):
+        details["payments"]["online"] = True
+    return details
 
 
-async def save(db, workspace_id: str, raw: dict, actor_id: str = "") -> dict:
-    """Saves the sections sent; a section left out keeps what it had."""
+async def for_customers(db, workspace_id: str) -> dict:
+    """What customers may be told, by Jane or on the order page. The shop's own bank details go while direct payment is off."""
+    from app.agents.checkout import fees
+    details = await load(db, workspace_id)
+    if not await fees.direct_allowed(db, workspace_id):
+        details["payments"].update(methods=[], note="")
+    return details
+
+
+class NotAllowed(Exception):
+    """This person may not change how customers pay."""
+
+
+async def save(db, workspace_id: str, raw: dict, actor_id: str = "", payments_ok: bool = True) -> dict:
+    """Saves the sections sent; a section left out keeps what it had. Payment details only change for someone
+    allowed to change where money goes; sending them back unchanged is fine for anyone."""
     current = await load(db, workspace_id)
     for section in FIELDS:
         if isinstance((raw or {}).get(section), dict):
             incoming = raw[section]
             if section == "payments" and "methods" not in incoming and _legacy_methods(incoming):
                 incoming = {**incoming, "methods": _legacy_methods(incoming)}
-            current[section] = _clean(section, {**current[section], **incoming})
+            cleaned = _clean(section, {**current[section], **incoming})
+            if section == "payments" and not payments_ok and cleaned != _clean(section, current[section]):
+                raise NotAllowed()
+            current[section] = cleaned
     await db[DETAILS].update_one({"workspace_id": workspace_id},
                                  {"$set": {**current, "updated_at": now(), "updated_by": actor_id}},
                                  upsert=True)
@@ -163,6 +184,9 @@ def sources(details: dict, business: str = "") -> list[dict]:
         lines = [f"- {describe_method(m)}" + (" (preferred)" if m.get("preferred") and len(ready) > 1 else "")
                  for m in ready]
         text = f"How to pay {who}:"
+        if p.get("online"):
+            text += ("\n- Online by card, bank transfer or USSD, once they have an order: the link and account number are added to the chat "
+                     "automatically. Without an order yet, ask what they want to buy; never make up an account number or link.")
         if lines:
             text += "\n" + "\n".join(lines)
         if p.get("note"):
@@ -246,6 +270,8 @@ async def checklist(db, workspace_id: str) -> dict:
     with_photo = await db[ITEMS].count_documents({"business_id": workspace_id, "status": "active",
                                                   "images.0": {"$exists": True}})
     voice = await db[PROFILES].count_documents({"workspace_id": workspace_id, "status": "published"})
+    tried = await db["orders"].count_documents({"business_id": workspace_id, "test": True,
+                                                "status": {"$in": ["confirmed", "in_progress", "completed"]}})
 
     def item(key, title, done, why, important=False, detail="", where=""):
         return {"key": key, "title": title, "done": bool(done), "why": why, "important": important,
@@ -270,6 +296,8 @@ async def checklist(db, workspace_id: str) -> dict:
         item("voice", "Jane's Brand Voice", voice, "How Jane sounds when she writes."),
         item("auto_reply", "Turn on Jane's replies", settings.get("auto_reply_enabled"),
              "Until then Jane only writes drafts for you."),
+        item("test_order", "Place a test order", tried,
+             "See what your customers see, from the bag to paying. No real money moves."),
     ]
     done = sum(1 for i in items if i["done"])
     return {"items": items, "done": done, "total": len(items),

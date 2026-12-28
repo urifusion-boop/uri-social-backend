@@ -256,3 +256,93 @@ def test_the_buying_link_is_checked_when_saved():
     ok = normalize_item({**base, "order_via": "link", "order_link": "https://urisocial.com/signup"})
     assert ok["order_via"] == "link" and ok["order_link"] == "https://urisocial.com/signup"
     assert normalize_item({"price": 2}, existing=ok)["order_link"] == "https://urisocial.com/signup", "an edit keeps the link"
+
+
+# ── Finding out what they want before writing an order ──
+
+async def _bags(db):
+    made = {}
+    for name, price, desc in (("Canvas Tote Bag", 5000, "Everyday canvas tote"), ("Mini Crossbody Bag", 8500, "Small evening bag"),
+                              ("Laptop Backpack", 15000, "Fits a 15.6 inch laptop")):
+        made[name] = await items.create_item(db, W, {"name": name, "description": desc, "item_type": "physical", "category": "bags",
+                                                     "price": price, "initial_quantity": 4 if name != "Laptop Backpack" else None,
+                                                     "images": [f"https://img.example/{price}.jpg"]}, "u")
+    for colour, qty in (("Black", 2), ("Grey", 0)):
+        await items.create_variant(db, W, made["Laptop Backpack"]["_id"], {"name": colour, "attributes": {"colour": colour},
+                                                                           "initial_quantity": qty}, "u")
+    return made
+
+
+def test_a_general_need_shows_what_fits_and_starts_no_order():
+    async def go():
+        db, shoe, conv, cid = await setup()
+        await _bags(db)
+        out = await order_flow.step(db, W, conv, cid, "I need a bag", [msg("inbound", "I need a bag")], "m1", llm_says("browse"))
+        guide = out[0]["text"]
+        assert out[0]["id"] == "catalog:choose" and "CHOOSING FIRST" in guide and "ask which one" in guide
+        for name in ("Canvas Tote Bag", "Mini Crossbody Bag", "Laptop Backpack"):
+            assert name in guide
+        assert "Air Max" not in guide and "in stock: Black" in guide and "Grey" not in guide.split("in stock:")[1].split(")")[0]
+        assert "never guess" in guide and "Do not start an order" in guide
+        assert {s["picture"] for s in out[1:]} >= {"https://img.example/5000.jpg"}, "their photos can go with the reply"
+        assert await db[ORDERS].count_documents({}) == 0
+    run(go())
+
+
+def test_an_order_for_a_thing_the_customer_never_named_is_held_back():
+    async def go():
+        db, shoe, conv, cid = await setup()
+        await _bags(db)
+        # The model jumps to the first bag; the customer only ever said "a bag".
+        out = await order_flow.step(db, W, conv, cid, "I need a bag", [msg("inbound", "I need a bag")], "m1",
+                                    llm_says("order", [{"name": "Canvas Tote Bag", "quantity": 1}]))
+        assert "CHOOSING FIRST" in out[0]["text"] and await db[ORDERS].count_documents({}) == 0
+        out = await order_flow.step(db, W, conv, cid, "the tote please", [msg("inbound", "I need a bag"), msg("inbound", "I'll take the tote")],
+                                    "m2", llm_says("order", [{"name": "Canvas Tote Bag", "quantity": 1}]))
+        assert "ORDER SUMMARY" in out[0]["text"] and "Canvas Tote Bag" in out[0]["text"]
+    run(go())
+
+
+def test_picking_from_the_list_reads_it_back_and_asks_before_ordering():
+    async def go():
+        db, shoe, conv, cid = await setup()
+        await _bags(db)
+        listed = [msg("inbound", "I need a bag"),
+                  msg("outbound", "We have the Canvas Tote Bag, the Mini Crossbody Bag and the Laptop Backpack. Which one?"),
+                  msg("inbound", "the third one")]
+        out = await order_flow.step(db, W, conv, cid, "the third one", listed, "m1", llm_says("picked", [{"name": "Laptop Backpack"}]))
+        assert "CHOSEN: Laptop Backpack" in out[0]["text"] and "which one they'd like" in out[0]["text"]
+        assert "In stock: Black" in out[0]["text"] and "Sold out: Grey" in out[0]["text"]
+        offered = listed + [msg("outbound", "The Laptop Backpack comes in Black. Which colour?"), msg("inbound", "black")]
+        out = await order_flow.step(db, W, conv, cid, "black", offered, "m2", llm_says("picked", [{"name": "Laptop Backpack", "option": "black"}]))
+        assert "CHOSEN: Laptop Backpack (Black), ₦15,000" in out[0]["text"] and "put the order together" in out[0]["text"]
+        assert await db[ORDERS].count_documents({}) == 0
+        grey = offered[:-1] + [msg("inbound", "grey")]
+        out = await order_flow.step(db, W, conv, cid, "grey", grey, "m3", llm_says("picked", [{"name": "Laptop Backpack", "option": "grey"}]))
+        assert "SOLD OUT" in out[0]["text"] and "Black" in out[0]["text"]
+        yes = offered + [msg("outbound", "Black Laptop Backpack, ₦15,000. Should I put your order together?"), msg("inbound", "yes")]
+        out = await order_flow.step(db, W, conv, cid, "yes", yes, "m4",
+                                    llm_says("order", [{"name": "Laptop Backpack", "option": "black", "quantity": 1}]))
+        assert "ORDER SUMMARY" in out[0]["text"] and "Black" in out[0]["text"]
+    run(go())
+
+
+def test_many_matches_get_one_narrowing_question_from_what_differs():
+    async def go():
+        db, shoe, conv, cid = await setup()
+        await _bags(db)
+        for name, price in (("Leather Work Bag", 30000), ("Beach Bag", 4000), ("Gym Bag", 9000)):
+            await items.create_item(db, W, {"name": name, "description": "A bag", "item_type": "physical", "category": "bags",
+                                            "price": price, "initial_quantity": 1}, "u")
+        out = await order_flow.step(db, W, conv, cid, "do you sell bags", [msg("inbound", "do you sell bags")], "m1", llm_says("browse"))
+        guide = out[0]["text"]
+        assert "6 things" in guide and "Ask ONE short" in guide and "₦4,000 to ₦30,000" in guide and "Don't list them all" in guide
+    run(go())
+
+
+def test_one_match_is_shown_first_not_ordered():
+    async def go():
+        db, shoe, conv, cid = await setup()
+        out = await order_flow.step(db, W, conv, cid, "do you have shoes", [msg("inbound", "do you have shoes")], "m1", llm_says("browse"))
+        assert "the one thing the shop has that fits is Air Max" in out[0]["text"] and await db[ORDERS].count_documents({}) == 0
+    run(go())

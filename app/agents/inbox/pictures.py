@@ -192,13 +192,22 @@ async def save_team_photo(db, workspace_id: str, conversation_id: str, data: byt
 
 # ── Sending ──────────────────────────────────────────────────────────────────
 
-async def send_picture(conv: dict, account: dict, url: str, caption: str = "") -> str:
-    """Send one photo in a private chat. Returns the provider's message id; raises like meta_transport."""
+async def send_picture(conv: dict, account: dict, url: str, caption: str = "", buttons: Optional[list] = None) -> str:
+    """Send one photo in a private chat. buttons: [(id, title)] under it, on WhatsApp. Returns the provider's message id; raises like meta_transport."""
     from .send import ProviderTimeout
     if not can_send_pictures(conv):
         raise Exception("photos can only be sent in private chats")
     if conv.get("platform") == Platform.WHATSAPP.value:
         from .whatsapp import _send
+        if buttons and caption:
+            from . import rich
+            try:
+                return await _send(account, {"to": conv.get("external_thread_id") or "", "type": "interactive",
+                                             "interactive": rich.whatsapp_photo(url, caption, buttons)})
+            except ProviderTimeout:
+                raise
+            except Exception as e:
+                print(f"[Inbox] photo sent without its buttons: {str(e)[:200]}", flush=True)
         image: dict[str, Any] = {"link": url}
         if caption:
             image["caption"] = caption[:1024]

@@ -27,7 +27,7 @@ from .channels import (
     begin_replace, finish_replace, in_sync_with_connections, link_workspace_channels,
     release_channels, subscription_issue,
 )
-from . import agent, instructions, labels, phone_app, rules
+from . import agent, instructions, labels, phone_app, rules, team_topics
 from .forward import FORWARD_HEADER, claimed_by_staging, forward_delivery, forward_url, handled_remotely
 from .meta_transport import meta_transport
 from .send import SendRefused, send_reply
@@ -239,11 +239,16 @@ async def list_conversations(
     # 200 threads would otherwise be 400 round trips.
     ids = {r["contact_identity_id"] for r in rows if r.get("contact_identity_id")}
     names: dict[str, str] = {}
+    contact: dict[str, dict] = {}
     if ids:
         # Stored as a string, so it has to be converted back to query _id.
         oids = [ObjectId(i) for i in ids if ObjectId.is_valid(i)]
         async for ident in db[IDENTITIES].find({"_id": {"$in": oids}}):
             names[str(ident["_id"])] = ident.get("display_name") or ""
+            # On WhatsApp the customer's id is their number, so the team can see and copy it.
+            contact[str(ident["_id"])] = {
+                "phone": ident.get("external_user_id", "") if ident.get("platform") == "whatsapp" else "",
+                "since": ident.get("first_seen_at")}
 
     off = await labels.reasons(db, brand_ctx.get("brand_id"), rows)
     out = []
@@ -259,6 +264,8 @@ async def list_conversations(
             "tags": r.get("tags", []),
             "last_activity_at": r.get("last_activity_at"),
             "contact_name": names.get(r.get("contact_identity_id", ""), ""),
+            "contact_phone": contact.get(r.get("contact_identity_id", ""), {}).get("phone", ""),
+            "contact_since": contact.get(r.get("contact_identity_id", ""), {}).get("since"),
             "excerpt": (last[0].get("text") if last else "")[:140],
             # Present only when the provider supplied it (PRD §8.6).
             "source_post_id": r.get("source_post_id", ""),
@@ -305,6 +312,8 @@ def _agent_view(conv: dict) -> dict:
         "situation": conv.get("situation") or "",
         "situation_label": conv.get("situation_label") or "",
         "voice_name": conv.get("voice_name") or "",
+        # What people on the team are handling for this customer (team_topics.py), oldest first.
+        "team_topics": team_topics.shown(conv),
     }
 
 
@@ -323,7 +332,15 @@ async def list_messages(
         "conversation_id": conversation_id,
     }).sort("received_at", -1).to_list(500)          # the newest 500, shown oldest first
     rows = agent.oldest_first(rows)
-    return {"messages": [{
+    talking = None
+    conv = await db[CONVERSATIONS].find_one({"_id": ObjectId(conversation_id),
+                                             "workspace_id": brand_ctx.get("brand_id")}) \
+        if ObjectId.is_valid(conversation_id) else None
+    if conv:
+        history = [{**r, "direction": r.get("direction"), "actor_id": r.get("actor_id", ""), "text": r.get("text", "")}
+                   for r in rows]
+        talking = agent.who_is_talking(await agent.load_settings(db, brand_ctx.get("brand_id")), conv, history)
+    return {"talking": talking, "messages": [{
         "id": str(r["_id"]),
         "direction": r.get("direction"),
         "text": shown_text(r.get("text", "")),
@@ -348,6 +365,29 @@ async def create_indexes(
     """The uniqueness that makes Meta's redelivery harmless. Safe to re-run."""
     await ensure_indexes(db)
     return {"status": "ok"}
+
+
+@router.post("/conversations/{conversation_id}/team-topics/{topic_id}/done")
+async def mark_team_topic_done(
+    conversation_id: str,
+    topic_id: str,
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """Someone on the team settled one thing they were handling. When nothing else is open, the chat
+    no longer waits for a person."""
+    if not ObjectId.is_valid(conversation_id):
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    conv = await db[CONVERSATIONS].find_one({"_id": ObjectId(conversation_id),
+                                             "workspace_id": brand_ctx.get("brand_id")})
+    rows = team_topics.mark_done(conv, topic_id) if conv else None
+    if rows is None:
+        raise HTTPException(status_code=404, detail="That topic is already done or no longer open.")
+    changes: dict = {team_topics.FIELD: rows}
+    if not team_topics.active({team_topics.FIELD: rows}):
+        changes.update(needs_human=False, handoff_reason="", handover=None)
+    await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": changes})
+    return {"status": "ok", "team_topics": team_topics.shown({team_topics.FIELD: rows})}
 
 
 @router.post("/conversations/{conversation_id}/hand-back")
@@ -700,8 +740,11 @@ async def get_business_details(
     brand_ctx: dict = Depends(get_active_brand_context),
 ) -> dict:
     """Payments, delivery, returns, location: what Jane tells customers without asking anyone."""
+    from app.agents.orders import permissions
     from . import business
+    role = await permissions.role_of(db, brand_ctx)
     return {"details": await business.load(db, brand_ctx.get("brand_id")),
+            "can_change_payments": await permissions.can_change_payments(db, brand_ctx.get("brand_id"), role),
             "fields": {s: {k: label for k, (label, _) in f.items()} for s, f in business.FIELDS.items()},
             "titles": business.TITLES,
             "method_types": {k: {"title": t, "fields": {f: label for f, (label, _) in fields.items()}}
@@ -714,8 +757,14 @@ async def put_business_details(
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
     brand_ctx: dict = Depends(get_active_brand_context),
 ) -> dict:
+    from app.agents.orders import permissions
     from . import business
-    saved = await business.save(db, brand_ctx.get("brand_id"), payload, brand_ctx.get("user_id", ""))
+    role = await permissions.role_of(db, brand_ctx)
+    try:
+        saved = await business.save(db, brand_ctx.get("brand_id"), payload, brand_ctx.get("user_id", ""),
+                                    payments_ok=await permissions.can_change_payments(db, brand_ctx.get("brand_id"), role))
+    except business.NotAllowed:
+        raise HTTPException(status_code=403, detail="Only the owner can change how customers pay you.")
     return {"details": saved}
 
 

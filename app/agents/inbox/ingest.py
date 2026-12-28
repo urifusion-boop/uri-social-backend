@@ -161,6 +161,7 @@ def parse_meta_event(payload: dict) -> list[dict]:
             msg = m.get("message") or {}
             if not msg or msg.get("is_echo"):
                 continue      # echoes are our own sends coming back
+            from .rich import tapped
             # A click-to-message ad says which ad opened the thread. Provider-supplied
             # only; never guessed from the wording.
             ref = msg.get("referral") or m.get("referral") or {}
@@ -175,6 +176,7 @@ def parse_meta_event(payload: dict) -> list[dict]:
                 "external_thread_id": str((m.get("sender") or {}).get("id") or ""),
                 "provider_message_id": str(msg.get("mid") or ""),
                 "text": msg.get("text") or "",
+                "button": tapped((msg.get("quick_reply") or {}).get("payload")),
                 "attachments": msg.get("attachments") or [],
                 "provider_timestamp": _ts(m.get("timestamp")),
             })
@@ -347,6 +349,7 @@ async def record_event(db, workspace_id: str, channel_account_id: str,
         "received_at": now(),
         "delivery": Delivery.ACCEPTED.value,
         **({"no_reply": ev["no_reply"]} if ev.get("no_reply") else {}),
+        **({"button": ev["button"]} if ev.get("button") else {}),
     }
     try:
         res = await db[MESSAGES].insert_one(msg)

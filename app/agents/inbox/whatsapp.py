@@ -123,6 +123,13 @@ def _text_of(m: dict) -> str:
     return _PLACEHOLDERS.get(kind, f"[{kind or 'message'}]")
 
 
+def _button_of(m: dict) -> str:
+    """Which of Uri's own buttons was tapped, "" for anything else."""
+    from .rich import tapped
+    i = m.get("interactive") or {}
+    return tapped((i.get("button_reply") or i.get("list_reply") or {}).get("id")) if m.get("type") == "interactive" else ""
+
+
 def parse(payload: dict) -> list[dict]:
     """Customer messages in a WhatsApp webhook, as the inbox's normalised events."""
     events: list[dict] = []
@@ -152,6 +159,7 @@ def parse(payload: dict) -> list[dict]:
                     "display_name": names.get(wa_id) or f"+{wa_id}",
                     "provider_message_id": str(m["id"]),
                     "text": _text_of(m),
+                    "button": _button_of(m),
                     "attachments": [{"type": media_kind, "media_id": (m.get(media_kind) or {}).get("id"),
                                      "mime_type": (m.get(media_kind) or {}).get("mime_type"),
                                      # A document's own name, so the team sees "invoice.pdf".
@@ -535,16 +543,31 @@ async def _send(account: dict, payload: dict) -> str:
     return ((body.get("messages") or [{}])[0]).get("id") or ""
 
 
-async def send_text(account: dict, to: str, text: str) -> str:
+async def send_text(account: dict, to: str, text: str, extras: Optional[dict] = None) -> str:
+    """With something to tap when there is one (rich.py). If WhatsApp won't take that, the words go on their own."""
+    from . import rich
+    from .send import ProviderTimeout
+    card = rich.whatsapp(text, extras or {})
+    if card:
+        try:
+            return await _send(account, {"to": to, "type": "interactive", "interactive": card})
+        except ProviderTimeout:
+            raise                                   # it may have arrived: never say it twice
+        except Exception as e:
+            print(f"[Inbox] sent without its button: {str(e)[:200]}", flush=True)
     return await _send(account, {"to": to, "type": "text", "text": {"body": text, "preview_url": True}})
 
 
 async def send_template(account: dict, to: str, name: str, language: str,
-                        params: Optional[list[str]] = None) -> str:
+                        params: Optional[list[str]] = None, link_end: str = "") -> str:
+    """link_end: what goes at the end of the template's button link, for one that has such a button."""
     template: dict[str, Any] = {"name": name, "language": {"code": language}}
     if params:
         template["components"] = [{"type": "body",
                                    "parameters": [{"type": "text", "text": p} for p in params]}]
+    if link_end:
+        template.setdefault("components", []).append({"type": "button", "sub_type": "url", "index": "0",
+                                                      "parameters": [{"type": "text", "text": link_end}]})
     return await _send(account, {"to": to, "type": "template", "template": template})
 
 

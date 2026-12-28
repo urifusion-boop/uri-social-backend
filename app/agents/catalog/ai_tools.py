@@ -23,9 +23,14 @@ KINDS = {"physical": "product", "digital": "digital product", "capacity": "booki
          "service": "service", "made_to_order": "made to order"}
 
 
+def _one(word: str) -> str:
+    """"bags" and "bag" are the same thing to a customer: a plain plural s is dropped before matching."""
+    return word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")) else word
+
+
 def _tokens(text: str, keep_short: bool = False) -> set[str]:
     words = re.findall(r"[a-z0-9]+", (text or "").lower())
-    return {w for w in words if w not in STOP and (len(w) >= 3 or (keep_short and len(w) >= 2))}
+    return {_one(w) for w in words if w not in STOP and (len(w) >= 3 or (keep_short and len(w) >= 2))}
 
 
 def money(amount: Optional[float], currency: str) -> str:
@@ -37,6 +42,12 @@ def money(amount: Optional[float], currency: str) -> str:
 
 async def search(db, business_id: str, query: str, limit: int = 3) -> list[dict]:
     """Active items whose name, SKU, options or category the words point at, best first."""
+    return [i for _, i in (await scored(db, business_id, query))[:limit]]
+
+
+async def scored(db, business_id: str, query: str) -> list[tuple[float, dict]]:
+    """Every active item the words point at with how strongly, best first. Two items on the same score
+    means the words don't say which one ("a bag" when the shop sells three bags)."""
     words = _tokens(query)
     short = _tokens(query, keep_short=True)
     if not words and not short:
@@ -48,7 +59,7 @@ async def search(db, business_id: str, query: str, limit: int = 3) -> list[dict]
     for v in await db[VARIANTS].find({"business_id": business_id, "status": "active"}).to_list(8000):
         variants.setdefault(v["item_id"], []).append(v)
     text = (query or "").lower()
-    scored = []
+    found = []
     for item in items:
         name = _tokens(item["name"], True)
         score = 5 * len(words & name)
@@ -62,9 +73,9 @@ async def search(db, business_id: str, query: str, limit: int = 3) -> list[dict]
         score_options = 3 * len(short & option_words) if score else 0       # an option alone never picks the item
         score += score_options + 2 * len(words & _tokens(item["category"], True))
         if score >= 2:
-            scored.append((score + len(words & _tokens(item["description"])) * 0.1, item))
-    scored.sort(key=lambda p: -p[0])
-    return [i for _, i in scored[:limit]]
+            found.append((score + len(words & _tokens(item["description"])) * 0.1, item))
+    found.sort(key=lambda p: -p[0])
+    return found
 
 
 async def alternatives(db, business_id: str, item: dict, limit: int = 3) -> list[dict]:
