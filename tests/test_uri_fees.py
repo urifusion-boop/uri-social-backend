@@ -101,7 +101,7 @@ def test_records_other_currencies_and_older_sales_are_free(env, monkeypatch):
     sold(env)
     assert owes(env)["balance"] == 0
     monkeypatch.setattr(fees.settings, "URI_FEES_FROM", "")
-    for name, day in (("production", None), ("", None), ("development", datetime(2026, 12, 21))):
+    for name, day in (("production", datetime(2026, 12, 28)), ("", datetime(2026, 12, 28)), ("development", datetime(2026, 12, 21))):
         monkeypatch.setenv("APP_ENV", name)
         assert fees.since() == day
     monkeypatch.setenv("APP_ENV", "production")
