@@ -114,6 +114,22 @@ async def order_delivery(order_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMot
     return _job(job)
 
 
+@router.get("/orders/{order_id}/auto")
+async def order_auto_booking(order_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
+    """Where Uri's own booking of this order's rider stands: why it hasn't happened, how many tries, when the next
+    one is. `auto` is null when Uri never tried."""
+    from app.agents.orders.models import ORDERS
+    from .auto import where
+    order = await db[ORDERS].find_one({"_id": order_id, "business_id": ctx["business_id"]}, {"auto_rider": 1})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found.")
+    state = where(order)
+    out: dict = {"auto": _clean(state) if state else None}
+    if state and state["problem"] == "low_balance":
+        out["balance"] = await balance.get(db, ctx["business_id"])
+    return out
+
+
 @router.post("/orders/{order_id}/book")
 async def book(order_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db),
                relay: RelayClient = Depends(relay_client)) -> dict:
