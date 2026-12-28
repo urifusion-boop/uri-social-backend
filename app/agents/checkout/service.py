@@ -196,6 +196,16 @@ def _can_return(line: dict, asked: list[dict]) -> int:
     return max(0, line["quantity"] - sum(r["quantity"] for r in asked if r["line_id"] == line["id"]))
 
 
+async def _rider_booked_at(db, order: dict) -> Optional[datetime]:
+    """When the rider now on this order was booked; None with no rider, or one that was cancelled or failed."""
+    from app.agents.delivery.models import CANCELLED as RIDER_CANCELLED, FAILED as RIDER_FAILED, JOBS
+    job_id = (order.get("delivery") or {}).get("job_id")
+    job = job_id and await db[JOBS].find_one({"_id": job_id}, {"status": 1, "booked_at": 1})
+    if not job or job.get("status") in (RIDER_CANCELLED, RIDER_FAILED):
+        return None
+    return job.get("booked_at")
+
+
 async def _after_sale(db, order: dict, mine: bool) -> dict:
     """Where it has got to, and anything on its way back."""
     paid = await db[PAYMENTS].find_one({"order_id": order["_id"], "status": PAID}, sort=[("created_at", -1)])
@@ -204,7 +214,7 @@ async def _after_sale(db, order: dict, mine: bool) -> dict:
     live = order["status"] in (*OPEN, COMPLETED)
     return {
         "progress": [{**s, "at": iso(s["at"]) if s["at"] else None} for s in progress.steps(
-            order, (paid or {}).get("paid_at") or (paid or {}).get("created_at"))],
+            order, (paid or {}).get("paid_at") or (paid or {}).get("created_at"), await _rider_booked_at(db, order))],
         "delivery_note": order.get("delivery_note", "") if order["status"] in OPEN and progress.stage(order) != FULFILLED else "",
         "delivery_failed": order["status"] in OPEN and progress.stage(order) == DELIVERY_FAILED,
         "returnable": {line["id"]: n for line in order["lines"] if live and (n := _can_return(line, asked))},

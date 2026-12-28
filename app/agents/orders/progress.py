@@ -44,8 +44,9 @@ def _at(order: dict, status: str) -> Optional[datetime]:
     return (order.get("steps") or {}).get(status)
 
 
-def steps(order: dict, paid_at: Optional[datetime] = None) -> list[dict]:
-    """[{key, label, done, now, at}] in order. `now` is what is happening at this moment."""
+def steps(order: dict, paid_at: Optional[datetime] = None, rider_at: Optional[datetime] = None) -> list[dict]:
+    """[{key, label, done, now, at}] in order. `now` is what is happening at this moment. `rider_at`: when a rider was
+    booked for a delivery (none, or cancelled or failed: no such step), shown between packed and on the way."""
     kind, status = way(order), stage(order)
     order_of = [PACKED, ON_THE_WAY, FULFILLED]
     reached = {PACKED: 0, ON_THE_WAY: 1, DELIVERY_FAILED: 1, FULFILLED: 2}.get(status, -1)      # a failed delivery had left the shop
@@ -55,6 +56,8 @@ def steps(order: dict, paid_at: Optional[datetime] = None) -> list[dict]:
         {"key": "paid", "label": "Payment confirmed", "done": order["payment_status"] in SETTLED, "at": paid_at},
     ]
     for key in order_of:
+        if key == ON_THE_WAY and kind == "delivery" and rider_at:
+            out.append({"key": "rider", "label": "Rider booked", "done": True, "at": rider_at})
         if key in _LABELS[kind]:
             done = order_of.index(key) <= reached
             out.append({"key": key, "label": _LABELS[kind][key], "done": done, "at": _at(order, key) if done else None})

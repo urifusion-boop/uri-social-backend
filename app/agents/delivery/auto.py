@@ -138,6 +138,24 @@ async def settings_changed(db, business_id: str) -> None:
                                  {"$unset": {f"{FIELD}.next_at": ""}})
 
 
+async def balance_added(db, business_id: str) -> int:
+    """Money just went into the delivery balance: riders held back for a low balance are tried on the next quick
+    check (seconds away), not in up to half an hour. Returns how many orders were waiting for it."""
+    done = await db[ORDERS].update_many({"business_id": business_id, f"{FIELD}.done": {"$ne": True},
+                                         f"{FIELD}.told": "low_balance"}, {"$unset": {f"{FIELD}.next_at": ""}})
+    return done.modified_count
+
+
+def where(order: dict) -> Optional[dict]:
+    """Where the automatic booking of this order stands, for the owner's order screen. None when Uri never tried."""
+    state = order.get(FIELD) or {}
+    if not state.get("state") or state["state"] in ("not_needed", "paid_before"):
+        return None
+    return {"state": state["state"], "problem": state.get("told") if state["state"] == "waiting" else "",
+            "tries": state.get("tries", 0), "most_tries": CHOWDECK_TRIES, "next_at": state.get("next_at"),
+            "error": state.get("error", "") if state["state"] in ("retrying", "gave_up") else ""}
+
+
 async def _one(db, s: dict, order: dict, relay, now: datetime) -> str:
     from . import service
     state = order.get(FIELD) or {}
@@ -174,7 +192,8 @@ async def _one(db, s: dict, order: dict, relay, now: datetime) -> str:
             if state.get("told") != reason:
                 await _tell(db, order, f"Rider not booked for {order['order_number']}",
                             f"{order['order_number']} is paid, but {PROBLEMS[reason]}. The rider is booked by itself once it's fixed.")
-            await _mark(db, order, state="waiting", told=reason, next_at=now + (TOP_UP_AGAIN if reason == "low_balance" else LOOK_AGAIN))
+            await _mark(db, order, state="waiting", told=reason, error="",
+                        next_at=now + (TOP_UP_AGAIN if reason == "low_balance" else LOOK_AGAIN))
             return reason
         tries = state.get("tries", 0) + 1
         if tries >= CHOWDECK_TRIES:
