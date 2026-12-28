@@ -454,6 +454,9 @@ async def _settle(db, pay: dict, actor: str, mine: bool = False, now: Optional[d
             if extra > 0:
                 await _log(db, order, "payment_overpaid", actor, {"extra": extra, "payment_id": pay["_id"]})
             await _commit_if_paid(db, order, actor)
+            if order["payment_status"] == PAID:
+                from app.agents.delivery import auto
+                auto.right_away(db, order["_id"])      # the rider, if the shop has Uri book them; never holds this up
     await db[PAYMENTS].update_one({"_id": pay["_id"]}, {"$set": {"applied": True, "applied_at": utcnow()}})
     return await get_order(db, order["business_id"], order["_id"])
 

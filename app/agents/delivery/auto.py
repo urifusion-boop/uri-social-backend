@@ -1,8 +1,11 @@
-"""Riders booked by themselves, so a busy shop never has to book each one by hand.
+"""Riders booked for the shop, so a busy shop never has to book each one by hand.
 
-On by default; the shop can switch it off and book every rider itself, as before. A paid order that goes out by
-delivery gets its rider once the shop's packing time has passed, and only while the shop is open (its pickup hours,
-when it set them). Nothing is booked twice: an order that already has, or once had, a booking is left to the shop.
+Every rule is the shop's own, in Delivery settings: whether Uri books riders at all (`auto_book`), how long after the
+payment (`packing_minutes`, any number of minutes from 0, "straight away", to a day), and whether only while the shop
+is open (`only_when_open`, its pickup hours, when it set them). With no packing time the rider is booked the moment the
+payment is confirmed (`right_away`); otherwise at payment time plus the packing time, which the quick check below picks
+up within seconds. A change to the settings applies to orders already waiting. Nothing is booked twice: an order that
+already has, or once had, a booking is left to the shop.
 
 When something is missing (the pickup address, the customer's phone, enough delivery balance) nothing is booked: the
 owner is told once what to fix, and the next check after the fix books it. If Chowdeck refuses, it is tried again a
@@ -13,15 +16,20 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from app.agents.catalog.models import utcnow
-from app.agents.orders.models import DELIVERY_FAILED, FULFILLED, ON_THE_WAY, OPEN, ORDERS, PAID, RETURNED
+from app.agents.orders.models import DELIVERY_FAILED, FULFILLED, ON_THE_WAY, OPEN, ORDERS, PAID, PAYMENTS, RETURNED
 from app.agents.orders.progress import stage, way
 
 from . import balance
 from .models import JOBS, SETTINGS, DeliveryError
 
+import asyncio
+
 FIELD = "auto_rider"                 # on the order: where its automatic booking stands
 ACTOR = "uri-auto"
-DEFAULT_PACKING = 30                 # minutes between the payment and the rider being booked
+# Where a new shop starts, until it chooses: booked straight away, only while open. Each is the shop's to change.
+DEFAULT_PACKING = 0                  # minutes between the payment and the rider being booked
+DEFAULT_ONLY_WHEN_OPEN = True
+CHECK_SECONDS = 15                   # how often waiting orders are looked at; the paid moment itself books at once
 MOST_PACKING = 24 * 60
 CHOWDECK_TRIES = 3
 LOOK_AGAIN = timedelta(minutes=2)    # something the shop has to fix: checked again on every pass
@@ -45,6 +53,10 @@ def _naive(at: Optional[datetime]) -> datetime:
 
 def is_on(s: dict) -> bool:
     return bool(s.get("enabled")) and s.get("auto_book", True) is not False
+
+
+def only_when_open(s: dict) -> bool:
+    return s.get("only_when_open", DEFAULT_ONLY_WHEN_OPEN) is not False
 
 
 def packing(s: dict) -> timedelta:
@@ -92,19 +104,38 @@ async def opens_at(db, business_id: str, now: datetime) -> Optional[datetime]:
     return None
 
 
+ORDERS_PAGE = "/workspace/?tab=messages&view=orders"
+
+
 async def _tell(db, order: dict, title: str, text: str) -> None:
-    """The owner's bell. Never stops the check."""
+    """The owner's bell, opening the orders page. Never stops the check."""
     try:
         from app.agents.inbox.agent import _owner_of
         from app.services.brand_notifier import notify_in_app
         if user_id := await _owner_of(db, order["business_id"]):
-            await notify_in_app(db, user_id, order["business_id"], "delivery", title, text, "/workspace")
+            await notify_in_app(db, user_id, order["business_id"], "delivery", title, text, ORDERS_PAGE)
     except Exception as e:
         print(f"[Delivery] {order['business_id']} not told about {order['order_number']}: {type(e).__name__}: {e}", flush=True)
 
 
 async def _mark(db, order: dict, **fields) -> None:
     await db[ORDERS].update_one({"_id": order["_id"]}, {"$set": {f"{FIELD}.{k}": v for k, v in fields.items()}})
+
+
+async def _paid_at(db, order: dict, state: dict) -> datetime:
+    """When the order was paid: noted at that moment, else the payment's own confirmation, else its last change."""
+    if state.get("paid_at"):
+        return _naive(state["paid_at"])
+    rows = await db[PAYMENTS].find({"order_id": order["_id"], "status": PAID}).sort("confirmed_at", -1).limit(1).to_list(1)
+    at = rows and (rows[0].get("confirmed_at") or rows[0].get("applied_at"))
+    return _naive(at or order.get("updated_at"))
+
+
+async def settings_changed(db, business_id: str) -> None:
+    """New packing time or opening-hours rule: orders already waiting are looked at again on the next check."""
+    await db[ORDERS].update_many({"business_id": business_id, f"{FIELD}.done": {"$ne": True},
+                                  f"{FIELD}.state": {"$in": ["packing", "closed"]}},
+                                 {"$unset": {f"{FIELD}.next_at": ""}})
 
 
 async def _one(db, s: dict, order: dict, relay, now: datetime) -> str:
@@ -120,11 +151,13 @@ async def _one(db, s: dict, order: dict, relay, now: datetime) -> str:
         await _mark(db, order, done=True, state="paid_before")       # paid before this was on: never a surprise rider
         return "paid_before"
     if not state.get("seen_at"):
-        state = {"seen_at": now, "next_at": now + packing(s)}
-        await _mark(db, order, **state)
-        if packing(s):
-            return "packing"
-    if (opening := await opens_at(db, order["business_id"], now)) is not None:
+        state = {**state, "seen_at": now}
+        await _mark(db, order, seen_at=now)
+    due = await _paid_at(db, order, state) + packing(s)
+    if due > _naive(now):
+        await _mark(db, order, next_at=due, state="packing")
+        return "packing"
+    if only_when_open(s) and (opening := await opens_at(db, order["business_id"], now)) is not None:
         await _mark(db, order, next_at=opening, state="closed")
         return "closed"
     try:
@@ -153,7 +186,48 @@ async def _one(db, s: dict, order: dict, relay, now: datetime) -> str:
         await _mark(db, order, state="retrying", tries=tries, error=str(e)[:300], next_at=now + TRY_AGAIN)
         return "retrying"
     await _mark(db, order, done=True, state="booked", job_id=job["_id"], booked_at=now)
+    charged = job.get("charged") or job.get("price") or 0
+    await _tell(db, order, f"Rider booked for {order['order_number']}",
+                f"A Chowdeck rider is booked for {order['order_number']}"
+                + (f", ₦{charged / 100:,.0f} from your delivery balance" if charged else "") + ". We'll tell you when the rider is assigned.")
     return "booked"
+
+
+_RUNNING: set = set()
+
+
+def right_away(db, order_id: str) -> None:
+    """The order has just been paid: book its rider now rather than at the next check. Never holds up the payment."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    task = loop.create_task(paid_now(db, order_id))
+    _RUNNING.add(task)
+    task.add_done_callback(_RUNNING.discard)
+
+
+async def paid_now(db, order_id: str, relay=None, now: Optional[datetime] = None) -> Optional[str]:
+    from app.core.config import settings
+    from . import service
+    try:
+        if relay is None and not getattr(settings, "CHOWDECK_API_KEY", ""):
+            return None
+        order = await db[ORDERS].find_one({"_id": order_id})
+        if not order or order.get("test") or order["payment_status"] != PAID or order["status"] not in OPEN:
+            return None
+        now = now or utcnow()
+        await db[ORDERS].update_one({"_id": order_id, f"{FIELD}.paid_at": {"$exists": False}}, {"$set": {f"{FIELD}.paid_at": now}})
+        s = await service.get_settings(db, order["business_id"])
+        if not is_on(s) or (order.get(FIELD) or {}).get("done"):
+            return None
+        if relay is None:
+            from .chowdeck import default_client
+            relay = default_client()
+        return await _one(db, s, await db[ORDERS].find_one({"_id": order_id}), relay, now)
+    except Exception as e:                      # the quick check tries again
+        print(f"[Delivery] booking the rider for {order_id} at payment failed: {type(e).__name__}: {e}", flush=True)
+        return None
 
 
 async def sweep(db, relay, now: Optional[datetime] = None) -> dict:

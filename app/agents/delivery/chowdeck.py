@@ -78,7 +78,7 @@ class RelayClient:
     async def get(self, reference: str) -> dict:
         data = await self._call("GET", f"/relay/delivery/{reference}")
         return {"reference": reference, "status": status_of(data.get("status")), "tracking_url": data.get("tracking_url", ""),
-                "driver": data.get("driver") or data.get("rider") or {}}
+                "driver": rider_of(data), "fields": sorted(str(k) for k in data)[:60]}
 
     async def cancel(self, reference: str, reason: str) -> dict:
         return await self._call("POST", f"/relay/delivery/{reference}/cancel", {"reason": reason[:300] or "Cancelled"})
@@ -102,6 +102,38 @@ _STATUSES = {
 
 def status_of(raw) -> str:
     return _STATUSES.get(str(raw or "").strip().lower(), "")
+
+
+# Where a delivery names its rider. Chowdeck's Relay pages don't show the rider's fields, and its test account has
+# sent none so far (Dec 2026), so every likely name is read. `fields` on the booking keeps the names Chowdeck really
+# sent, so the first live rider shows which ones it uses.
+_RIDER_KEYS = ("driver", "rider", "dispatcher", "courier", "assigned_rider", "rider_details", "driver_details", "agent")
+
+
+def _text(value, most: int = 120) -> str:
+    return str(value).strip()[:most] if isinstance(value, (str, int, float)) and str(value).strip() else ""
+
+
+def rider_of(data: dict) -> dict:
+    """{name, phone, vehicle, plate, photo}: only what Chowdeck sent, nothing made up."""
+    raw = next((data[k] for k in _RIDER_KEYS if isinstance(data.get(k), dict) and data[k]), None)
+    if raw is None:
+        return {}
+    first, last = _text(raw.get("first_name")), _text(raw.get("last_name"))
+    name = _text(raw.get("name")) or _text(raw.get("full_name")) or " ".join(x for x in (first, last) if x)
+    vehicle, plate = raw.get("vehicle"), ""
+    if isinstance(vehicle, dict):
+        plate = _text(vehicle.get("plate_number")) or _text(vehicle.get("plate"))
+        vehicle = vehicle.get("type") or vehicle.get("name") or vehicle.get("model")
+    found = {"name": name,
+             "phone": _text(raw.get("phone")) or _text(raw.get("phone_number")) or _text(raw.get("mobile")),
+             "vehicle": _text(vehicle) or _text(raw.get("vehicle_type")),
+             "plate": plate or _text(raw.get("plate_number")) or _text(raw.get("vehicle_plate")) or _text(raw.get("plate")),
+             "photo": _text(raw.get("photo"), 500) or _text(raw.get("image"), 500) or _text(raw.get("avatar"), 500)
+                      or _text(raw.get("profile_picture"), 500)}
+    if found["photo"] and not found["photo"].startswith("https://"):
+        found["photo"] = ""
+    return {k: v for k, v in found.items() if v}
 
 
 def default_client() -> RelayClient:
