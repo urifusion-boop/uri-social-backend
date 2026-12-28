@@ -1,0 +1,135 @@
+"""The shop page: customers look through everything a business sells and add it to their order, from the chat's own
+link or from the order page. Photos, descriptions, options and prices; never how many are left."""
+import pytest
+from bson import ObjectId
+
+from app.agents.checkout import shop
+from app.agents.checkout.router import shop_router
+from app.agents.inbox import agent
+from app.agents.inbox.entities import CONVERSATIONS
+from app.agents.orders.models import ORDERS
+from tests.test_checkout import env as checkout_env, orders_env, start  # noqa: F401
+from tests.test_orders import item
+from tests.test_orders_scenarios import run
+
+
+@pytest.fixture()
+def env(checkout_env):
+    checkout_env.app.include_router(shop_router)
+    shop._indexed = False
+    return checkout_env
+
+
+def chat(env, platform="whatsapp"):
+    conv = {"_id": ObjectId(), "workspace_id": "b1", "platform": platform, "kind": "dm", "display_name": "Ada Obi"}
+    run(env.db[CONVERSATIONS].insert_one(conv))
+    url = run(shop.link_for(env.db, conv))
+    return conv, url.rsplit("s=", 1)[1]
+
+
+def wig(env, **over):
+    return item(env, **{"name": "Bone straight wig", "description": "22 inch, soft and full", "price": 45000, "sku": "W1",
+                        "initial_quantity": 3, "images": ["https://img.test/wig.jpg"], **over})
+
+
+def test_each_chat_has_its_own_lasting_link_on_the_shop_site(env):
+    conv, token = chat(env)
+    again = run(env.db[CONVERSATIONS].find_one({"_id": conv["_id"]}))
+    assert run(shop.link_for(env.db, again)) == f"https://shop.test/shop/?s={token}"
+    other, token2 = chat(env)
+    assert token2 != token
+
+
+def test_the_page_shows_photo_description_and_price_but_never_how_many_are_left(env):
+    wig(env)
+    _, token = chat(env)
+    res = env.get(f"/shop/{token}")
+    assert res.status_code == 200, res.text
+    got = res.json()
+    one = got["items"][0]
+    assert {k: one[k] for k in ("name", "description", "image", "price", "currency", "sold_out")} == {
+        "name": "Bone straight wig", "description": "22 inch, soft and full", "image": "https://img.test/wig.jpg",
+        "price": 4_500_000, "currency": "NGN", "sold_out": False}
+    for word in ("quantity", "available", "on_hand", "stock"):
+        assert word not in str(got["items"]), f"no {word} on the shop page"
+    assert got["bag"]["count"] == 0 and got["shop"]["name"]
+
+
+def test_sold_out_items_show_last_and_cant_be_added(env):
+    gone = wig(env, name="Kinky curls", sku="K1", initial_quantity=0)
+    wig(env)
+    _, token = chat(env)
+    items = env.get(f"/shop/{token}").json()["items"]
+    assert [i["name"] for i in items] == ["Bone straight wig", "Kinky curls"] and items[1]["sold_out"]
+    res = env.post(f"/shop/{token}/items", json={"item_id": gone["id"], "quantity": 1})
+    assert res.status_code == 409 and "sold out" in res.json()["detail"]["message"]
+
+
+def test_adding_from_the_chats_link_fills_that_chats_bag_and_gives_its_order_link(env):
+    w = wig(env)
+    conv, token = chat(env)
+    res = env.post(f"/shop/{token}/items", json={"item_id": w["id"], "quantity": 2, "key": "k1"})
+    assert res.status_code == 200, res.text
+    bag = res.json()["bag"]
+    assert bag["count"] == 2 and bag["items_total"] == 9_000_000 and bag["token"]
+    order = run(env.db[ORDERS].find_one({"public_token": bag["token"]}))
+    assert order["source_ref"] == str(conv["_id"]) and order["status"] == "awaiting_customer"
+    assert order["customer"]["name"] == "Ada Obi" and order["customer"]["channel"] == "whatsapp"
+    again = env.post(f"/shop/{token}/items", json={"item_id": w["id"], "quantity": 2, "key": "k1"}).json()["bag"]
+    assert again["count"] == 2, "the same tap sent twice adds once"
+    more = env.post(f"/shop/{token}/items", json={"item_id": w["id"], "quantity": 1, "key": "k2"}).json()["bag"]
+    assert more["count"] == 3 and more["token"] == bag["token"], "into the same bag"
+    assert env.get(f"/shop/{token}").json()["bag"]["count"] == 3
+
+
+def test_an_item_with_options_needs_one_chosen(env):
+    w = wig(env, initial_quantity=None)
+    for size in ("18", "22"):
+        res = env.post(f"/catalog/items/{w['id']}/variants",
+                       json={"name": f"{size} inch", "attributes": {"length": size}, "price": 40000 + int(size) * 100,
+                             "initial_quantity": 2, "sku": f"W{size}"})
+        assert res.status_code == 201, res.text
+    _, token = chat(env)
+    one = env.get(f"/shop/{token}").json()["items"][0]
+    assert [o["name"] for o in one["options"]] == ["18 inch", "22 inch"] and one["price"] == 4_180_000 and one["from_price"]
+    assert env.post(f"/shop/{token}/items", json={"item_id": w["id"]}).json()["detail"]["reason"] == "pick_option"
+    res = env.post(f"/shop/{token}/items", json={"item_id": w["id"], "variant_id": one["options"][1]["id"]})
+    assert res.status_code == 200 and res.json()["bag"]["items_total"] == 4_220_000
+
+
+def test_a_bad_link_or_paused_checkout_says_so(env):
+    assert env.get("/shop/nope").status_code == 404
+    w = wig(env)
+    _, token = chat(env)
+    from app.agents.checkout import switches
+    run(switches.save(env.db, "b1", {"paused": True}, "u1"))
+    assert env.get(f"/shop/{token}").json()["stopped"]
+    assert env.post(f"/shop/{token}/items", json={"item_id": w["id"]}).status_code == 409
+
+
+def test_add_more_items_from_the_order_page_adds_to_that_order(env):
+    shoe, order, url = start(env)
+    w = wig(env)
+    got = env.get(f"{url}/shop").json()
+    assert {i["name"] for i in got["items"]} == {"Air Max", "Bone straight wig"} and got["bag"]["count"] == 1
+    res = env.post(f"{url}/shop/items", json={"item_id": w["id"], "quantity": 1, "key": "a1"})
+    assert res.status_code == 200 and res.json()["bag"]["count"] == 2
+    lines = env.get(url).json()["lines"]
+    assert [line["name"] for line in lines] == ["Air Max", "Bone straight wig"]
+    env.post(f"{url}/shop/items", json={"item_id": shoe["id"], "quantity": 1, "key": "a2"})
+    assert [line["quantity"] for line in env.get(url).json()["lines"]] == [2, 1], "the same item adds to its line"
+
+
+def test_a_placed_order_cant_take_more_items(env):
+    _, order, url = start(env)
+    assert env.post(f"/orders/{order['id']}/confirm", json={"customer_accepted": True}).status_code == 200
+    assert env.get(f"{url}/shop").status_code == 409
+
+
+def test_jane_gets_the_chats_shop_link_only_when_the_shop_has_items(env):
+    conv, _ = chat(env)
+    assert run(agent._shop_source(env.db, "b1", conv)) == []
+    wig(env)
+    fresh = run(env.db[CONVERSATIONS].find_one({"_id": conv["_id"]}))
+    got = run(agent._shop_source(env.db, "b1", fresh))
+    assert len(got) == 1 and f"https://shop.test/shop/?s={fresh['shop_token']}" in got[0]["text"]

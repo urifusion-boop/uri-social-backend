@@ -13,6 +13,7 @@ from app.agents.orders.models import ORDERS
 from tests.test_checkout import bank, details, env, orders_env, place, start  # noqa: F401
 from tests.test_order_updates import ask, bought, chat, connect, meta, page, shop, step  # noqa: F401
 from tests.test_orders import item, stock_of
+from app.agents.catalog.models import utcnow
 from tests.test_orders_scenarios import get, run
 
 LINK = "https://shop.test/order/?t=abc_-1"
@@ -142,6 +143,18 @@ def tap(env, cid, button, title="Buy now"):
 
 def bag(env, cid):
     return run(env.db[ORDERS].find({"source_ref": cid}).to_list(9))
+
+
+@pytest.mark.payment_fee
+def test_the_bag_message_gives_what_the_items_come_to_and_never_a_fee(out):
+    """The processing fee is a line in the order page's totals, never something the chat spells out."""
+    shoe, cid = item(out, initial_quantity=5), chat(out)
+    tap(out, cid, f"uri:buy:{shoe['id']}")
+    order, = bag(out, cid)
+    assert order["payment_fee"] > 0 and order["total"] > 4_500_000, "the shop lets customers pay the fee"
+    text = out.sent[-1][1]
+    assert "That's ₦45,000." in text and "fee" not in text.lower()
+    assert f"₦{order['total'] // 100:,}" not in text, "the total with the fee shows only on the order page"
 
 
 def test_buy_now_makes_the_bag_and_sends_the_checkout_button(out):
@@ -340,7 +353,9 @@ def test_too_late_once_the_rider_has_it_and_a_claimed_payment_is_never_dropped(e
     _, _, url = start(env, shoe=item(env, sku="C"))
     details(env, url)
     place(env, url)
-    env.post(f"{url}/payment-sent")
+    # "I've paid" is gone, but an order that said so before keeps being treated as maybe paid
+    token = url.rsplit("/", 1)[1]
+    run(env.db["orders"].update_one({"public_token": token}, {"$set": {"payment_claimed_at": utcnow()}}))
     assert cancel(env, url).json()["status"] == "confirmed"
 
 

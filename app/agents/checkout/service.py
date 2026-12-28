@@ -17,14 +17,15 @@ from typing import Any, Optional
 from bson import ObjectId
 from pymongo import ReturnDocument
 
-from app.agents.catalog import availability, reservations
+from app.agents.catalog import availability
 from app.agents.catalog.items import effective_price, get_item, get_variant
 from app.agents.catalog.models import AWAITING, RESERVATIONS, CatalogError, iso, utcnow
 from app.agents.inbox import business
-from app.agents.checkout import codes, fees, pickup, switches
+from app.agents.checkout import codes, pickup, switches
 from app.agents.checkout.payments import flow
+from app.agents.delivery import pricing
+from app.agents.delivery.models import DeliveryError
 from app.agents.orders import receipt, progress, returns, service as orders, update_route
-from app.agents.orders.notify import _money
 from app.agents.orders.models import (
     CANCELLED, COMPLETED, CONFIRMED, DELIVERY_FAILED, EDITABLE, EXPIRED, FULFILLED, NOT_STARTED, ON_THE_WAY, OPEN, ORDERS, PAID, PAYMENTS, PENDING, QUEUED, REFUNDS, RETURNED,
     OrderError, to_minor,
@@ -122,12 +123,20 @@ def _delivery_fee(order: dict) -> int:
     return order.get("delivery_fee", order["fees_total"])
 
 
-def _delivery_options(order: dict, details: dict) -> list[dict]:
+def _delivery_options(order: dict, details: dict, distance: Optional[dict] = None) -> list[dict]:
+    """With distance (the shop delivers through Chowdeck) delivery has no set fee: it is priced for the customer's own
+    address, and the fee shown is the price for the address already on the order, or 0 until there is one."""
     if not _needs_address(order):
         return []
     info = details.get("delivery") or {}
-    options = [{"method": "delivery", "fee": _delivery_fee(order), "areas": info.get("areas", ""), "fees": info.get("fees", ""),
-                "time": info.get("time", "")}]
+    if distance:
+        q = pricing.kept(order, (order.get("delivery") or {}).get("address", ""), distance["pickup_address"])
+        options = [{"method": "delivery", "fee": q["price"] if q else 0, "by_distance": True,
+                    "from": pricing.area(distance["pickup_address"]), "areas": info.get("areas", ""), "fees": "",
+                    "time": info.get("time", "")}]
+    else:
+        options = [{"method": "delivery", "fee": _delivery_fee(order), "areas": info.get("areas", ""), "fees": info.get("fees", ""),
+                    "time": info.get("time", "")}]
     if info.get("pickup"):
         options.append({"method": "pickup", "fee": 0, "where": info["pickup"]})
     return options
@@ -136,7 +145,7 @@ def _delivery_options(order: dict, details: dict) -> list[dict]:
 async def _ways(db, order: dict, details: dict) -> list[dict]:
     """The shop's own ways: its delivery price, and pickup. A rider the shop books later is paid from its delivery balance.
     Pickup comes with the times customers can choose, while they can still choose one."""
-    options = _delivery_options(order, details)
+    options = _delivery_options(order, details, await pricing.by_distance(db, order["business_id"]))
     for o in options:
         if o["method"] == "pickup" and _details_open(order):
             o["times"] = pickup.slots(await pickup.read(db, order["business_id"]))
@@ -149,40 +158,21 @@ async def _awaiting_shop(db, order: dict) -> bool:
     return bool(ids) and bool(await db[RESERVATIONS].find_one({"_id": {"$in": ids}, "status": AWAITING}))
 
 
-def _methods(order: dict, details: dict) -> list[dict]:
-    """The shop's own ways to be paid, in this order's currency."""
-    ready = [m for m in (details.get("payments") or {}).get("methods") or []
-             if business.method_ready(m) and (m.get("currency") or order["currency"]) == order["currency"]]
-    return sorted(ready, key=lambda m: not m.get("preferred"))
-
-
-async def _on_delivery(db, order: dict) -> str:
-    """"delivery" or "pickup" when this order may be paid for when it's handed over, "" when it may not. Never while the
-    shop owes Uri too much: nothing passes a payment company."""
-    kind = progress.way(order)
-    if kind == "service" or not order.get("details_at") or order["paid_amount"] > 0:
-        return ""
-    if not (await switches.read(db, order["business_id"]))["on_delivery"] or await fees.behind(db, order["business_id"]):
-        return ""
-    return kind
-
-
 async def _pay(db, order: dict, details: dict) -> Optional[dict]:
+    """How this order is paid. Only through Squad: customers are never given a shop's own account, and nothing is paid
+    on delivery. `methods`, `note` and `on_delivery` stay in the reply, always empty, for pages still open from before.
+    Orders that chose pay on delivery or said "I've paid" before that keep their state until they're settled."""
     if order["status"] not in OPEN or order["due_amount"] <= 0 or order["payment_status"] == PAID:
         return None
     if await _awaiting_shop(db, order):
         return {"state": "shop_first", "methods": [], "note": "", "reference": ""}
     if order.get("test"):
         return {"state": "test", "methods": [], "note": "", "reference": "", "online": None, "on_delivery": ""}
-    methods = _methods(order, details)
-    note = (details.get("payments") or {}).get("note", "")
     online = await flow.offered(db, order)
-    later = progress.way(order) if order.get("pay_on_delivery") else await _on_delivery(db, order)
-    asked = await db[PAYMENTS].find_one({"order_id": order["_id"], "status": PENDING}, sort=[("created_at", -1)])
+    later = progress.way(order) if order.get("pay_on_delivery") else ""
     state = ("on_delivery" if order.get("pay_on_delivery") else "claimed" if order.get("payment_claimed_at")
-             else "ready" if online or methods or note or later else "shop_sends")
-    return {"state": state, "online": online, "on_delivery": later,
-            "methods": methods, "note": note, "reference": order["order_number"] if asked or methods else ""}
+             else "ready" if online else "unavailable")
+    return {"state": state, "online": online, "on_delivery": later, "methods": [], "note": "", "reference": ""}
 
 
 async def _newer(db, order: dict) -> str:
@@ -423,13 +413,39 @@ async def save_details(db, token: str, raw: Any, key: str = "") -> tuple[dict, s
         delivery["pickup_at"] = at
     key = key if knows_customer(order, key) else secrets.token_urlsafe(24)
     changes: dict[str, Any] = {"customer": customer, "delivery": delivery, "details_at": utcnow(), "checkout_key": _hash(key)}
-    if order["status"] in EDITABLE and options:
-        own = _delivery_fee(order)
+    distance = await pricing.by_distance(db, order["business_id"]) if options else None
+    # A chat order the customer already said yes to gets its delivery price too, while nothing has been paid on it.
+    priced = order["status"] in EDITABLE or (distance and order["status"] == CONFIRMED and not order["paid_amount"])
+    if priced and options:
+        if distance and delivery["method"] == "delivery":
+            try:
+                q = await pricing.price(db, order, delivery["address"], distance)
+            except DeliveryError as e:
+                raise CheckoutError(e.detail, 422, "details", {"address": e.detail}) from e
+            own, changes[pricing.FIELD] = q["price"], q
+        else:
+            own = _delivery_fee(order) if not distance else (order.get("delivery_fee") or 0)
         fee = own if delivery["method"] == "delivery" else 0
         changes.update(delivery_fee=own, **_totals(order, order["lines"], fee))
     saved = await _save(db, order, changes, (*EDITABLE, CONFIRMED))
     await orders._log(db, saved, "updated", ACTOR, {"fields": ["customer", "delivery"]})
     return saved, key
+
+
+async def delivery_price(db, token: str, address: Any) -> dict:
+    """The price to deliver this order to an address the customer is typing, before they save their details: from where
+    to where, and how much. Only for a shop that delivers through Chowdeck."""
+    order = await orders.get_by_token(db, token)
+    if not _details_open(order):
+        raise CheckoutError("This order is already placed. Ask in the chat to change the address.", 409, "placed")
+    distance = await pricing.by_distance(db, order["business_id"]) if _needs_address(order) else None
+    if not distance:
+        raise CheckoutError("This shop sets its own delivery fee.", 409, "not_by_distance")
+    try:
+        return pricing.shown(await pricing.price(db, order, str(address or ""), distance))
+    except DeliveryError as e:
+        raise CheckoutError(e.detail, e.status if e.status in (400, 422, 429, 503) else 422, e.reason or "unpriced",
+                            {"address": e.detail}) from e
 
 
 async def _updates(db, order: dict, customer: dict) -> Optional[dict]:
@@ -473,7 +489,7 @@ async def place(db, token: str, expected_total: Any) -> dict:
     """The customer's own yes. They agree to the exact total on their screen, or are shown the new one first."""
     order = await orders.get_by_token(db, token)
     if order["status"] in OPEN:
-        return await _ask_to_pay(db, order)           # a second tap, or a page left open
+        return order                                  # a second tap, or a page left open
     if order["status"] not in EDITABLE:
         raise CheckoutError("This order is closed. Ask in the chat to start a new one.", 409, "closed")
     if not order.get("details_at"):
@@ -489,10 +505,10 @@ async def place(db, token: str, expected_total: Any) -> dict:
     done = await orders.confirm(db, order["business_id"], order["_id"], True, ACTOR)
     if done["status"] == "confirming":
         raise CheckoutError("Your order is being placed. Give it a moment.", 409, "changed")
-    done = await _ask_to_pay(db, done)
     await _tell_team(db, done, f"New order {done['order_number']}", "Placed from the checkout page. "
-                     + ("You'll be told when the payment arrives." if done["due_amount"] and await flow.offered(db, done) else "Confirm the payment when it arrives." if (await _pay(db, done, await business.for_customers(db, done["business_id"])) or {}).get("state") == "ready"
-                        else "Send the payment details in the chat." if done["due_amount"] else "Nothing to pay."))
+                     + ("You'll be told when the payment arrives." if done["due_amount"] and await flow.offered(db, done)
+                        else "Online payments aren't set up yet, so the customer can't pay. Add your payout account in Business details, under Payments."
+                        if done["due_amount"] else "Nothing to pay."))
     return done
 
 
@@ -506,62 +522,15 @@ async def _ready_but_stopped(db, order: dict) -> None:
 
 
 async def choose_on_delivery(db, token: str) -> dict:
-    """The customer pays when it's handed over. The items stop being held for a payment and are kept for them instead,
-    so the order no longer lapses; the team takes the money and records it before marking it delivered."""
-    order = await orders.get_by_token(db, token)
-    if order.get("pay_on_delivery") and order["status"] in OPEN:
-        return order                                            # a second tap
-    if order["status"] not in OPEN or order["due_amount"] <= 0:
-        raise CheckoutError("There is nothing to pay on this order.", 409, "nothing_due")
-    if await _awaiting_shop(db, order) or not await _on_delivery(db, order):
-        raise CheckoutError("This order can't be paid on delivery. Choose another way to pay.", 409, "no_on_delivery")
-    # Cash or a transfer at the door doesn't go through Squad, so Squad's part of the payment fee comes off.
-    rule = {**order["fee_rule"], "squad_bp": 0} if order.get("fee_rule") else None
-    money = orders.compute_totals(order["lines"], order["fees_total"], order["discount_total"], order["tax_total"], rule)
-    won = await db[ORDERS].find_one_and_update(
-        {"_id": order["_id"], "status": {"$in": list(OPEN)}, "paid_amount": 0, "pay_on_delivery": {"$ne": True},
-         "updated_at": order["updated_at"]},
-        {"$set": {"pay_on_delivery": True, "payment_due_at": None, "fee_rule": rule, "payment_fee": money["payment_fee"],
-                  "total": money["total"], "due_amount": money["total"], "updated_at": utcnow()}}, return_document=ReturnDocument.AFTER)
-    if not won:
-        raise CheckoutError("Your order just changed. Here is the latest.", 409, "changed")
-    try:
-        for line in won["lines"]:
-            if line.get("reservation_id"):
-                await reservations.commit(db, won["business_id"], line["reservation_id"], ACTOR, won["_id"], paid=False)
-    except CatalogError:
-        await db[ORDERS].update_one({"_id": won["_id"]}, {"$set": {"pay_on_delivery": False, "payment_due_at": order.get("payment_due_at"),
-                                                                 **{k: order.get(k) for k in ("fee_rule", "payment_fee", "total", "due_amount")}}})
-        raise CheckoutError("Something in your order just sold out, so it can't be kept for you. Ask in the chat.", 409, "sold_out")
-    await orders._log(db, won, "pay_on_delivery", ACTOR, {"amount": won["due_amount"]})
-    when = "collect it" if progress.way(won) == "pickup" else "deliver it"
-    await _tell_team(db, won, f"Pay on delivery: {won['order_number']}",
-                     f"The customer will pay {_money(won['due_amount'], won['currency'])} when you {when}. Record the payment on the order once you have it.")
-    return won
-
-
-async def _ask_to_pay(db, order: dict) -> dict:
-    """The page is about to show how to pay: hold the items long enough for that, once."""
-    if order["due_amount"] <= 0 or await _awaiting_shop(db, order) or not _methods(order, await business.for_customers(db, order["business_id"])):
-        return order
-    if not await db[PAYMENTS].find_one({"order_id": order["_id"], "status": PENDING}):
-        await orders.request_payment(db, order["business_id"], order["_id"], None, ACTOR)
-    return await orders.get_order(db, order["business_id"], order["_id"])
+    """Paying on delivery was taken away: every payment goes through Squad. Kept for pages still open from before."""
+    await orders.get_by_token(db, token)
+    raise CheckoutError("Paying on delivery isn't available. Pay online on this page instead.", 410, "no_on_delivery")
 
 
 async def claim_payment(db, token: str) -> dict:
-    """"I've sent it." Tells the shop to look; it never marks anything paid."""
-    order = await orders.get_by_token(db, token)
-    if order["status"] not in OPEN or order["due_amount"] <= 0:
-        raise CheckoutError("There is nothing to pay on this order.", 409, "nothing_due")
-    won = await db[ORDERS].find_one_and_update({"_id": order["_id"], "payment_claimed_at": None}, {"$set": {"payment_claimed_at": utcnow()}},
-                                               return_document=ReturnDocument.AFTER)
-    if not won:
-        return order
-    await orders._log(db, won, "payment_claimed", ACTOR, {"amount": won["due_amount"]})
-    await _tell_team(db, won, f"Payment sent for {won['order_number']}?",
-                     "The customer says they've paid. Check your account, then record the payment on the order.")
-    return won
+    """"I've sent it" belonged to paying the shop's own account, which was taken away. Squad confirms payments itself."""
+    await orders.get_by_token(db, token)
+    raise CheckoutError("Pay online on this page. The payment is confirmed by itself, so there's nothing to tell the shop.", 410, "no_claim")
 
 
 async def ask_return(db, token: str, raw: Any) -> dict:

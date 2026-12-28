@@ -518,12 +518,14 @@ def test_a_customer_ready_to_pay_with_no_payment_details_reaches_a_person_at_onc
     assert len(world.alerts) == 1                       # an escalation: emailed
 
 
-def test_with_payment_details_saved_jane_answers_herself(world):
+def test_a_saved_bank_account_is_never_sent_to_a_customer(world):
+    """Every payment goes through Squad. Bank details a shop saved before stay out of Jane's sources, so a draft that
+    writes them anyway is caught instead of sent."""
     from app.agents.inbox import business
     _run(business.save(world.db, WS, {"payments": {"bank_name": "GTBank", "account_number": "0123456789"}}))
     out = world.run(world.says("Send the account number"), _llm(draft={
         "reply": "Pay to GTBank, 0123456789.", "action": "answer", "confidence": 95, "cited": ["S1"]}))
-    assert out["status"] == "auto_sent" and world.sent == ["Pay to GTBank, 0123456789."] and not world.alerts
+    assert out["status"] != "auto_sent" and not any("0123456789" in m for m in world.sent)
 
 
 # ── No email storm in a live chat (24 Dec 2026: 8 emails in 17 minutes while the owner was replying) ──
