@@ -1,0 +1,221 @@
+"""The shop page: everything a business sells, for customers to look through and add to their order.
+
+Each item shows its photo, description, options and price, and whether it can be bought right now; never how many are
+left. A chat has its own private link (Jane shares it), and what is added there goes into that chat's bag, the same
+order the chat buttons and Jane fill. From the order page, "Add more items" adds straight to that order."""
+from __future__ import annotations
+
+import secrets
+from typing import Any, Optional
+
+from app.agents.catalog.models import ITEMS, utcnow
+from app.agents.inbox.entities import CONVERSATIONS
+from app.agents.orders import service as orders
+from app.agents.orders.models import EDITABLE, MAX_LINES, ORDERS, OrderError, to_minor
+
+from . import service as checkout, switches
+from .chat_buttons import _bag, options
+
+FIELD = "shop_token"
+MOST_ITEMS = 120
+_indexed = False
+
+
+class ShopError(OrderError):
+    pass
+
+
+async def _index(db) -> None:
+    global _indexed
+    if not _indexed:
+        await db[CONVERSATIONS].create_index(FIELD, unique=True, sparse=True)
+        _indexed = True
+
+
+def _url(token: str) -> str:
+    from .links import settings
+    base = (settings.WEB_APP_URL or "").strip("'\" ").rstrip("/")
+    return f"{base}/shop/?s={token}" if base and token else ""
+
+
+async def link_for(db, conv: dict) -> str:
+    """This chat's own link to the shop page, made the first time it is asked for. Empty without a web address."""
+    if not _url("x"):
+        return ""
+    if conv.get(FIELD):
+        return _url(conv[FIELD])
+    await _index(db)
+    token = secrets.token_urlsafe(18)
+    await db[CONVERSATIONS].update_one({"_id": conv["_id"], FIELD: {"$exists": False}}, {"$set": {FIELD: token}})
+    got = await db[CONVERSATIONS].find_one({"_id": conv["_id"]}, {FIELD: 1})
+    return _url((got or {}).get(FIELD, ""))
+
+
+async def has_items(db, business_id: str) -> bool:
+    return bool(await db[ITEMS].find_one({"business_id": business_id, "status": "active"}, {"_id": 1}))
+
+
+async def _conversation(db, token: str) -> dict:
+    conv = await db[CONVERSATIONS].find_one({FIELD: token}) if token else None
+    if not conv:
+        raise ShopError("This shop link isn't working. Ask in the chat for a new one.", 404, "not_found")
+    return conv
+
+
+# ── what is for sale ─────────────────────────────────────────────────────────
+
+def _image(item: dict) -> str:
+    return next((u for u in item.get("images") or [] if str(u).startswith(("https://", "http://"))), "")
+
+
+async def listing(db, business_id: str) -> list[dict]:
+    """Every active item with a price, newest changes first, sold-out ones last. No stock counts."""
+    from app.agents.catalog.items import effective_price, list_variants
+    from app.agents.inbox.order_flow import bought_by_link
+    rows = await db[ITEMS].find({"business_id": business_id, "status": "active"}).sort("updated_at", -1).limit(MOST_ITEMS).to_list(MOST_ITEMS)
+    out = []
+    for row in rows:
+        if bought_by_link(row):
+            continue
+        item, ways = await options(db, business_id, row["_id"])
+        if item is None:
+            continue
+        if not ways:
+            variants = [v for v in await list_variants(db, business_id, row["_id"]) if v["status"] == "active"]
+            prices = [p for p, _ in (effective_price(item, v) for v in variants or [None]) if p is not None]
+            if not prices:
+                continue                        # no price: the shop quotes it in the chat
+            price, currency = min(prices), item.get("currency") or "NGN"
+        else:
+            price, currency = min(w["price"] for w in ways), ways[0]["currency"]
+        out.append({
+            "id": item["_id"], "name": item["name"], "description": (item.get("description") or "")[:600],
+            "category": item.get("category") or "", "image": _image(item), "currency": currency,
+            "price": to_minor(price),
+            "from_price": len({w["price"] for w in ways}) > 1,
+            "options": [{"id": w["variant"]["_id"], "name": w["variant"].get("name") or "", "price": to_minor(w["price"])}
+                        for w in ways if w["variant"]],
+            "sold_out": not ways,
+            "needs_time": item.get("availability_type") in checkout.TIMED,
+        })
+    return sorted(out, key=lambda i: i["sold_out"])
+
+
+def _bag_summary(bag: Optional[dict]) -> dict:
+    if not bag:
+        return {"count": 0, "items_total": 0, "currency": "NGN", "token": ""}
+    return {"count": sum(line["quantity"] for line in bag["lines"]), "items_total": bag["subtotal"] - bag["discount_total"],
+            "currency": bag["currency"], "token": bag["public_token"]}
+
+
+async def _stopped(db, business_id: str, channel: str) -> str:
+    return await switches.stopped_for(db, business_id, channel)
+
+
+# ── adding ───────────────────────────────────────────────────────────────────
+
+def _quantity(raw: Any) -> int:
+    if not isinstance(raw, int) or isinstance(raw, bool) or not 1 <= raw <= checkout.MAX_PER_LINE:
+        raise ShopError(f"Choose between 1 and {checkout.MAX_PER_LINE}.", 400, "bad_quantity")
+    return raw
+
+
+async def _chosen(db, business_id: str, item_id: Any, variant_id: Any) -> dict:
+    item, ways = await options(db, business_id, str(item_id or ""))
+    if not item:
+        raise ShopError("That item isn't for sale any more.", 404, "gone")
+    if not ways:
+        raise ShopError(f"Sorry, {item['name']} just sold out.", 409, "sold_out")
+    variant_id = str(variant_id or "")
+    if any(w["variant"] for w in ways) and not variant_id:
+        raise ShopError("Choose an option first.", 400, "pick_option")
+    if not any((w["variant"] or {}).get("_id", "") == variant_id for w in ways):
+        raise ShopError("That option just sold out. Choose another one.", 409, "sold_out")
+    return {"catalog_item_id": item["_id"], "variant_id": variant_id or None}
+
+
+async def _into(db, bag: dict, raw: dict, quantity: int, key: str) -> dict:
+    """Adds to an order that can still change. key: the same tap sent twice adds once."""
+    for _ in range(4):
+        if key and key in (bag.get("taps") or []):
+            return bag
+        new = await orders._snapshot_line(db, bag["business_id"], {**raw, "quantity": quantity}, utcnow())
+        if new["currency"] != bag["currency"]:
+            raise ShopError("One order can't mix currencies.", 409, "mixed_currency")
+        lines = [dict(x) for x in bag["lines"]]
+        same = next((x for x in lines if x["catalog_item_id"] == new["catalog_item_id"] and x.get("variant_id") == new["variant_id"]), None)
+        if same is None:
+            if len(lines) >= MAX_LINES:
+                raise ShopError("Your order is full. Check out these items first.", 409, "full")
+            lines.append(new)
+        else:
+            same["quantity"] = min(checkout.MAX_PER_LINE, same["quantity"] + quantity)
+            same["line_total"] = (same["unit_amount"] or 0) * same["quantity"]
+        try:
+            saved = await checkout._save(db, bag, {"lines": lines, **({"taps": [*(bag.get("taps") or []), key][-30:]} if key else {}),
+                                                   **checkout._totals(bag, lines, bag["fees_total"])}, EDITABLE)
+        except OrderError:
+            fresh = await db[ORDERS].find_one({"_id": bag["_id"]})
+            if not fresh or fresh["status"] not in EDITABLE:
+                raise ShopError("This order is already placed. Start a new one in the chat.", 409, "placed")
+            bag = fresh
+            continue
+        await orders._log(db, saved, "updated", checkout.ACTOR, {"fields": ["lines"], "from": "shop"})
+        return saved
+    raise ShopError("Your order just changed. Try again.", 409, "changed")
+
+
+# ── from the chat's own link ─────────────────────────────────────────────────
+
+async def view(db, token: str) -> dict:
+    conv = await _conversation(db, token)
+    business_id = conv["workspace_id"]
+    return {"shop": await checkout._shop(db, business_id), "items": await listing(db, business_id),
+            "bag": _bag_summary(await _bag(db, business_id, str(conv["_id"]))),
+            "stopped": await _stopped(db, business_id, conv.get("platform", ""))}
+
+
+async def add(db, token: str, body: Any) -> dict:
+    body = body if isinstance(body, dict) else {}
+    conv = await _conversation(db, token)
+    business_id, cid = conv["workspace_id"], str(conv["_id"])
+    if await _stopped(db, business_id, conv.get("platform", "")):
+        raise ShopError("The shop isn't taking orders here right now.", 409, "stopped")
+    quantity = _quantity(body.get("quantity", 1))
+    raw = await _chosen(db, business_id, body.get("item_id"), body.get("variant_id"))
+    key = str(body.get("key") or "")[:64]
+    bag = await _bag(db, business_id, cid)
+    if not bag:
+        made = await orders.create_order(db, business_id, {
+            "source": "onebox", "source_ref": cid, "items": [{**raw, "quantity": quantity}],
+            "customer": {"name": conv.get("display_name", ""), "channel": conv.get("platform", "")}},
+            checkout.ACTOR, idempotency_key=f"shop:{key}" if key else "")
+        bag = await orders.send_quote(db, business_id, made["_id"], checkout.ACTOR)
+        if key:
+            await db[ORDERS].update_one({"_id": bag["_id"]}, {"$addToSet": {"taps": key}})
+    else:
+        bag = await _into(db, bag, raw, quantity, key)
+    return {"bag": _bag_summary(await db[ORDERS].find_one({"_id": bag["_id"]}))}
+
+
+# ── from the order page ──────────────────────────────────────────────────────
+
+async def _editable(db, token: str) -> dict:
+    order = await orders.get_by_token(db, token)
+    if order["status"] not in EDITABLE:
+        raise ShopError("This order is already placed, so items can't be added here. Ask in the chat.", 409, "placed")
+    return order
+
+
+async def for_order(db, token: str) -> dict:
+    order = await _editable(db, token)
+    return {"shop": await checkout._shop(db, order["business_id"]), "items": await listing(db, order["business_id"]),
+            "bag": _bag_summary(order), "stopped": ""}
+
+
+async def add_to_order(db, token: str, body: Any) -> dict:
+    body = body if isinstance(body, dict) else {}
+    order = await _editable(db, token)
+    raw = await _chosen(db, order["business_id"], body.get("item_id"), body.get("variant_id"))
+    saved = await _into(db, order, raw, _quantity(body.get("quantity", 1)), str(body.get("key") or "")[:64])
+    return {"bag": _bag_summary(saved)}

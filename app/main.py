@@ -456,9 +456,10 @@ from app.agents.catalog.router import router as catalog_router
 app.include_router(catalog_router)
 from app.agents.orders.router import router as orders_router
 app.include_router(orders_router)
-from app.agents.checkout.router import router as checkout_router, settings_router as checkout_settings_router
+from app.agents.checkout.router import router as checkout_router, settings_router as checkout_settings_router, shop_router
 app.include_router(checkout_router)
 app.include_router(checkout_settings_router)
+app.include_router(shop_router)
 from app.agents.delivery.router import router as delivery_router
 app.include_router(delivery_router)
 from app.agents.jane_ads.growth.router import router as jane_ads_growth_router

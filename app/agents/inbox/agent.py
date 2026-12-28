@@ -1342,6 +1342,19 @@ async def _history(db, workspace_id: str, conversation_id: str) -> list[dict]:
             for r in rows]
 
 
+async def _shop_source(db, workspace_id: str, conv: dict) -> list[dict]:
+    """This chat's own link to the shop page, for when the customer wants to look through everything."""
+    from app.agents.checkout import shop
+    from app.core.primary_db import primary
+    if not await shop.has_items(db, workspace_id) or not (url := await shop.link_for(primary(db), conv)):
+        return []
+    return [{"id": "business:shop", "label": "Business details · Shop page",
+             "text": (f"Everything the business sells, with photos, descriptions and prices, is on this page: {url} "
+                      "Share this link, exactly as written, when the customer wants to see what's available, browse, see "
+                      "more options or pictures, or asks for a catalogue or price list. They can add items to their order there."),
+             "approved": True, "price_or_stock": False}]
+
+
 async def gather(db, workspace_id: str, text: str, earlier: list[dict], *, conv: Optional[dict] = None,
                  conversation_id: str = "", message_id: str = "", with_orders: bool = False,
                  llm: Llm = openai_json, topics: str = "") -> dict:
@@ -1386,6 +1399,10 @@ async def gather(db, workspace_id: str, text: str, earlier: list[dict], *, conv:
                                  if s.get("id") == "catalog:order" or s.get("id") not in have]
         except Exception as e:                  # an order problem must never stop a reply
             print(f"[Inbox] order step failed for {conversation_id or 'preview'}: {e}", flush=True)
+        try:
+            sources = sources + await _shop_source(db, workspace_id, conv)
+        except Exception as e:                  # nor a missing shop link
+            print(f"[Inbox] shop link skipped for {conversation_id or 'preview'}: {e}", flush=True)
     try:
         from . import learning
         examples = await learning.examples(db, workspace_id, query)
