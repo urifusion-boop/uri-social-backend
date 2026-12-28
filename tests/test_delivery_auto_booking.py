@@ -27,7 +27,8 @@ def test_on_by_default_waits_for_packing_then_books_once():
     async def go():
         db, order = await setup()
         s = await service.get_settings(db, W)
-        assert s["auto_book"] is True and s["packing_minutes"] == 30
+        assert s["auto_book"] is True and s["packing_minutes"] == 0 and s["only_when_open"] is True, "new shops: straight away"
+        await service.save_settings(db, W, {"packing_minutes": 30})
         relay, now = FakeRelay(), utcnow()
         assert (await auto.sweep(db, relay, now)) == {"packing": 1} and not relay.calls
         assert (await auto.sweep(db, relay, now + timedelta(minutes=10))) == {}, "still packing"
@@ -45,7 +46,7 @@ def test_off_means_the_shop_books_by_hand_as_before():
         db, order = await setup()
         s = await service.save_settings(db, W, {"enabled": True, "pickup_address": "7 Oba Dosumu, Ikeja, Lagos", "pickup_name": "Ada",
                                                 "pickup_phone": "08099998888", "auto_book": False})
-        assert s["auto_book"] is False and s["packing_minutes"] == 30
+        assert s["auto_book"] is False and s["packing_minutes"] == 0
         relay = FakeRelay()
         assert await auto.sweep(db, relay, utcnow() + timedelta(days=1)) == {} and not relay.calls
         again = await service.save_settings(db, W, {"enabled": True, "pickup_address": "7 Oba Dosumu, Ikeja, Lagos", "pickup_name": "Ada",

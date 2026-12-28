@@ -76,6 +76,15 @@ def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay:
         pin = f" Give the rider this code when it arrives: {payload['pin']}." if payload.get("pin") else ""
         return f"booked:{payload.get('job_id')}", (f"A rider has been booked for your order {n}. "
                                                     f"Track it here: {payload.get('tracking_url')}.{pin}")
+    if kind == "delivery_rider":
+        phone = f" ({payload['phone']})" if payload.get("phone") else ""
+        ride = " ".join(x for x in (payload.get("vehicle"), payload.get("plate")) if x)
+        on = f" on a {ride}" if ride else ""
+        track = f" Track it here: {payload['tracking_url']}" if payload.get("tracking_url") else ""
+        who = (f"{payload['name']}{phone} is your rider for order {n}{on}." if payload.get("name")
+               else f"A rider{phone} has been assigned to order {n}{on}.")
+        return f"rider:{payload.get('job_id')}:{payload.get('phone') or payload.get('name')}", (
+            f"{who} They're on the way to pick it up.{track}")
     if kind == "delivery_status":
         status, job = payload.get("status"), payload.get("job_id")
         text = {"cancelled": f"The delivery for order {n} was cancelled. We'll be in touch about a new time."}.get(status, "")

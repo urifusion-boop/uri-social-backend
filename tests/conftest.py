@@ -137,3 +137,14 @@ def _no_payment_fee_unless_asked(request, monkeypatch):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "payment_fee: run with the shop's real payment fee setting")
+    config.addinivalue_line("markers", "rider_at_payment: let a payment book its rider in the background")
+
+
+@pytest.fixture(autouse=True)
+def _no_rider_booked_in_the_background(request, monkeypatch):
+    """A payment books its rider in the background in the app. Tests book on purpose instead, through
+    `auto.paid_now` or the sweep, unless they're marked `rider_at_payment` to check that very step."""
+    if request.node.get_closest_marker("rider_at_payment"):
+        return
+    from app.agents.delivery import auto
+    monkeypatch.setattr(auto, "right_away", lambda db, order_id: None)

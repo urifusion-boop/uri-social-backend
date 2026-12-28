@@ -20,7 +20,7 @@ from app.agents.orders.models import DELIVERY_FAILED, FULFILLED, ON_THE_WAY, OPE
 from . import balance
 from .chowdeck import local_phone
 from .models import (
-    ACTIVE, BOOKING, CANCELLABLE, CANCELLED, FAILED, IN_TRANSIT, JOBS, LOCKS, PREPARING, REJECTED, SETTINGS, SUCCESS, TERMINAL,
+    ACTIVE, AWAITING_PICKUP, BOOKING, CANCELLABLE, CANCELLED, FAILED, IN_TRANSIT, JOBS, LOCKS, PREPARING, REJECTED, SETTINGS, SUCCESS, TERMINAL,
     DeliveryError,
 )
 
@@ -43,29 +43,36 @@ def customer_price(chowdeck_amount: int, pct: float) -> int:
 
 
 async def get_settings(db, business_id: str) -> dict:
-    from .auto import DEFAULT_PACKING
+    from .auto import DEFAULT_ONLY_WHEN_OPEN, DEFAULT_PACKING
     doc = await db[SETTINGS].find_one({"_id": business_id}) or {"_id": business_id, "enabled": False}
-    return {"auto_book": True, "packing_minutes": DEFAULT_PACKING, **doc}
+    return {"auto_book": True, "packing_minutes": DEFAULT_PACKING, "only_when_open": DEFAULT_ONLY_WHEN_OPEN, **doc}
+
+
+_SWITCHES = ("enabled", "auto_book", "only_when_open")
 
 
 async def save_settings(db, business_id: str, body: dict) -> dict:
-    enabled = body.get("enabled") is True
-    address = str(body.get("pickup_address") or "").strip()[:300]
-    name = str(body.get("pickup_name") or "").strip()[:120]
-    phone = str(body.get("pickup_phone") or "").strip()
+    """Changes only what was sent; everything else stays as it was."""
+    from .auto import clean_packing, settings_changed
+    had = await get_settings(db, business_id)
+    for key in _SWITCHES:
+        if key in body and not isinstance(body[key], bool):
+            raise DeliveryError(f"{key} must be true or false.", 400, f"bad_{key}")
+    def text(key: str, most: int) -> str:
+        return str(body[key] if key in body else had.get(key) or "").strip()[:most]
+    enabled = body["enabled"] if "enabled" in body else bool(had.get("enabled"))
+    address, name, phone = text("pickup_address", 300), text("pickup_name", 120), text("pickup_phone", 40)
     if enabled and not (address and name and phone):
         raise DeliveryError("Add the pickup address, a contact name and a phone number to turn delivery on.", 400, "incomplete")
-    from .auto import clean_packing
-    had = await get_settings(db, business_id)
-    if "auto_book" in body and not isinstance(body["auto_book"], bool):
-        raise DeliveryError("auto_book must be true or false.", 400, "bad_auto_book")
     doc = {"enabled": enabled, "pickup_address": address, "pickup_name": name,
            "pickup_phone": local_phone(phone) if phone else "",
-           "item_type": str(body.get("item_type") or DEFAULT_ITEM_TYPE).strip()[:60], "updated_at": utcnow(),
-           # Riders booked by themselves once an order is paid (on unless the shop turns it off), after this packing time.
+           "item_type": text("item_type", 60) or DEFAULT_ITEM_TYPE, "updated_at": utcnow(),
            "auto_book": body.get("auto_book", had["auto_book"]),
+           "only_when_open": body.get("only_when_open", had["only_when_open"]),
            "packing_minutes": clean_packing(body["packing_minutes"]) if "packing_minutes" in body else had["packing_minutes"]}
     await db[SETTINGS].update_one({"_id": business_id}, {"$set": doc}, upsert=True)
+    if any(doc[k] != had.get(k) for k in ("auto_book", "only_when_open", "packing_minutes", "enabled")):
+        await settings_changed(db, business_id)
     return await get_settings(db, business_id)
 
 
@@ -189,7 +196,8 @@ async def _finish_booking(db, business_id: str, order_id: str, actor: str, job: 
     pin_shown = str(made.get("delivery_pin") or pin)
     await db[JOBS].update_one({"_id": job["_id"]}, {"$set": {
         "status": made.get("status") or PREPARING, "chowdeck_reference": made["reference"], "tracking_url": made.get("tracking_url", ""),
-        "delivery_pin": pin_shown, "charged": price, "booked_at": utcnow(), "updated_at": utcnow()}})
+        "delivery_pin": pin_shown, "charged": price, "booked_at": utcnow(), "updated_at": utcnow(),
+        "history": [{"status": made.get("status") or PREPARING, "at": utcnow()}]}})
     await db[ORDERS].update_one({"_id": order_id}, {"$set": {
         "delivery.provider": "chowdeck", "delivery.job_id": job["_id"], "delivery.tracking_url": made.get("tracking_url", ""),
         "delivery.pin": pin_shown}})
@@ -202,36 +210,78 @@ async def _finish_booking(db, business_id: str, order_id: str, actor: str, job: 
 # ── tracking ─────────────────────────────────────────────────────────────────
 
 async def refresh(db, job: dict, relay) -> dict:
-    """Ask Chowdeck where the rider is and move the order along when that changed."""
+    """Ask Chowdeck where the rider is and move the order along when that changed.
+
+    Each step is kept on the booking (`history`) and copied onto the order (`delivery.rider`, `delivery.rider_status`)
+    for the customer's page. The owner's bell rings at every step; the customer is told when a rider is assigned, when
+    it has the order and when it's delivered (the last two through the order's own updates)."""
     if job["status"] in TERMINAL or job.get("cancelling") or not job.get("chowdeck_reference"):
         return job
     fresh = await relay.get(job["chowdeck_reference"])
-    status = fresh.get("status") or job["status"]
-    if status == job["status"]:
+    before, status = job["status"], fresh.get("status") or job["status"]
+    rider, had = fresh.get("driver") or {}, job.get("driver") or {}
+    who = (rider.get("name"), rider.get("phone"))
+    new_rider = any(who) and who != (had.get("name"), had.get("phone"))
+    if status == before and not (rider and rider != had):
+        if fresh.get("fields") and fresh["fields"] != job.get("chowdeck_fields"):
+            await db[JOBS].update_one({"_id": job["_id"]}, {"$set": {"chowdeck_fields": fresh["fields"]}})
         return job
-    fields = {"status": status, "tracking_url": fresh.get("tracking_url") or job.get("tracking_url", ""),
-              "driver": fresh.get("driver") or job.get("driver") or {}}
+    now = utcnow()
+    fields = {"status": status, "tracking_url": fresh.get("tracking_url") or job.get("tracking_url", ""), "driver": rider or had}
+    if fresh.get("fields"):
+        fields["chowdeck_fields"] = fresh["fields"]
+    if new_rider:
+        fields["rider_at"] = now
     if not await _move(db, job, fields):
         return await db[JOBS].find_one({"_id": job["_id"]})        # it moved on meanwhile (a cancel): leave it
+    if status != before:
+        await db[JOBS].update_one({"_id": job["_id"]}, {"$push": {"history": {"status": status, "at": now}}})
     job = await db[JOBS].find_one({"_id": job["_id"]})
     order = await db[ORDERS].find_one({"_id": job["order_id"], "business_id": job["business_id"]})
     if not order:
         return job
-    biz, oid = job["business_id"], job["order_id"]
-    if status == IN_TRANSIT and order["status"] in OPEN:
+    await db[ORDERS].update_one({"_id": order["_id"], "delivery.job_id": job["_id"]}, {"$set": {
+        "delivery.rider": fields["driver"], "delivery.rider_status": status, "delivery.tracking_url": fields["tracking_url"]}})
+    order = await db[ORDERS].find_one({"_id": order["_id"]})
+    biz, oid, n = job["business_id"], job["order_id"], order["order_number"]
+    if new_rider and order["status"] in OPEN and status not in TERMINAL:
+        await orders._log(db, order, "delivery_rider", "chowdeck",
+                          {"job_id": job["_id"], **{k: rider[k] for k in ("name", "phone", "vehicle", "plate") if rider.get(k)},
+                           "tracking_url": fields["tracking_url"]}, f"delivery_rider:{job['_id']}:{who[1] or who[0]}")
+        await _bell(db, order, f"Rider assigned for {n}", f"{_rider_line(rider)} is coming to pick up {n}. Have it ready.")
+    if status == before:
+        return job
+    if status == AWAITING_PICKUP and order["status"] in OPEN:
+        await _bell(db, order, f"Rider at pickup for {n}", f"The rider is at your pickup address for {n}. Hand the order over.")
+    elif status == IN_TRANSIT and order["status"] in OPEN:
         track = job.get("tracking_url", "")
         await _step(db, biz, oid, ON_THE_WAY, f"Track it here: {track}" if track else "")
+        await _bell(db, order, f"{n} is on its way", f"The rider has picked up {n} and is taking it to the customer.")
     elif status == SUCCESS and order["status"] in OPEN:
         if order["payment_status"] == PAID:
             await _step(db, biz, oid, FULFILLED)
         else:
             await orders._log(db, order, "delivery_status", "chowdeck", {"job_id": job["_id"], "status": status, "unpaid": True})
+        await _bell(db, order, f"{n} delivered", f"Chowdeck delivered {n} to the customer.")
     elif status == REJECTED:
         # Whether Chowdeck refunds Uri for a rejected delivery isn't documented yet: the team decides the refund.
         await db[JOBS].update_one({"_id": job["_id"]}, {"$set": {"needs_review": True}})
         if order["status"] in OPEN:
             await _step(db, biz, oid, DELIVERY_FAILED)
+        await _bell(db, order, f"Delivery failed for {n}", f"Chowdeck couldn't deliver {n}. Open the order to sort it out with the customer.")
     return await db[JOBS].find_one({"_id": job["_id"]})
+
+
+def _rider_line(rider: dict) -> str:
+    """"Tunde (0803 123 4567, motorbike ABC-123XY)", or "A rider" when Chowdeck named nobody."""
+    extra = ", ".join(x for x in (rider.get("phone"), " ".join(y for y in (rider.get("vehicle"), rider.get("plate")) if y)) if x)
+    return (rider.get("name") or "A rider") + (f" ({extra})" if extra else "")
+
+
+async def _bell(db, order: dict, title: str, text: str) -> None:
+    """The owner's bell, opening the orders page. Never stops tracking."""
+    from .auto import _tell
+    await _tell(db, order, title, text)
 
 
 async def _step(db, business_id: str, order_id: str, status: str, note: str = "") -> None:
@@ -386,8 +436,10 @@ async def run_tracker(get_db) -> None:
         except Exception:
             pass
 
+    from .auto import CHECK_SECONDS
+    # Ticks every few seconds so a rider due now is booked now; each job below keeps its own pace through its lease.
     while True:
-        await asyncio.sleep(POLL_SECONDS)
+        await asyncio.sleep(CHECK_SECONDS)
         try:                                      # paid top-ups nobody confirmed (needs Squad, not Chowdeck)
             from .payments import DeliveryTopups
             db = get_db()
@@ -418,7 +470,7 @@ async def run_tracker(get_db) -> None:
             relay, db = default_client(), get_db()
             if await lease(db, "tracker:poll", POLL_SECONDS - 10):
                 await poll_active(db, relay)
-            if await lease(db, "tracker:auto-book", POLL_SECONDS - 10):
+            if await lease(db, "tracker:auto-book", CHECK_SECONDS - 2):
                 from .auto import sweep
                 if booked := (await sweep(db, relay)).get("booked"):
                     print(f"[Delivery] booked {booked} rider(s) by themselves", flush=True)
