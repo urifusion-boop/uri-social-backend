@@ -45,7 +45,14 @@ async def credit(db, business_id: str, amount: int, kind: str, reference: str, o
         return await get(db, business_id)
     await db[BALANCES].update_one({"_id": business_id}, {"$inc": {"balance": amount}, "$set": {"updated_at": utcnow()}},
                                   upsert=True)
-    return await _applied(db, business_id, reference)
+    now = await _applied(db, business_id, reference)
+    if kind in ("topup", "adjustment"):
+        try:
+            from .auto import balance_added
+            await balance_added(db, business_id)
+        except Exception as e:                  # the half-hourly look still books it
+            print(f"[Delivery] riders waiting on {business_id}'s balance not re-checked: {type(e).__name__}: {e}", flush=True)
+    return now
 
 
 async def debit(db, business_id: str, amount: int, kind: str, reference: str, order_id: Optional[str] = None) -> int:
