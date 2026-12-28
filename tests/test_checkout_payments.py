@@ -179,6 +179,26 @@ def test_test_money_never_reaches_production_and_live_keys_are_refused(monkeypat
     assert (run(squad.current()) is not None) is there
 
 
+@pytest.mark.parametrize("app_env,key,live", [("production", "sk_live_a", True), ("", "sk_live_a", True), ("production", "", None),
+                                              ("production", "sandbox_sk_a", None), ("development", "sk_live_a", None)])
+def test_production_takes_real_money_with_the_live_key_only(monkeypatch, app_env, key, live):
+    monkeypatch.setenv("APP_ENV", app_env)
+    monkeypatch.setattr(squad.settings, "SQUAD_SANDBOX_SECRET_KEY", "")
+    monkeypatch.setattr(squad.settings, "SQUAD_LIVE_SECRET_KEY", key)
+    monkeypatch.setattr(squad, "_read_key", lambda: "")
+    squad._KEY.update(value="", at=0.0)
+    got = run(squad.current())
+    if live is None:
+        assert got is None
+    else:
+        assert got is not None and got.test is False and got._url == squad.LIVE_URL
+
+
+def test_the_test_bank_refuses_real_money():
+    with pytest.raises(squad.PaymentError):
+        run(squad.Squad("sk_live_a", live=True).pretend("0123456789", 500_000))
+
+
 # ── card and USSD ────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("method", ["card", "ussd"])

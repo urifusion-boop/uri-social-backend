@@ -1,4 +1,4 @@
-"""Squad (squadco.com), test mode only for now.
+"""Squad (squadco.com): test money on staging, real money on production with the live key the rest of Uri already uses.
 
 Card and USSD open Squad's own page, so card details never reach us. A transfer gets a one-time account
 number for the exact amount; where Squad hasn't switched that on for our account, its page shows one instead."""
@@ -19,6 +19,7 @@ from app.core.config import settings
 from .base import ANY, FAILED, METHODS, PAID, RETURNED, TRANSFER, WAITING, Ask, Offer, PaymentError, Verdict
 
 TEST_URL = "https://sandbox-api-d.squadco.com"
+LIVE_URL = "https://api-d.squadco.com"
 KEY_PARAM = "/uri/social-backend/dev/SQUAD_SANDBOX_SECRET_KEY"
 _KEY: dict[str, Any] = {"value": "", "at": 0.0}
 _KEY_TTL = 600
@@ -47,23 +48,29 @@ async def _test_key() -> str:
 
 
 async def current() -> Optional["Squad"]:
-    """Staging only, whatever keys are around: test money must never mark a live order as paid."""
-    if os.getenv("APP_ENV", "").lower() not in ("development", "dev"):
-        return None
-    key = await _test_key()
-    return Squad(key) if key.startswith("sandbox_") else None
+    """Staging takes test money only, production real money only: a test key never marks a live order paid and a
+    live key is never used on staging."""
+    if os.getenv("APP_ENV", "").lower() in ("development", "dev"):
+        key = await _test_key()
+        return Squad(key) if key.startswith("sandbox_") else None
+    key = (settings.SQUAD_LIVE_SECRET_KEY or "").strip().strip("'\"")
+    return Squad(key, live=True) if key and not key.startswith("sandbox_") else None
 
 
 class Squad:
     name = "squad"
-    test = True
 
-    def __init__(self, key: str, transport: Optional[httpx.AsyncBaseTransport] = None):
+    def __init__(self, key: str, transport: Optional[httpx.AsyncBaseTransport] = None, live: bool = False):
         self._key, self._transport = key, transport
+        self._url = LIVE_URL if live else TEST_URL
+
+    @property
+    def test(self) -> bool:
+        return self._url == TEST_URL
 
     async def _call(self, method: str, path: str, body: Optional[dict] = None, timeout: float = 20) -> tuple[int, dict]:
         try:
-            async with httpx.AsyncClient(base_url=TEST_URL, timeout=timeout, transport=self._transport) as client:
+            async with httpx.AsyncClient(base_url=self._url, timeout=timeout, transport=self._transport) as client:
                 res = await client.request(method, path, json=body, headers={"Authorization": f"Bearer {self._key}"})
             data = res.json()
         except (httpx.HTTPError, ValueError) as e:
@@ -179,6 +186,8 @@ class Squad:
     async def pretend(self, account_number: str, amount: int, page: bool = False) -> None:
         """Test mode's stand-in for a bank app. Squad takes this amount in naira. A number from Squad's own page is
         not one of our one-time accounts, so it goes without "dva" (staging 24 Dec 2026: with it, "Virtual account not found")."""
+        if not self.test:
+            raise PaymentError("no test bank with real money")
         await self._post("/virtual-account/simulate/payment",
                          {"virtual_account_number": account_number, "amount": f"{amount / 100:.2f}".removesuffix(".00"), **({} if page else {"dva": True})})
 
