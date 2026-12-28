@@ -51,6 +51,9 @@ REQUIRED = {
     "TIKTOK_ADS_ACCESS_TOKEN": f"{SSM_PREFIX}/TIKTOK_ADS_ACCESS_TOKEN",
     "TIKTOK_ADS_APP_ID": f"{SSM_PREFIX}/TIKTOK_ADS_APP_ID",
     "TIKTOK_ADS_APP_SECRET": f"{SSM_PREFIX}/TIKTOK_ADS_APP_SECRET",
+    # Chowdeck riders for Onebox orders (app/agents/delivery). Without it no rider can be priced or
+    # booked and every shop sees "Chowdeck switched on by Uri" as missing. Added 2026-12-28.
+    "CHOWDECK_API_KEY": f"{SSM_PREFIX}/CHOWDECK_API_KEY",
 }
 
 # Plain, non-secret config — a literal value on the task definition's
