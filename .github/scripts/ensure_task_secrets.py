@@ -74,7 +74,8 @@ REQUIRED_ENV = {
     # Single test numbers and pages staging answers (Meta account ids), so testers use their own accounts
     # without moving a real business: the URI test account's staging "Test Number" WhatsApp (for Precious),
     # and Naomi's Prestige WhatsApp, Facebook page and Instagram (Naomi's test account), 2026-12-23.
-    "META_STAGING_ACCOUNTS": "1342539078924154,107159285414390,727215140485190,17841462856757300",
+    # Empty since 2026-12-28: production answers those test accounts itself now.
+    "META_STAGING_ACCOUNTS": "",
 }
 
 
