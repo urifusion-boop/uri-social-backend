@@ -68,8 +68,9 @@ REQUIRED_ENV = {
     "WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID": "1798034124555927",
     # Workspaces whose Meta messages production passes to staging, so unreleased Onebox work can be
     # tested with real chats (app/agents/inbox/forward.py). Production stops answering these itself:
-    # test workspaces only. Docerity = the test account, 2026-12-22.
-    "META_STAGING_WORKSPACES": "brnd_personal_69c1593dd4b95224248c6c26",
+    # test workspaces only. Empty since 2026-12-28: Docerity (brnd_personal_69c1593dd4b95224248c6c26)
+    # tests the live checkout on production now.
+    "META_STAGING_WORKSPACES": "",
     # Single test numbers and pages staging answers (Meta account ids), so testers use their own accounts
     # without moving a real business: the URI test account's staging "Test Number" WhatsApp (for Precious),
     # and Naomi's Prestige WhatsApp, Facebook page and Instagram (Naomi's test account), 2026-12-23.
@@ -100,10 +101,13 @@ def ensure(task_definition: dict, container_name: str, required: dict, required_
             secrets.append({"name": name, "valueFrom": arn})
             added.append(name)
 
-    env_present = {e.get("name") for e in environment}
     for name, value in required_env.items():
-        if name not in env_present:
+        entry = next((e for e in environment if e.get("name") == name), None)
+        if entry is None:
             environment.append({"name": name, "value": value})
+            added.append(name)
+        elif entry.get("value") != value:          # this file owns these values: a change here reaches the task
+            entry["value"] = value
             added.append(name)
     return added
 
