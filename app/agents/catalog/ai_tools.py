@@ -279,11 +279,12 @@ async def _same_purpose_sources(db, business_id: str, text: str, now: datetime) 
         return []
     guide = {"id": "catalog:same-purpose",
              "label": "Catalog · Same-purpose alternatives",
-             "text": ("CLOSE MATCHES: the shop does not have exactly what the customer asked for, but these "
-                      f"serve the same purpose: {', '.join(named)}. Say warmly that you don't have that exact "
-                      "one, then offer these as alternatives (send their photos), say in a few words how each "
-                      "fits what they're after, and ask which they'd like. Never claim it is the same brand or "
-                      "product they named, and never pretend it is identical."),
+             "text": ("CLOSE MATCHES: the shop does NOT stock the exact thing the customer named, but these "
+                      f"serve the same purpose: {', '.join(named)}. Open by telling them plainly you don't carry "
+                      "that exact one (do NOT say you'll 'check' or 'confirm' whether you have it — you already "
+                      "know you don't), then in the same breath offer these instead (send their photos), say in a "
+                      "few words how each fits what they're after, and ask which they'd like. Never say or imply "
+                      "it is the same brand or product they named, and never pretend it is identical."),
              "approved": True, "price_or_stock": False}
     return [guide] + out
 
