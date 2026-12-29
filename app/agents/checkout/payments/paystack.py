@@ -100,9 +100,10 @@ class Paystack:
             except (KeyError, TypeError, ValueError) as e:
                 raise PaymentError("verify gave no amount") from e
             currency = str(got.get("currency") or attempt.get("currency") or "NGN").upper()
-            # What this payment already sent to Uri is exactly the charge we asked Paystack to split off, which
-            # flow.start recorded on the attempt the moment it chose to split.
-            split = int(attempt["online"].get("split") or 0)
+            # What this payment already sent to Uri is exactly the charge we asked Paystack to split off: the
+            # transaction_charge start() set to the commission plus the delivery fee. flow.start recorded the
+            # two parts on the attempt, so sum them to get the whole amount that landed in Uri's account.
+            split = int(attempt["online"].get("split") or 0) + int(attempt["online"].get("delivery") or 0)
             return Verdict(PAID, amount, currency, fee=_fee(got), split=split)
         # A slow bank, an unopened page or an error is not a failure: only Paystack's own word is.
         return Verdict(FAILED if said in ("failed", "reversed") else WAITING)
