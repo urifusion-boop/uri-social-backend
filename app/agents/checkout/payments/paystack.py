@@ -132,6 +132,17 @@ class Paystack:
             raise PaymentError("/subaccount: no subaccount_code")
         return payee
 
+    async def resolve(self, bank_code: str, account_number: str) -> str:
+        """Paystack looks the real account name up from the number. Raises PaymentError (not_found) when the
+        number doesn't belong to a live account at that bank, so the screen can say so plainly."""
+        status, data = await self._call(
+            "GET", f"/bank/resolve?account_number={account_number}&bank_code={bank_code}", timeout=12)
+        if status == 200 and data.get("status"):
+            name = str((data.get("data") or {}).get("account_name") or "").strip()
+            if name:
+                return name
+        raise PaymentError("not_found")
+
     def owns_payee(self, payee: str) -> bool:
         """Paystack sub-account codes are "ACCT_...". Anything else (e.g. a Squad account_id left over from
         before the switch) isn't ours, so the background re-link makes the shop a Paystack sub-account."""

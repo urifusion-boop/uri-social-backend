@@ -190,6 +190,11 @@ class Squad:
         left over from before a switch. Empty counts as not ours, so the background re-link makes one."""
         return bool(payee) and not str(payee).startswith("ACCT_")
 
+    async def resolve(self, bank_code: str, account_number: str) -> str:
+        """Squad links the account when the sub-user is created, not before, so it can't give the name back to
+        the screen as the number is typed. Returns "" so the person types the name themselves."""
+        return ""
+
     async def pretend(self, account_number: str, amount: int, page: bool = False) -> None:
         """Test mode's stand-in for a bank app. Squad takes this amount in naira. A number from Squad's own page is
         not one of our one-time accounts, so it goes without "dva" (staging 24 Dec 2026: with it, "Virtual account not found")."""

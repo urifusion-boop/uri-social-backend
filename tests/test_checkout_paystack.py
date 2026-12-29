@@ -24,7 +24,7 @@ class Paybank:
 
     def __init__(self):
         self.calls, self.txns = [], {}             # txns: reference -> {status, amount}
-        self.linking = self.up = True
+        self.linking = self.up = self.resolvable = True
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         body, path = json.loads(req.content or b"{}"), req.url.path
@@ -34,6 +34,9 @@ class Paybank:
         no = lambda code, why: httpx.Response(code, json={"status": False, "message": why, "data": {}})
         if not self.up:
             raise httpx.ConnectTimeout("down")
+        if path == "/bank/resolve":
+            return ok({"account_name": "Naya Hair Ltd", "account_number": req.url.params.get("account_number")}) \
+                if self.resolvable else no(400, "Account details are invalid")
         if path == "/subaccount":
             return ok({"subaccount_code": "ACCT_shop1"}) if self.linking else no(400, "Could not resolve account")
         if path == "/transaction/initialize":
@@ -121,16 +124,35 @@ async def _async(v):
 def test_a_shop_links_a_paystack_subaccount(env):
     got = online(env)
     assert got["on"] and got["linked"] and got["test"]
-    assert env.paystack.calls == [("/subaccount", {"business_name": "The shop", "settlement_bank": "058",
+    assert env.paystack.calls == [("/bank/resolve", {}),
+                                  ("/subaccount", {"business_name": "The shop", "settlement_bank": "058",
                                                    "account_number": "0123456789", "percentage_charge": 0})]
     online(env)
-    assert len(env.paystack.calls) == 1, "the same account isn't linked twice"
+    assert len(env.paystack.calls) == 2, "the same account isn't resolved or linked twice"
 
 
 def test_an_account_paystack_wont_link_still_works_in_test_mode(env):
     env.paystack.linking = False
     got = online(env)
     assert got["on"] and not got["linked"] and "isn't linked yet" in got["problem"]
+
+
+def test_the_name_is_looked_up_from_the_number(env):
+    # The screen asks who the account belongs to as the number is typed, so nobody copies the name wrong.
+    res = env.get("/checkout-settings/payouts/resolve?bank_code=058&account_number=0123456789")
+    assert res.status_code == 200 and res.json()["account_name"] == "Naya Hair Ltd"
+
+
+def test_a_wrong_number_says_the_account_wasnt_found(env):
+    env.paystack.resolvable = False
+    res = env.get("/checkout-settings/payouts/resolve?bank_code=058&account_number=0123456789")
+    assert res.status_code == 404 and "couldn't find" in res.json()["detail"].lower()
+
+
+def test_the_stored_name_is_the_one_from_the_bank_not_what_was_typed(env):
+    online(env, account_name="typo i made")                # the person mistyped the account name
+    payout = run(env.db[accounts.PAYOUTS].find_one({"workspace_id": "b1"}))
+    assert payout["account_name"] == "Naya Hair Ltd", "the real name from the bank is kept, not the typo"
 
 
 # ── paying, and only on Paystack's word ───────────────────────────────────────
