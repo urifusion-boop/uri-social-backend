@@ -450,6 +450,19 @@ async def ai_search(q: str, limit: int = 5, ctx: Ctx = Depends(_ctx), db: AsyncI
     return {"items": await ai_tools.ai_search(db, ctx["business_id"], q, limit)}
 
 
+@router.post("/ai/suggest-attributes")
+async def ai_suggest_attributes(body: dict = Body(...), ctx: Ctx = Depends(_ctx),
+                                db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
+    """Tags and attributes Jane suggests for a product the vendor is uploading, from its name,
+    category, description and (optional) photo. The vendor accepts or edits them before saving."""
+    from . import suggest
+    _manager(ctx)
+    image = (body.get("image_url") or (body.get("images") or [None])[0]) if isinstance(body, dict) else None
+    return await suggest.suggest_attributes(
+        str(body.get("name") or ""), str(body.get("description") or ""),
+        str(body.get("category") or ""), image)
+
+
 @router.get("/ai/items/{item_id}")
 async def ai_item(item_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     try:

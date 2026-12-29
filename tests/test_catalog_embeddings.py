@@ -54,6 +54,14 @@ def test_item_text_folds_in_options_and_attributes():
     assert "200ml" in text and "scent: aloe" in text
 
 
+def test_item_text_folds_in_item_level_tags_and_attributes():
+    item = {"name": "Nivea", "category": "Creams", "description": "", "sales_notes": "",
+            "tags": ["for dry skin", "unisex"], "attributes": {"skin type": "dry", "size": "200ml"}}
+    text = embeddings.item_text(item)
+    assert "for dry skin" in text and "unisex" in text
+    assert "skin type: dry" in text and "size: 200ml" in text
+
+
 def test_a_cream_query_finds_creams_not_the_charger():
     db = _db_with_items()
     ranked = run(embeddings.rank_by_query(db, W, "a cream for dry skin"))
