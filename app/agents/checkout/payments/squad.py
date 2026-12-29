@@ -185,6 +185,11 @@ class Squad:
             raise PaymentError("create-sub-users: no account_id")
         return payee
 
+    def owns_payee(self, payee: str) -> bool:
+        """A Squad sub-user id (account_id) is anything that isn't empty and isn't a Paystack "ACCT_..." code
+        left over from before a switch. Empty counts as not ours, so the background re-link makes one."""
+        return bool(payee) and not str(payee).startswith("ACCT_")
+
     async def pretend(self, account_number: str, amount: int, page: bool = False) -> None:
         """Test mode's stand-in for a bank app. Squad takes this amount in naira. A number from Squad's own page is
         not one of our one-time accounts, so it goes without "dva" (staging 24 Dec 2026: with it, "Virtual account not found")."""

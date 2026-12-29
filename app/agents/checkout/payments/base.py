@@ -65,6 +65,12 @@ class Provider(Protocol):
     async def add_payee(self, shop: str, bank_code: str, bank_name: str, account_number: str, account_name: str) -> str: ...
     async def pretend(self, account_number: str, amount: int, page: bool = False) -> None: ...
 
+    def owns_payee(self, payee: str) -> bool:
+        """True when this payee code was created by THIS company. After an environment is switched from one
+        company to another, a shop still carries the old company's code; the background re-link uses this to
+        spot the stale ones and make each shop a fresh sub-account with the new company, so nobody re-saves."""
+        return True
+
 
 def cost(total: int, shape: Optional[dict]) -> int:
     """What a payment company charges on a payment of `total`, in kobo, from its fee shape:
