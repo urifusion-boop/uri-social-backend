@@ -8,7 +8,7 @@ import asyncio
 from dataclasses import replace
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any, Optional
 
 import httpx
@@ -59,6 +59,8 @@ async def current() -> Optional["Squad"]:
 
 class Squad:
     name = "squad"
+    splits = False          # Squad sends the whole payment to the shop; Uri's cut is billed afterwards through the fee ledger
+    FEE = {"bp": 120, "most": 150_000, "flat": 0, "flat_from": 0}      # 1.2% of what is paid, capped at N1,500 (squadco.com/pricing)
 
     def __init__(self, key: str, transport: Optional[httpx.AsyncBaseTransport] = None, live: bool = False):
         self._key, self._transport = key, transport
@@ -183,6 +185,11 @@ class Squad:
             raise PaymentError("create-sub-users: no account_id")
         return payee
 
+    def owns_payee(self, payee: str) -> bool:
+        """A Squad sub-user id (account_id) is anything that isn't empty and isn't a Paystack "ACCT_..." code
+        left over from before a switch. Empty counts as not ours, so the background re-link makes one."""
+        return bool(payee) and not str(payee).startswith("ACCT_")
+
     async def pretend(self, account_number: str, amount: int, page: bool = False) -> None:
         """Test mode's stand-in for a bank app. Squad takes this amount in naira. A number from Squad's own page is
         not one of our one-time accounts, so it goes without "dva" (staging 24 Dec 2026: with it, "Virtual account not found")."""
@@ -206,7 +213,3 @@ def kept(got: dict, amount: int) -> Optional[int]:
         return fee if 0 <= fee <= amount else None
     except (KeyError, TypeError, ValueError):
         return None
-
-
-def expired(at: Optional[datetime], now: datetime) -> bool:
-    return at is None or at.replace(tzinfo=None) <= now.replace(tzinfo=None)

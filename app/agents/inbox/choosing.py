@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from app.agents.catalog import ai_tools, availability
+from app.agents.catalog import ai_tools, availability, embeddings
 from app.agents.catalog.items import effective_price
 from app.agents.catalog.models import CatalogError
 
@@ -103,12 +103,32 @@ def _differences(rows: list[dict]) -> str:
     return "; ".join(out)
 
 
+async def _same_purpose(db, workspace_id: str, words: str, kept: str = "") -> list[dict]:
+    """Nothing in the shop matches their words by name. Look by meaning instead: the shop may not carry
+    the exact product (a brand it doesn't stock), but have others that do the same job. Offer those as
+    alternatives, with their photos, and never as the thing they actually named."""
+    sem = await embeddings.rank_by_query(db, workspace_id, words, limit=LOOK_AT)
+    rows = [r for r in [await _look(db, workspace_id, i) for _, i in sem] if r]
+    ready = [r for r in rows if r["available"]]
+    if not ready:
+        return []
+    how = ("CLOSE MATCHES: the shop does NOT stock the exact thing they named, but these serve the same purpose: "
+           + "; ".join(_line(r) for r in ready[:SHOW_ALL])
+           + ". Open by telling them plainly you don't carry that exact one (do NOT say you'll 'check' or 'confirm' "
+           "whether you have it — you already know you don't), then in the same breath offer these instead (send "
+           "their photos), say in a few words how each fits what they're after, and ask which they'd like. Never say "
+           "or imply it is the same brand or product they named, and never pretend it is identical. ")
+    return [{"id": SOURCE_ID, "label": "Catalog · Same-purpose alternatives",
+             "text": how + STAY_HONEST + NOT_YET + kept, "approved": True, "price_or_stock": False}] + \
+        [_photo(r) for r in ready[:SHOW_ALL]]
+
+
 async def choose_first(db, workspace_id: str, words: str, kept: str = "") -> list[dict]:
     """Sources for a customer who wants a kind of thing but hasn't picked one: what fits, and how to ask."""
     fits = [i for _, i in (await ai_tools.scored(db, workspace_id, words))[:LOOK_AT]]
     rows = [r for r in [await _look(db, workspace_id, i) for i in fits] if r]
     if not rows:
-        return []
+        return await _same_purpose(db, workspace_id, words, kept)
     ready = [r for r in rows if r["available"]] or rows
     if len(ready) == 1:
         how = (f"CHOOSING FIRST: the one thing the shop has that fits is {_line(ready[0])}. Show it in a sentence or two "

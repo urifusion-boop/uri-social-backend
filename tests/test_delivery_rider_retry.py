@@ -34,14 +34,13 @@ async def _short_of_money():
 
 # ── a top-up books it straight away ──────────────────────────────────────────
 
-def test_a_top_up_books_the_waiting_rider_on_the_next_quick_check_not_in_half_an_hour():
+def test_an_empty_shop_balance_no_longer_stops_auto_booking():
+    # The shop prepaid balance is retired: with nothing in it, the rider still books on the first sweep,
+    # because the customer paid delivery at checkout and Uri pays Chowdeck from its own wallet.
     async def go():
         db, order = await _short_of_money()
         relay, now = FakeRelay(), utcnow()
-        assert await auto.sweep(db, relay, now) == {"low_balance": 1}
-        assert await auto.sweep(db, relay, now + timedelta(seconds=15)) == {}, "waits for the money, not every 15 seconds"
-        await balance.credit(db, W, 500000, "topup", "squad-1")
-        assert await auto.sweep(db, relay, now + timedelta(seconds=30)) == {"booked": 1}
+        assert await auto.sweep(db, relay, now) == {"booked": 1}
     run(go())
 
 
@@ -55,27 +54,7 @@ def test_a_top_up_leaves_orders_waiting_for_something_else_alone():
     run(go())
 
 
-def test_a_refund_back_into_the_balance_does_not_count_as_a_top_up():
-    async def go():
-        db, order = await _short_of_money()
-        await auto.sweep(db, FakeRelay(), utcnow())
-        await balance.credit(db, W, 100, "refund", "refund:x", order["_id"])
-        assert (await db[ORDERS].find_one({"_id": order["_id"]}))["auto_rider"].get("next_at")
-    run(go())
-
-
 # ── what the owner's order screen is told ────────────────────────────────────
-
-def test_the_order_screen_hears_the_balance_is_too_low_and_how_much_there_is():
-    async def go():
-        from app.agents.delivery.router import order_auto_booking
-        db, order = await _short_of_money()
-        await auto.sweep(db, FakeRelay(), utcnow())
-        got = await order_auto_booking(order["_id"], {"business_id": W, "user_id": "owner"}, db)
-        assert got["auto"]["state"] == "waiting" and got["auto"]["problem"] == "low_balance"
-        assert got["auto"]["next_at"] and got["balance"] == 0
-    run(go())
-
 
 def test_the_order_screen_hears_chowdecks_refusals_and_when_uri_gives_up(chowdeck_on):
     async def go():

@@ -242,11 +242,19 @@ def normalize_item(raw: dict, existing: Optional[dict] = None) -> dict:
         raise CatalogError("The buying link must be a full web address starting with https://")
     if order_via == "link" and not order_link:
         raise CatalogError("Add the link where customers buy this, or let Jane take the order in the chat.")
+    attrs = merged.get("attributes") or {}
+    if not isinstance(attrs, dict):
+        raise CatalogError("Attributes must be name and value pairs, such as colour: red.")
     return {
         "name": _text(merged, "name", 160, True, "Item name"),
         "description": _text(merged, "description", 4000, True, "Description"),
         "item_type": kind,
         "category": _text(merged, "category", 80, True, "Category"),
+        # What the product is and is for, in words Jane matches on: free tags ("waterproof", "for dry
+        # skin") and name/value specifics ("material: leather"). Both feed the same-purpose search.
+        "tags": _strings(merged.get("tags"), 30, 40),
+        "attributes": {str(k).strip()[:40]: str(v).strip()[:120]
+                       for k, v in list(attrs.items())[:30] if str(k).strip() and str(v).strip()},
         "images": [u for u in _strings(merged.get("images"), 10, 600) if u.startswith(("http://", "https://", "/"))],
         "sku": sku,
         "pricing_model": pricing, "price": price, "currency": currency,
@@ -275,7 +283,8 @@ def normalize_item(raw: dict, existing: Optional[dict] = None) -> dict:
 
 
 _ITEM_FIELDS = {
-    "name", "description", "item_type", "category", "images", "sku", "pricing_model", "price", "currency",
+    "name", "description", "item_type", "category", "images", "sku", "tags", "attributes",
+    "pricing_model", "price", "currency",
     "availability_type", "availability_source", "external_provider", "status", "sales_notes", "cost_price",
     "requires_confirmation", "reservation_minutes", "confirmation_hours", "billing_interval", "plan_features",
     "stock_visibility", "order_via", "order_link",

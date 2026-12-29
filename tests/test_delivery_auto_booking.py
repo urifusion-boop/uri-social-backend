@@ -71,14 +71,14 @@ def test_something_missing_is_told_once_and_booked_after_the_fix(chowdeck_on):
         db, order = await setup(top_up=0)
         await service.save_settings(db, W, {"enabled": True, "pickup_address": "7 Oba Dosumu, Ikeja, Lagos", "pickup_name": "Ada",
                                             "pickup_phone": "08099998888", "packing_minutes": 0})
+        # The customer's phone is missing, so the rider can't book yet (no shop balance is needed any more).
+        await db[ORDERS].update_one({"_id": order["_id"]}, {"$set": {"customer.phone": "", "delivery.phone": ""}})
         relay, now = FakeRelay(), utcnow()
-        assert await auto.sweep(db, relay, now) == {"low_balance": 1}
-        assert await auto.sweep(db, relay, now + timedelta(minutes=31)) == {"low_balance": 1}
-        assert len(chowdeck_on) == 1 and "delivery balance is too low" in chowdeck_on[0][1], "told once"
-        from app.agents.delivery import balance
-        await balance.credit(db, W, 500000, "topup", "later")
-        assert await auto.sweep(db, relay, now + timedelta(minutes=62)) == {"booked": 1}, "a failed try is not the shop's booking"
-        assert await balance.get(db, W) < 500000
+        assert await auto.sweep(db, relay, now) == {"no_phone": 1}
+        assert await auto.sweep(db, relay, now + timedelta(minutes=3)) == {"no_phone": 1}
+        assert len(chowdeck_on) == 1 and "phone number is missing" in chowdeck_on[0][1], "told once"
+        await db[ORDERS].update_one({"_id": order["_id"]}, {"$set": {"customer.phone": "08012345678"}})
+        assert await auto.sweep(db, relay, now + timedelta(minutes=6)) == {"booked": 1}
     run(go())
 
 
@@ -117,7 +117,9 @@ def test_the_settings_say_what_is_missing():
     async def go():
         db, order = await setup(top_up=0)
         s = await service.get_settings(db, W)
-        assert await auto.readiness(db, W, s) == ["Money in your delivery balance"]
+        # A shop balance is no longer required, so a set-up shop is ready with nothing missing.
+        assert await auto.readiness(db, W, s) == []
+        assert "Your pickup address" in await auto.readiness(db, W, {**s, "pickup_address": ""})
         with pytest.raises(Exception):
             await service.save_settings(db, W, {"enabled": True, "pickup_address": "x", "pickup_name": "y", "pickup_phone": "08099998888",
                                                 "packing_minutes": 5000})

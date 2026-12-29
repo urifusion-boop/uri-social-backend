@@ -40,7 +40,11 @@ def _how(pay: dict) -> str:
     method = (online.get("method") or pay.get("method") or "").strip()
     if pay.get("source") == "provider":
         name = {"card": "card", "transfer": "transfer", "ussd": "USSD"}.get(method, method)
-        return f"Squad, {name}" if name and (online or pay.get("transaction_id", "").startswith("squad:")) else (name or "Online")
+        who = (online.get("provider") or pay.get("transaction_id", "").split(":", 1)[0]).strip()
+        who = who[:1].upper() + who[1:20] if who else ""
+        if who:
+            return f"{who}, {name}" if name else who
+        return name or "Online"
     return (method[:1].upper() + method[1:40]) if method else "Recorded by you"
 
 
@@ -78,6 +82,7 @@ async def month(db, business_id: str, which: str = "") -> dict:
     for oid, o in orders.items():
         rows[oid] = {"order_id": oid, "order_number": o["order_number"], "customer": (o.get("customer") or {}).get("name", ""),
                      "currency": o["currency"], "at": None, "how": [], "paid": 0, "refunded": 0, "payment_fee": 0, "fee_unknown": False,
+                     "delivery": 0,
                      "uri_fee": owed.get(oid, 0) if start <= firsts.get(oid, end) < end else 0}
     for p in pays:
         r = rows.get(p["order_id"])
@@ -92,6 +97,8 @@ async def month(db, business_id: str, which: str = "") -> dict:
                 r["fee_unknown"] = True
             else:
                 r["payment_fee"] += p["provider_fee"]
+            # The delivery fee the split sent to Uri (Uri books and pays the rider) is not the shop's money.
+            r["delivery"] += (p.get("online") or {}).get("delivery_taken", 0)
     for b in backs:
         if r := rows.get(b["order_id"]):
             r["refunded"] += b["amount"]
@@ -103,12 +110,13 @@ async def month(db, business_id: str, which: str = "") -> dict:
     for r in listed:
         by[r["currency"]] = by.get(r["currency"], 0) + r["paid"]
     cur = max(by, key=by.get) if by else "NGN"
-    total = {"paid": 0, "refunded": 0, "payment_fees": 0, "uri_fees": 0, "you_get": 0}
+    total = {"paid": 0, "refunded": 0, "payment_fees": 0, "uri_fees": 0, "delivery": 0, "you_get": 0}
     for r in listed:
-        r["you_get"] = r["paid"] - r["refunded"] - r["payment_fee"] - r["uri_fee"]
+        r["you_get"] = r["paid"] - r["refunded"] - r["payment_fee"] - r["uri_fee"] - r["delivery"]
         r["at"] = iso(r["at"]) if r["at"] else None
         if r["currency"] == cur:
-            for k, v in (("paid", "paid"), ("refunded", "refunded"), ("payment_fees", "payment_fee"), ("uri_fees", "uri_fee"), ("you_get", "you_get")):
+            for k, v in (("paid", "paid"), ("refunded", "refunded"), ("payment_fees", "payment_fee"),
+                         ("uri_fees", "uri_fee"), ("delivery", "delivery"), ("you_get", "you_get")):
                 total[k] += r[v]
     account = await db[fees.ACCOUNTS].find_one({"_id": business_id}) or {}
     return {"month": which, "months": await _months(db, business_id, now), "currency": cur, "total": total,

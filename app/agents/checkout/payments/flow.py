@@ -17,9 +17,8 @@ from app.agents.orders import service as orders
 from app.agents.orders.models import OPEN, ORDERS, PAYMENTS, OrderError
 from app.agents.orders.notify import _money
 
-from . import accounts
-from .base import FAILED, METHODS, PAID, RETURNED, TRANSFER, Ask, PaymentError
-from .squad import expired
+from . import accounts, fee
+from .base import FAILED, METHODS, PAID, RETURNED, TRANSFER, Ask, PaymentError, expired
 
 ACTOR = "customer:checkout"
 MINUTES = 30                                # how long an account number or payment page is offered for
@@ -100,13 +99,21 @@ async def start(db, order: dict, method: str, actor: str = ACTOR) -> dict:
     if len(tries) >= MOST_TRIES:
         raise PayError("Too many tries. Ask in the chat how to pay.", 429, "too_many")
     ends = now + timedelta(minutes=MINUTES)
+    # With a provider that splits, Uri's cut on this payment is taken off at the bank and lands in Uri's own
+    # account; `split` records how much, so the fee ledger nets it off and never bills the shop for it again.
+    splits = getattr(company, "splits", False) and payout.get("payee")
+    split = fee.split_for(order, order["due_amount"]) if splits else 0                     # Uri's 2% commission
+    deliv = fee.delivery_split_for(order, order["due_amount"]) if splits else 0            # the delivery fee (Uri pays the rider)
     pay = await orders.request_payment(db, order["business_id"], order["_id"], None, actor, online={
         "provider": company.name, "test": company.test, "method": method, "state": "open", "expires_at": ends,
-        "next_check_at": now + timedelta(minutes=1), "checked_at": now})
+        "next_check_at": now + timedelta(minutes=1), "checked_at": now,
+        **({"split": split} if split else {}), **({"delivery": deliv} if deliv else {})})
     customer = order["customer"]
     try:
+        # The provider routes one amount to Uri: commission + delivery. The two are kept apart on our own
+        # record (fee_taken vs delivery_taken) so the commission ledger and the shop's earnings stay right.
         offer = await company.start(Ask(pay["reference"], pay["amount"], pay["currency"], method, customer.get("email") or RECEIPTS,
-                                        customer.get("name", ""), checkout_link(order), payout.get("payee", ""), MINUTES))
+                                        customer.get("name", ""), checkout_link(order), payout.get("payee", ""), split + deliv, MINUTES))
     except PaymentError as e:
         print(f"[Checkout] {company.name} could not start {pay['reference']}: {e}", flush=True)
         await db[PAYMENTS].update_one({"_id": pay["_id"]}, {"$set": {"online.state": "unavailable"}, "$unset": {"online.next_check_at": ""}})
@@ -145,10 +152,21 @@ async def check(db, pay: dict) -> str:
         after = await orders.record_payment(db, mine["business_id"], mine["order_id"], verdict.amount, "provider", actor, reference=mine["reference"],
                                             transaction_id=f"{company.name}:{mine['reference']}", method=mine["online"]["method"],
                                             currency=verdict.currency)
+        scope = f"{mine['business_id']}:{company.name}:{mine['reference']}"
+        if verdict.split is not None:
+            # A splitting provider already sent this much of the payment to Uri's own account: the 2% commission
+            # plus the delivery fee. We split it back into its two parts from what we asked for, so the Uri fee
+            # ledger reads only the commission (fee_taken) and the shop's earnings exclude delivery (delivery_taken).
+            requested_split = max(0, mine["online"].get("split", 0))
+            requested_deliv = max(0, mine["online"].get("delivery", 0))
+            moved = max(0, verdict.split)
+            commission = min(requested_split, moved)                 # commission first; delivery is the remainder
+            await db[PAYMENTS].update_one({"txn_scope": scope}, {"$set": {
+                "online.fee_taken": commission,
+                "online.delivery_taken": min(requested_deliv, moved - commission)}})
         if verdict.fee is not None:
             # On the line that holds the money, which is the attempt itself unless that was already used
-            await db[PAYMENTS].update_one({"txn_scope": f"{mine['business_id']}:{company.name}:{mine['reference']}"},
-                                          {"$set": {"provider_fee": verdict.fee}})
+            await db[PAYMENTS].update_one({"txn_scope": scope}, {"$set": {"provider_fee": verdict.fee}})
         if await _close(db, mine, PAID):
             await _tell(db, after, verdict.amount, mine["online"]["test"])
     elif verdict.state == FAILED:
@@ -204,8 +222,9 @@ async def heard(db, payload: Any) -> bool:
     """A webhook named one of our payments. It is only a nudge: what it claims is never used."""
     payload = payload if isinstance(payload, dict) else {}
     body = payload.get("Body") if isinstance(payload.get("Body"), dict) else payload
-    named = {str(src.get(k) or "") for src in (payload, body)
-             for k in ("TransactionRef", "transaction_ref", "transaction_reference", "merchant_reference")}
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}      # Paystack's shape
+    named = {str(src.get(k) or "") for src in (payload, body, data)
+             for k in ("TransactionRef", "transaction_ref", "transaction_reference", "merchant_reference", "reference")}
     refs = [r for r in named if _OURS.match(r)]
     if not refs:
         return False
@@ -229,9 +248,9 @@ async def sweep(db) -> int:
 
 
 async def pretend(db, order: dict, account_number: str = "") -> None:
-    """Testers have no bank app for test money: pay the open account number for them. Test mode only.
-    Our own account number first; else the one Squad's own page showed (pasted by the tester), since that page gives
-    out its numbers in the browser only (staging 24 Dec 2026: Squad had no one-time numbers for us yet)."""
+    """Testers have no bank app for test money: pay the open account number for them. Test mode only, and only
+    for a provider that gives a transfer account (Squad). Our own account number first; else the one the payment
+    page showed (pasted by the tester), since that page gives out its numbers in the browser only."""
     on = await accounts.ready(db, order["business_id"])
     now = utcnow()
     tries = await _attempts(db, order["_id"]) if on and on[0].test else []
@@ -239,7 +258,7 @@ async def pretend(db, order: dict, account_number: str = "") -> None:
     page = next((p for p in tries if _page_open(p, order, now)), None)
     number = re.sub(r"\D", "", account_number or "")
     if not own and not (page and len(number) == 10):
-        raise PayError("Paste the 10-digit account number Squad's page showed you." if page else "There is no test transfer to pay.",
+        raise PayError("Paste the 10-digit account number the payment page showed you." if page else "There is no test transfer to pay.",
                        400 if page else 409, "account_number" if page else "nothing_due")
     try:
         if own:
@@ -248,8 +267,8 @@ async def pretend(db, order: dict, account_number: str = "") -> None:
             await on[0].pretend(number, page["amount"], page=True)
     except PaymentError as e:
         print(f"[Checkout] test transfer failed: {e}", flush=True)
-        raise PayError("Squad's test bank didn't take that number. Check it matches Squad's page and that the page hasn't run out." if not own
-                       else "Squad's test bank didn't answer. Try again.", 502, "provider")
+        raise PayError("The test bank didn't take that number. Check it matches the payment page and that the page hasn't run out." if not own
+                       else "The test bank didn't answer. Try again.", 502, "provider")
 
 
 def _page_open(pay: dict, order: dict, now: datetime) -> bool:

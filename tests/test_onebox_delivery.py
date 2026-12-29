@@ -125,14 +125,14 @@ def test_quote_needs_delivery_turned_on_with_a_pickup_address():
 
 # ── booking ──────────────────────────────────────────────────────────────────
 
-def test_booking_charges_the_balance_books_the_rider_and_tells_the_customer():
+def test_booking_books_the_rider_without_touching_the_shop_balance():
     async def go():
         db, order = await setup()
         relay = FakeRelay(fee=150000)
         job = await service.book(db, W, order["_id"], "u", relay)
         assert job["status"] == "preparing" and job["chowdeck_reference"] == "CD-123"
-        assert job["charged"] == 165000
-        assert await balance.get(db, W) == 500000 - 165000
+        assert job["chowdeck_amount"] == 150000 and job["price"] == 165000   # Uri pays Chowdeck; the margin is Uri's
+        assert await balance.get(db, W) == 500000                            # the shop balance is no longer charged
         create = next(c[1] for c in relay.calls if c[0] == "create")
         assert create["fee_id"] == 777
         assert create["pickup_contact"] == {"name": "Ada Shoes", "phone": "08099998888"}
@@ -145,26 +145,26 @@ def test_booking_charges_the_balance_books_the_rider_and_tells_the_customer():
     run(go())
 
 
-def test_booking_with_too_little_balance_books_nothing():
+def test_booking_no_longer_needs_a_shop_balance():
+    # The shop prepaid balance is retired: a rider books even with an empty balance, because the
+    # customer paid delivery at checkout and Uri pays Chowdeck from its own wallet.
     async def go():
-        db, order = await setup(top_up=100000)
+        db, order = await setup(top_up=0)
         relay = FakeRelay(fee=150000)
-        with pytest.raises(DeliveryError) as e:
-            await service.book(db, W, order["_id"], "u", relay)
-        assert e.value.reason == "low_balance" and e.value.status == 402
-        assert not any(c[0] == "create" for c in relay.calls)
-        assert await balance.get(db, W) == 100000
-        assert await db[JOBS].count_documents({"status": {"$ne": "failed"}}) == 0
+        job = await service.book(db, W, order["_id"], "u", relay)
+        assert job["status"] == "preparing"
+        assert any(c[0] == "create" for c in relay.calls)
+        assert await balance.get(db, W) == 0            # untouched
     run(go())
 
 
-def test_a_failed_chowdeck_booking_gives_the_money_back():
+def test_a_failed_chowdeck_booking_moves_no_money():
     async def go():
         db, order = await setup()
         relay = FakeRelay(create_error=chowdeck.ChowdeckError("Possible duplicate order", 400))
         with pytest.raises(DeliveryError):
             await service.book(db, W, order["_id"], "u", relay)
-        assert await balance.get(db, W) == 500000
+        assert await balance.get(db, W) == 500000       # nothing debited, so nothing to give back
         assert (await db[JOBS].find_one({}))["status"] == "failed"
         assert (await db[ORDERS].find_one({"_id": order["_id"]}))["fulfilment_status"] == "queued"
     run(go())
@@ -177,7 +177,6 @@ def test_an_order_cannot_get_two_riders_at_once():
         with pytest.raises(DeliveryError) as e:
             await service.book(db, W, order["_id"], "u", FakeRelay())
         assert e.value.reason == "already_booked"
-        assert await balance.get(db, W) == 500000 - 165000
     run(go())
 
 
@@ -223,40 +222,28 @@ def test_a_delivery_chowdeck_rejects_marks_the_order_delivery_failed():
     run(go())
 
 
-def test_cancelling_before_pickup_refunds_the_balance():
+def test_cancelling_before_pickup_calls_chowdeck_and_leaves_the_shop_balance_alone():
     async def go():
         db, order = await setup()
         await service.book(db, W, order["_id"], "u", FakeRelay())
         relay = FakeRelay(status="awaiting_pickup")
         job = await service.cancel(db, W, order["_id"], "Customer changed their mind", "u", relay)
-        assert job["status"] == "cancelled" and job["refunded"] == 165000
+        assert job["status"] == "cancelled"
         assert ("cancel", "CD-123", "Customer changed their mind") in relay.calls
-        assert await balance.get(db, W) == 500000
+        assert await balance.get(db, W) == 500000       # the shop balance was never charged, so never refunded
         again = await service.book(db, W, order["_id"], "u", FakeRelay())      # can book a new rider after
         assert again["status"] == "preparing"
     run(go())
 
 
-def test_the_statement_marks_a_failed_booking_so_it_can_read_as_not_charged():
+def test_a_failed_booking_is_recorded_on_the_job_not_the_shop_balance():
     async def go():
         db, order = await setup()
         with pytest.raises(DeliveryError):
             await service.book(db, W, order["_id"], "u", FakeRelay(create_error=chowdeck.ChowdeckError("Insufficient funds", 400)))
-        rows = await service.statement(db, W)
-        # A charge and its refund can land in the same millisecond, so their order between themselves isn't fixed.
-        assert sorted((r["kind"], r.get("booking") or "") for r in rows) == [("charge", "failed"), ("refund", "failed"), ("topup", "")]
-        refund = next(r for r in rows if r["kind"] == "refund")
-        assert set(refund) == {"kind", "amount", "balance_after", "order_id", "created_at", "booking"}
-    run(go())
-
-
-def test_the_statement_shows_a_cancelled_rider_as_cancelled():
-    async def go():
-        db, order = await setup()
-        await service.book(db, W, order["_id"], "u", FakeRelay())
-        await service.cancel(db, W, order["_id"], "Changed plans", "u", FakeRelay(status="awaiting_pickup"))
-        rows = await service.statement(db, W)
-        assert sorted((r["kind"], r.get("booking")) for r in rows if r["kind"] != "topup") == [("charge", "cancelled"), ("refund", "cancelled")]
+        assert (await db[JOBS].find_one({}))["status"] == "failed"
+        # no charge or refund is written to the shop's balance ledger any more
+        assert not any(r["kind"] in ("charge", "refund") for r in await balance.history(db, W))
     run(go())
 
 
@@ -603,7 +590,7 @@ def test_a_lost_connection_that_still_booked_a_rider_is_kept_not_refunded():
         relay = Flaky(create_error=chowdeck.ChowdeckError("Couldn't reach Chowdeck: timed out", 0))
         job = await service.book(db, W, order["_id"], "u", relay)
         assert job["status"] == "preparing" and job["tracking_url"] == "https://track.example/late"
-        assert await balance.get(db, W) == 500000 - 165000
+        assert await balance.get(db, W) == 500000       # shop balance untouched
         assert relay.calls[-1][0] == "get" and relay.calls[-1][1].startswith("uri-")
     run(go())
 
@@ -617,7 +604,8 @@ def test_a_lost_connection_with_no_booking_on_chowdecks_side_is_refunded():
         db, order = await setup()
         with pytest.raises(DeliveryError):
             await service.book(db, W, order["_id"], "u", Gone(create_error=chowdeck.ChowdeckError("timed out", 0)))
-        assert await balance.get(db, W) == 500000
+        assert await balance.get(db, W) == 500000       # nothing was charged, nothing to give back
+        assert (await db[JOBS].find_one({}))["status"] == "failed"
     run(go())
 
 
