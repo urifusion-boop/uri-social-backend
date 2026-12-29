@@ -40,7 +40,11 @@ def _how(pay: dict) -> str:
     method = (online.get("method") or pay.get("method") or "").strip()
     if pay.get("source") == "provider":
         name = {"card": "card", "transfer": "transfer", "ussd": "USSD"}.get(method, method)
-        return f"Squad, {name}" if name and (online or pay.get("transaction_id", "").startswith("squad:")) else (name or "Online")
+        who = (online.get("provider") or pay.get("transaction_id", "").split(":", 1)[0]).strip()
+        who = who[:1].upper() + who[1:20] if who else ""
+        if who:
+            return f"{who}, {name}" if name else who
+        return name or "Online"
     return (method[:1].upper() + method[1:40]) if method else "Recorded by you"
 
 

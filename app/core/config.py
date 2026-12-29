@@ -237,6 +237,16 @@ class Settings(BaseSettings):
     SQUAD_WEBHOOK_SECRET: Optional[str] = None
     SQUAD_CALLBACK_URL: str = "https://www.urisocial.com/checkout/callback"
 
+    # Which company checkout payments go through: "squad" (default, unchanged) or "paystack". Paystack
+    # splits each payment at the bank, sending Uri's cut straight to Uri's own account and the rest to the
+    # shop, so nothing has to be collected together and settled afterwards. Switch one environment at a
+    # time; Squad keeps working until this is changed.
+    PAYMENTS_PROVIDER: str = "squad"
+    # Paystack keys decide the mode by themselves: sk_test_... takes test money, sk_live_... takes real money.
+    # Empty = Paystack stays unavailable (the selector falls back to nothing, so payments are simply off).
+    PAYSTACK_SECRET_KEY: Optional[str] = None
+    PAYSTACK_PUBLIC_KEY: Optional[str] = None
+
     # Onebox delivery through Uri's own Chowdeck Relay account. Empty key = delivery stays off (the
     # endpoints answer 503 and the tracker sleeps). Prices are kobo; the margin is added on top of
     # Chowdeck's price before it is charged to the business's prepaid delivery balance.

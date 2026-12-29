@@ -138,7 +138,7 @@ def test_staff_can_neither_change_nor_read_the_account(env, monkeypatch):
 def test_an_account_squad_wont_link_still_works_in_test_mode_and_says_so(env):
     env.squad.linking = False
     got = online(env)
-    assert got["on"] and not got["linked"] and "hasn't linked" in got["problem"]
+    assert got["on"] and not got["linked"] and "isn't linked yet" in got["problem"]
 
 
 def test_an_account_squad_refused_is_linked_later_by_itself(env):

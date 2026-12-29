@@ -222,6 +222,19 @@ async def squad_webhook(request: Request, db: AsyncIOMotorDatabase = Depends(_db
     return {"response_code": 200, "response_description": "Success"}
 
 
+@router.post("/webhooks/paystack")
+async def paystack_webhook(request: Request, db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """Like the Squad one: the message is never believed, it only makes us ask Paystack about a payment we started."""
+    raw = await request.body()
+    try:
+        event = json.loads(raw[:100_000] or b"{}")
+        await flow.heard(db, event)
+        await fees.heard(db, event)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Malformed event.")
+    return {"status": True}
+
+
 # ── the business's side ──────────────────────────────────────────────────────
 
 async def _payments(db, ctx: Ctx) -> None:

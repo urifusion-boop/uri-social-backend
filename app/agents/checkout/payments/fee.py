@@ -1,16 +1,18 @@
 """What Uri earns on a sale paid through the checkout: 2% of the items, at most N2,000, given back with a refund.
 
-And the payment fee a customer pays when the shop chose to add the fees to the price: worked out so that after Squad
-takes its share of everything paid and Uri takes its share of the items, the shop still gets what it priced."""
+And the payment fee a customer pays when the shop chose to add the fees to the price: worked out so that after the
+payment company takes its share of everything paid and Uri takes its share of the items, the shop still gets what it
+priced. The payment company's own rate is never written here: it comes in as a fee shape the active provider gives
+(see base.cost), and an order keeps the shape it was created with, so no later switch of provider moves its total."""
 from __future__ import annotations
 
 import math
 from typing import Optional
 
+from .base import cost
+
 PERCENT = 2
 MOST = 200_000          # kobo, per sale
-SQUAD_BASIS_POINTS = 120        # Squad's local rate, 1.2% of what is paid (squadco.com/pricing)
-SQUAD_MOST = 150_000            # kobo: Squad caps its fee at N1,500
 
 
 def uri_fee(order: dict, paid: int) -> int:
@@ -23,11 +25,31 @@ def uri_fee(order: dict, paid: int) -> int:
     return full * kept // total
 
 
-def rule(on: bool, uri: bool) -> Optional[dict]:
-    """The fee rule an order keeps for its whole life, so a later change of setting or rate never moves its total."""
+def split_for(order: dict, amount: int) -> int:
+    """Uri's cut to take off a payment of `amount` being charged now, in kobo. Delivery carries no fee. Keyed on
+    the amount charged, not on what is already paid, because at the start of a payment nothing is paid yet. It
+    scales the same way uri_fee does, so what a splitting provider moves here is netted off in the fee ledger."""
+    items, total = max(0, order["subtotal"] - order["discount_total"]), order["total"]
+    if total <= 0 or amount <= 0:
+        return 0
+    full = min(items * PERCENT // 100, MOST)
+    return full * min(amount, total) // total
+
+
+def rule(on: bool, uri: bool, provider_fee: Optional[dict] = None) -> Optional[dict]:
+    """The fee rule an order keeps for its whole life, so a later change of setting, rate or provider never moves its
+    total. `provider_fee` is the active payment company's fee shape (Provider.FEE)."""
     if not on:
         return None
-    return {"on": True, "uri_percent": PERCENT if uri else 0, "uri_most": MOST, "squad_bp": SQUAD_BASIS_POINTS, "squad_most": SQUAD_MOST}
+    return {"on": True, "uri_percent": PERCENT if uri else 0, "uri_most": MOST, "fee": dict(provider_fee or {})}
+
+
+def _shape(kept: dict) -> dict:
+    """The payment company's fee shape for this order. New orders store it under `fee`; ones from before stored
+    Squad's rate directly, so those are read the old way and keep the same total they always had."""
+    if kept.get("fee") is not None:
+        return kept["fee"]
+    return {"bp": kept.get("squad_bp", 0), "most": kept.get("squad_most", 0), "flat": 0, "flat_from": 0}
 
 
 def payment_fee(items: int, base: int, kept: Optional[dict]) -> int:
@@ -36,15 +58,14 @@ def payment_fee(items: int, base: int, kept: Optional[dict]) -> int:
     if not kept or not kept.get("on") or base <= 0:
         return 0
     uri = min(max(0, items) * kept["uri_percent"] // 100, kept["uri_most"])
-    bp, most = kept["squad_bp"], kept["squad_most"]
-
-    def squad(total: int) -> int:
-        return min(math.ceil(total * bp / 10_000), most)
-
-    fee = math.ceil((uri * 10_000 + base * bp) / (10_000 - bp))
-    fee = -(-fee // 100) * 100
-    while fee < uri + squad(base + fee):
+    shape = _shape(kept)
+    bp = int(shape.get("bp", 0))
+    flat = int(shape.get("flat", 0)) if base >= int(shape.get("flat_from", 0)) else 0
+    denom = 10_000 - bp or 1
+    fee = math.ceil((uri * 10_000 + base * bp + flat * 10_000) / denom)      # close to the answer; the loops settle it
+    fee = -(-fee // 100) * 100                                               # up to whole naira
+    while fee < uri + cost(base + fee, shape):
         fee += 100
-    while fee - 100 >= uri + squad(base + fee - 100) and fee >= 100:   # the cap: no more than is needed
+    while fee - 100 >= uri + cost(base + fee - 100, shape) and fee >= 100:   # the cap: no more than is needed
         fee -= 100
     return fee
