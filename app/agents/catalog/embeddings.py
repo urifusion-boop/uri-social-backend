@@ -28,6 +28,8 @@ def item_text(item: dict, variants: Optional[list[dict]] = None) -> str:
     their attributes (size, shade, scent) are part of what it is, so they go in too."""
     parts = [item.get("name", ""), item.get("category", ""), item.get("description", ""),
              item.get("sales_notes", "")]
+    parts += list(item.get("tags") or [])
+    parts += [f"{k}: {val}" for k, val in (item.get("attributes") or {}).items()]
     for v in variants or []:
         parts.append(v.get("name", ""))
         parts += [f"{k}: {val}" for k, val in (v.get("attributes") or {}).items()]
