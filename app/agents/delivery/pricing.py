@@ -96,7 +96,7 @@ async def price(db, order: dict, address: str, settings: Optional[dict] = None) 
             raise DeliveryError("We couldn't get the delivery price just now. Try again in a minute.", 503, "quote_failed") from e
         raise DeliveryError("We couldn't find that address. Add the street, area and city.", 422, "unpriced") from e
     q = {"key": _key(address), "address": address, "pickup_address": s["pickup_address"], "from": area(s["pickup_address"]),
-         "price": service.customer_price(got["amount"], service.margin_pct()), "chowdeck_amount": got["amount"],
+         "price": service.customer_price(got["amount"], await service.margin_pct(db)), "chowdeck_amount": got["amount"],
          "fee_id": got["fee_id"], "at": utcnow()}
     await db[ORDERS].update_one({"_id": order["_id"]}, {"$set": {FIELD: q}})
     return q
