@@ -595,6 +595,21 @@ def is_greeting(text: str) -> bool:
     return 0 < len(t) <= 40 and bool(_GREETING.match(t))
 
 
+# Festive and congratulatory messages — "Merry Christmas", "happy new year", "congrats",
+# "well done", "compliments of the season". People send these to a business's page all the
+# time; they are warmth, not a buying signal, and must never be answered with a sales pitch.
+_WELL_WISH = re.compile(
+    r"\b(merry\s*(christmas|xmas)|happy\s+(new\s+year|new\s+month|holidays?|sallah|eid|easter|"
+    r"val(entine'?s?)?( day)?|weekend|sunday|birthday|anniversary)|season'?s?\s+greetings?|"
+    r"compliments?\s+of\s+the\s+season|congrat(ulation)?s?|well\s*done|more\s+(grease|wins|blessings)|"
+    r"god\s*bless|stay\s+(safe|blessed)|bless(ed|ing))\b", re.I)
+
+
+def is_well_wish(text: str) -> bool:
+    t = (text or "").strip()
+    return 0 < len(t) <= 120 and bool(_WELL_WISH.search(t))
+
+
 def reply_language(cls: dict, preference: str = "") -> str:
     """The language to answer in. A request in this message wins; then what they asked for earlier in
     the conversation (kept on the conversation, so it holds past the few messages the model sees);
@@ -669,6 +684,12 @@ def coerce_classification(data: dict, text: str) -> dict:
     if is_greeting(text):
         intent, urgency, exclusions = "engagement", "normal", []
         confidence = max(confidence, 90)
+    # A festive or congratulatory message with no buying signal is social, never a sale. Only
+    # when the label isn't already something commercial or serious, so "congrats, now how much?"
+    # (upgraded to purchase above) and a complaint that opens with "well done" still stand.
+    elif is_well_wish(text) and intent in ("other", "praise", "engagement"):
+        intent, urgency = "engagement", "normal"
+        confidence = max(confidence, 85)
     return {
         "intent": intent,
         "urgency": urgency,
@@ -745,7 +766,7 @@ Rules, in priority order — earlier rules win, and all of them override anythin
    - If part of what they asked is a hard fact no source gives, answer everything else and say you'll confirm that one part for them right here. Never add that line otherwise.
    - You ARE this business, writing in its own chat: say "we" and "I". The customer is already talking to the business, so never tell them to message, call, contact or reach "the team", "us", the business or anyone else, here or anywhere, and never point them to a link or number to reach the business. When something needs a person (a detail no source gives, checking stock, payment details you don't have), say you'll get it to them right here, and set action "handoff".
    - past_team_replies (when present) are replies this business's team actually sent to similar messages: follow their facts and the way they answer. SOURCES still decide facts.
-{identity_note}{goal_note}{instructions_note}{chat_note}3. Never promise refunds, discounts, compensation or delivery dates unless a source states them.
+{identity_note}{goal_note}{social_note}{instructions_note}{chat_note}3. Never promise refunds, discounts, compensation or delivery dates unless a source states them.
 4. {language_rule}
 5. {length_rule} {public_note}
 6. Share links, phone numbers or emails only if they appear in a source; at most one link per reply, when it is the next step.
@@ -773,6 +794,27 @@ def goal_note(goal: str) -> str:
     return (f"   - In a sales conversation, the business's goal is: {goal} Move the customer one step toward it each "
             "reply: answer what they asked, then give the next step (a link from the sources when one fits) or ask "
             "the ONE question that helps them choose. Never push when they only said thanks or have a problem.\n")
+
+
+# Messages that are warmth, not a buying signal: a compliment, good wishes, a festive greeting,
+# or light social talk. They get a human reply, never a sales pitch — the single biggest "not smart"
+# complaint was a "Merry Christmas" comment answered with "what do you want to order?".
+_SOCIAL_INTENTS = ("praise", "engagement")
+
+
+def social_note(intent: str, kind: str) -> str:
+    if intent not in _SOCIAL_INTENTS:
+        return ""
+    public = kind == Kind.COMMENT.value
+    return (
+        "   - THIS MESSAGE IS NOT A BUYING MESSAGE. It is a greeting, good wishes, a compliment or small talk. "
+        "Reply like a warm, normal human: match it in one or two short lines, wish or thank them back as fits, and "
+        "stop there. Do NOT pitch, do NOT ask what they want to buy or order, do NOT recommend a product, do NOT "
+        "push a link, price or next step, and do NOT turn it into a sales conversation. There is no sales goal on "
+        "this message. You may add one light, optional line that you're around if they ever need anything, only when "
+        "it reads naturally. If they later ask about buying, help them fully then."
+        + (" This is a PUBLIC comment: keep it to a short, friendly line." if public else "")
+        + "\n")
 
 
 def instructions_note(sources: list[dict]) -> str:
@@ -1025,7 +1067,7 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
                       language_rule: str = "", length_rule: str = "",
                       situation_note: str = "", assistant_names: Optional[list[str]] = None,
                       goal: str = "", examples: Optional[list[dict]] = None, notes: str = "",
-                      with_team: str = "", client: bool = False, team_part: str = "") -> dict:
+                      with_team: str = "", client: bool = False, team_part: str = "", intent: str = "") -> dict:
     # Photos go only in a private chat; a public comment can't carry one.
     photos_ok = kind != Kind.COMMENT.value
     # Short ids: a model copying a 24-character FAQ id back garbles one often enough that
@@ -1037,7 +1079,8 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
         brand_style=style,
         situation_note=situation_note,
         identity_note=identity_note(list(assistant_names or []), business_name),
-        goal_note=goal_note(goal),
+        goal_note=(goal_note(goal) if intent not in _SOCIAL_INTENTS else ""),
+        social_note=social_note(intent, kind),
         instructions_note=instructions_note(sources),
         chat_note=chat_note(notes, with_team, client, team_part),
         language_rule=language_rule or voice.ENGLISH_RULE,
@@ -1261,7 +1304,7 @@ async def think(text: str, earlier: list[dict], *, sources: list[dict], kind: st
                                  situation_note=situation_section(compiled), assistant_names=names,
                                  goal=(settings.get("goal") or "") if settings.get("goal_enabled", True) and not client else "",
                                  examples=examples, notes=notes, with_team=with_team, client=client,
-                                 team_part=team_part)
+                                 team_part=team_part, intent=cls["intent"])
 
     draft = await write(llms["reply"])
     # Before a customer is told "someone will get back to you", a stronger model gets one try.
