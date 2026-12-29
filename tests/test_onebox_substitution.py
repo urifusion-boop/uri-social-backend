@@ -92,3 +92,24 @@ def test_a_plain_product_question_that_matches_by_name_is_unchanged():
     # a direct name match returns the item itself, not the same-purpose guide
     assert any(s.get("item_name") == "Nivea Soft Cream" for s in sources)
     assert not any(s["id"] == "catalog:same-purpose" for s in sources)
+
+
+def test_an_unstocked_brand_named_with_a_generic_word_is_flagged():
+    # "Regex cream" lexically matches the creams (via "cream"), so it takes the normal path — but the
+    # brand "Regex" isn't any item, so Jane is told to say plainly she doesn't stock that exact one.
+    from app.agents.catalog import ai_tools
+    db = run(_shop())
+    sources = run(ai_tools.catalog_sources(db, B, "do you have Regex cream for dry skin?"))
+    assert any(s.get("item_name") == "Nivea Soft Cream" for s in sources)   # the look-alikes are offered
+    note = next((s for s in sources if s["id"] == "catalog:not-this-exact"), None)
+    assert note and "regex" in note["text"].lower()
+    assert "don't stock that exact one" in note["text"]
+
+
+def test_a_matched_question_with_no_foreign_word_adds_no_flag():
+    from app.agents.catalog import ai_tools
+    db = run(_shop())
+    # every word here is covered by the cream (name/category/description), so nothing is flagged
+    sources = run(ai_tools.catalog_sources(db, B, "is the Nivea Soft Cream good for dry skin?"))
+    assert any(s.get("item_name") == "Nivea Soft Cream" for s in sources)
+    assert not any(s["id"] == "catalog:not-this-exact" for s in sources)

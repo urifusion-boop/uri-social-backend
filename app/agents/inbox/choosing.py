@@ -112,11 +112,12 @@ async def _same_purpose(db, workspace_id: str, words: str, kept: str = "") -> li
     ready = [r for r in rows if r["available"]]
     if not ready:
         return []
-    how = ("CLOSE MATCHES: the shop does not have exactly what they asked for, but these serve the same purpose: "
+    how = ("CLOSE MATCHES: the shop does NOT stock the exact thing they named, but these serve the same purpose: "
            + "; ".join(_line(r) for r in ready[:SHOW_ALL])
-           + ". Say warmly that you don't have that exact one, then offer these as alternatives (send their photos), "
-           "say in a few words how each fits what they're after, and ask which they'd like. Never claim it is the "
-           "same brand or product they named, and never pretend it is identical. ")
+           + ". Open by telling them plainly you don't carry that exact one (do NOT say you'll 'check' or 'confirm' "
+           "whether you have it — you already know you don't), then in the same breath offer these instead (send "
+           "their photos), say in a few words how each fits what they're after, and ask which they'd like. Never say "
+           "or imply it is the same brand or product they named, and never pretend it is identical. ")
     return [{"id": SOURCE_ID, "label": "Catalog · Same-purpose alternatives",
              "text": how + STAY_HONEST + NOT_YET + kept, "approved": True, "price_or_stock": False}] + \
         [_photo(r) for r in ready[:SHOW_ALL]]

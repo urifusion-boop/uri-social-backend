@@ -241,7 +241,56 @@ async def catalog_sources(db, business_id: str, text: str, earlier: Optional[lis
                     "text": _facts(item, res, asked, alts) + photo_note, "approved": True, "price_or_stock": False,
                     "item_id": item["_id"], "item_name": item["name"],
                     "picture": photos[0] if photos else "", "caption": caption_for(item)})
+    # The words matched these items by a generic term ("cream"), but the customer may have named a
+    # specific brand or product the shop doesn't carry ("Regex cream"). Flag any word of theirs that
+    # no matched item accounts for, so Jane says plainly she doesn't stock that exact one.
+    if out:
+        unstocked = await _named_not_stocked(db, business_id, text, matched)
+        if unstocked:
+            out.append({
+                "id": "catalog:not-this-exact",
+                "label": "Catalog · If they named something you don't stock",
+                "text": ("POSSIBLE UNSTOCKED MENTION: the customer's words include "
+                         + ", ".join(f'\"{t}\"' for t in unstocked)
+                         + ", which is not the name, brand or option of any item above. If that is a specific "
+                         "product, brand or variant the shop does not carry, do NOT claim or imply you have it and "
+                         "do NOT say you'll 'check' or 'confirm' it — say plainly you don't stock that exact one, "
+                         "then offer the item(s) above as same-purpose alternatives and ask which they'd like. If it "
+                         "was only a general word, ignore this note."),
+                "approved": True, "price_or_stock": False})
     return out
+
+
+async def _named_not_stocked(db, business_id: str, text: str, items: list[dict]) -> list[str]:
+    """Words in the message that no matched item accounts for — a brand or product the shop likely
+    doesn't carry, even though a generic word in the same message found look-alikes. Empty when every
+    word of theirs is covered by an item's name, category, description, tags, options or SKU."""
+    # A brand or product name a customer names is almost always a proper noun — Capitalised or
+    # ALL-CAPS ("Regex", "Aveeno", "Nike"). Keying off that (not every unmatched word) keeps ordinary
+    # adjectives like "good" or "cheap" from making Jane announce she doesn't stock them. A brand typed
+    # all-lowercase is missed, and simply gets the softer wording — never a wrong "we don't carry it".
+    asked = {_one(m.group(1).lower()) for m in re.finditer(r"\b([A-Z][A-Za-z0-9]{2,})\b", text or "")}
+    asked = {t for t in asked if t not in STOP and t not in _GENERIC_PICK and not t.isdigit()}
+    if not asked:
+        return []
+    have: set[str] = set()
+    for item in items:
+        have |= _tokens(item.get("name", ""), True) | _tokens(item.get("category", ""), True) \
+            | _tokens(item.get("description", ""))
+        have |= {w for tag in (item.get("tags") or []) for w in _tokens(str(tag), True)}
+        have |= {w for k, v in (item.get("attributes") or {}).items() for w in _tokens(f"{k} {v}", True)}
+        if item.get("sku"):
+            have |= _tokens(item["sku"], True)
+        for v in await list_variants(db, business_id, item["_id"]):
+            have |= _tokens(v.get("name", ""), True) \
+                | {w for k, val in v.get("attributes", {}).items() for w in _tokens(f"{k} {val}", True)}
+    return [t for t in asked if t not in have][:3]
+
+
+# Generic shopping qualifiers a customer uses that are never themselves a brand or product, so an
+# unmatched one shouldn't make Jane announce she doesn't stock it.
+_GENERIC_PICK = {"size", "colour", "color", "option", "variant", "version", "type", "kind", "style",
+                 "piece", "pack", "set", "pair", "unit", "item", "product", "something", "anything"}
 
 
 async def _same_purpose_sources(db, business_id: str, text: str, now: datetime) -> list[dict]:
@@ -279,11 +328,12 @@ async def _same_purpose_sources(db, business_id: str, text: str, now: datetime) 
         return []
     guide = {"id": "catalog:same-purpose",
              "label": "Catalog · Same-purpose alternatives",
-             "text": ("CLOSE MATCHES: the shop does not have exactly what the customer asked for, but these "
-                      f"serve the same purpose: {', '.join(named)}. Say warmly that you don't have that exact "
-                      "one, then offer these as alternatives (send their photos), say in a few words how each "
-                      "fits what they're after, and ask which they'd like. Never claim it is the same brand or "
-                      "product they named, and never pretend it is identical."),
+             "text": ("CLOSE MATCHES: the shop does NOT stock the exact thing the customer named, but these "
+                      f"serve the same purpose: {', '.join(named)}. Open by telling them plainly you don't carry "
+                      "that exact one (do NOT say you'll 'check' or 'confirm' whether you have it — you already "
+                      "know you don't), then in the same breath offer these instead (send their photos), say in a "
+                      "few words how each fits what they're after, and ask which they'd like. Never say or imply "
+                      "it is the same brand or product they named, and never pretend it is identical."),
              "approved": True, "price_or_stock": False}
     return [guide] + out
 
