@@ -69,3 +69,26 @@ def test_a_normal_match_still_uses_the_lexical_path_unchanged():
     db = run(_shop())
     out = run(choosing.choose_first(db, B, "the Nivea cream"))
     assert out and "CHOOSING FIRST" in out[0]["text"]     # not the CLOSE MATCHES fallback
+
+
+def test_a_plain_product_question_also_falls_back_to_same_purpose():
+    # A customer just asking "do you have X?" (not mid-order) goes through catalog_sources, not the
+    # order flow. When their words match nothing by name, it should still offer same-purpose items
+    # instead of a bare price list.
+    from app.agents.catalog import ai_tools
+    db = run(_shop())
+    sources = run(ai_tools.catalog_sources(db, B, "anything that helps with dry skin"))
+    assert sources, "a described need with no lexical match should still return catalog sources"
+    guide = next((s for s in sources if s["id"] == "catalog:same-purpose"), None)
+    assert guide and "CLOSE MATCHES" in guide["text"] and "Nivea Soft Cream" in guide["text"]
+    assert any(s.get("item_name") == "Nivea Soft Cream" for s in sources)
+    assert not any(s.get("item_name") == "USB Phone Charger" for s in sources)
+
+
+def test_a_plain_product_question_that_matches_by_name_is_unchanged():
+    from app.agents.catalog import ai_tools
+    db = run(_shop())
+    sources = run(ai_tools.catalog_sources(db, B, "the Nivea Soft Cream"))
+    # a direct name match returns the item itself, not the same-purpose guide
+    assert any(s.get("item_name") == "Nivea Soft Cream" for s in sources)
+    assert not any(s["id"] == "catalog:same-purpose" for s in sources)
