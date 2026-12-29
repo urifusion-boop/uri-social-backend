@@ -132,6 +132,11 @@ class Paystack:
             raise PaymentError("/subaccount: no subaccount_code")
         return payee
 
+    def owns_payee(self, payee: str) -> bool:
+        """Paystack sub-account codes are "ACCT_...". Anything else (e.g. a Squad account_id left over from
+        before the switch) isn't ours, so the background re-link makes the shop a Paystack sub-account."""
+        return str(payee or "").startswith("ACCT_")
+
     async def pretend(self, account_number: str, amount: int, page: bool = False) -> None:
         """Paystack's test mode has no way to fake a transfer from here; testers use a test card on the page."""
         raise PaymentError("Paystack test mode has no simulated transfer. Pay with a test card on the page.")

@@ -9,6 +9,7 @@ from datetime import timedelta
 import httpx
 import pytest
 
+from app.agents.catalog.models import utcnow
 from app.agents.checkout import fees, switches
 from app.agents.checkout.payments import accounts, base, fee, flow, paystack
 from app.agents.checkout.router import settings_router
@@ -157,6 +158,20 @@ def test_the_split_sends_uris_cut_to_uri_and_the_ledger_doesnt_bill_it_again(env
         run(fees.sync(env.db, "b1", order["id"]))
     owed = env.get("/checkout-settings/fees").json()
     assert owed["balance"] == 0, "Uri's cut was already taken at the bank, so the shop owes nothing more"
+
+
+def test_a_shop_linked_under_squad_is_re_linked_to_paystack_by_itself(env):
+    # After an environment is switched from Squad to Paystack, a shop still carries its Squad account_id. The
+    # background re-link must notice the stale code (not a Paystack "ACCT_...") and make the shop a Paystack
+    # sub-account by itself, so nobody re-saves their bank and the next payment splits correctly.
+    online(env)                                             # links a Paystack sub-account (ACCT_shop1) for b1
+    run(env.db[accounts.PAYOUTS].update_one({"workspace_id": "b1"}, {"$set": {"payee": "9900112233"}}))  # a Squad-style id
+    assert not (run(accounts.provider())).owns_payee("9900112233") and (run(accounts.provider())).owns_payee("ACCT_x")
+    later = utcnow() + accounts.LINK_AGAIN + timedelta(minutes=1)
+    assert run(accounts.retry_links(env.db, later)) == 1
+    payout = run(env.db[accounts.PAYOUTS].find_one({"workspace_id": "b1"}))
+    assert payout["payee"] == "ACCT_shop1", "the shop now has a Paystack sub-account, not the old Squad id"
+    assert run(accounts.retry_links(env.db, later + 5 * accounts.LINK_AGAIN)) == 0, "a Paystack-linked shop is left alone"
 
 
 def test_verify_counts_the_delivery_fee_moved_to_uri_not_only_the_commission(env):
