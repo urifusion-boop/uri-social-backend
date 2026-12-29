@@ -86,11 +86,12 @@ def test_book_then_cancel_through_the_api(env):
     assert env.get("/delivery/balance").json()["balance"] == 500000
 
 
-def test_booking_without_balance_says_how_much_is_needed(env):
+def test_booking_without_a_shop_balance_still_books(env):
+    # The shop prepaid balance is retired: booking no longer needs one (Uri pays the rider from its wallet).
     env.put("/delivery/settings", json=SETTINGS)
     order_id = _order(env)
     res = env.post(f"/delivery/orders/{order_id}/book")
-    assert res.status_code == 402 and "Top up" in res.json()["detail"]
+    assert res.status_code == 200 and res.json()["status"] in ("preparing", "booking", "pending")
 
 
 def test_another_business_cannot_book_my_order(env):

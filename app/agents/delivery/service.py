@@ -200,11 +200,8 @@ async def book(db, business_id: str, order_id: str, actor: str, relay) -> dict:
         raise DeliveryError("A rider is already booked for this order.", 409, "already_booked")
     await db[JOBS].insert_one(job)
 
-    try:
-        await balance.debit(db, business_id, price, "charge", f"charge:{job['_id']}", order_id)
-    except DeliveryError as e:
-        await _end(db, job, {"status": FAILED, "failure": e.reason})
-        raise
+    # The customer already paid the delivery fee and the split sent it to Uri, so there's no shop balance
+    # to charge: Uri pays Chowdeck for the rider from its own Chowdeck wallet when the booking is created.
     pin = random.randint(1000, 9999)
     our_ref = f"uri-{job['_id']}"
     try:
@@ -215,9 +212,10 @@ async def book(db, business_id: str, order_id: str, actor: str, relay) -> dict:
         made = await _booked_anyway(relay, our_ref) if e.status == 0 else None
         if made:
             return await _finish_booking(db, business_id, order_id, actor, job, price, made, pin)
-        await balance.credit(db, business_id, price, "refund", f"refund:{job['_id']}", order_id)
-        await _end(db, job, {"status": FAILED, "failure": str(e)[:300], "refunded": price})
-        raise DeliveryError(f"Chowdeck couldn't book a rider: {e}. You haven't been charged.", 502, "chowdeck_failed") from e
+        # Nothing was charged to the shop (Uri's wallet only pays Chowdeck on a successful booking), so
+        # there is nothing to refund here; just mark the job failed.
+        await _end(db, job, {"status": FAILED, "failure": str(e)[:300]})
+        raise DeliveryError(f"Chowdeck couldn't book a rider: {e}. No money has moved.", 502, "chowdeck_failed") from e
     return await _finish_booking(db, business_id, order_id, actor, job, price, made, pin)
 
 
@@ -382,10 +380,9 @@ async def cancel(db, business_id: str, order_id: str, reason: str, actor: str, r
         if isinstance(e, ChowdeckError):
             raise DeliveryError(f"Chowdeck couldn't cancel the rider: {e}", 502, "cancel_failed") from e
         raise
-    charged = int(job.get("charged") or 0)
-    if charged:
-        await balance.credit(db, business_id, charged, "refund", f"refund:{job['_id']}", order_id)
-    job = await _end(db, job, {"status": CANCELLED, "cancel_reason": reason[:300], "cancelled_by": actor, "refunded": charged})
+    # The shop was never charged for the rider, so there's no shop balance to refund on cancel. Any
+    # wallet refund from Chowdeck lands back in Uri's own Chowdeck wallet.
+    job = await _end(db, job, {"status": CANCELLED, "cancel_reason": reason[:300], "cancelled_by": actor})
     order = await db[ORDERS].find_one({"_id": order_id})
     if order and order["status"] in OPEN:
         await orders._log(db, order, "delivery_status", actor, {"job_id": job["_id"], "status": CANCELLED})
