@@ -7,36 +7,51 @@ from mongomock_motor import AsyncMongoMockClient
 
 from app.agents.catalog import indexes as catalog_indexes, items
 from app.agents.checkout import switches
-from app.agents.checkout.payments.fee import SQUAD_MOST, payment_fee, rule, uri_fee
+from app.agents.checkout.payments import accounts
+from app.agents.checkout.payments.fee import payment_fee, rule, uri_fee
+from app.agents.checkout.payments.squad import Squad
 from app.agents.orders import indexes as order_indexes, service
 
 pytestmark = pytest.mark.payment_fee
 W = "w1"
+SHAPE = Squad.FEE                                 # the active provider's fee shape, as _fee_rule would pass it
+SQUAD_MOST = SHAPE["most"]
 
 
 def run(c):
     return asyncio.run(c)
 
 
+def use_squad(monkeypatch):
+    """A configured provider, so an order's fee rule carries Squad's rate the way it does in production."""
+    async def provider():
+        return Squad("sandbox_sk_x")
+    monkeypatch.setattr(accounts, "provider", provider)
+
+
 def squad(total):
     return min(-(-total * 120 // 10_000), SQUAD_MOST)
+
+
+def srule(on, uri):
+    return rule(on, uri, SHAPE)
 
 
 @pytest.mark.parametrize("naira", [500, 5_000, 15_000, 99_999, 125_000, 2_000_000])
 def test_the_shop_gets_its_price_after_both_fees(naira):
     base = naira * 100
-    fee = payment_fee(base, base, rule(True, True))
+    fee = payment_fee(base, base, srule(True, True))
     paid = base + fee
     assert fee % 100 == 0, "whole naira"
     assert paid - squad(paid) - min(base * 2 // 100, 200_000) >= base, "the shop still gets what it priced"
-    assert payment_fee(base, base, rule(True, True)) - 100 < min(base * 2 // 100, 200_000) + squad(paid), "no more than needed"
+    assert payment_fee(base, base, srule(True, True)) - 100 < min(base * 2 // 100, 200_000) + squad(paid), "no more than needed"
 
 
 def test_5000_becomes_5162_and_no_rule_means_no_fee():
-    assert payment_fee(500_000, 500_000, rule(True, True)) == 16_200
-    assert payment_fee(500_000, 500_000, rule(True, False)) == 6_100, "where Uri's fee isn't charged, only Squad's is added"
-    assert payment_fee(500_000, 500_000, rule(False, True)) == 0 and payment_fee(500_000, 500_000, None) == 0
-    big = payment_fee(20_000_000, 20_000_000, rule(True, True))
+    assert payment_fee(500_000, 500_000, srule(True, True)) == 16_200
+    assert payment_fee(500_000, 500_000, srule(True, False)) == 6_100, "where Uri's fee isn't charged, only Squad's is added"
+    assert payment_fee(500_000, 500_000, srule(False, True)) == 0 and payment_fee(500_000, 500_000, None) == 0
+    big = payment_fee(20_000_000, 20_000_000, srule(True, True))
     assert big == 200_000 + 150_000, "both caps"
 
 
@@ -58,6 +73,7 @@ async def _order(db, bag):
 
 def test_new_shops_add_the_fee_and_a_shop_can_take_it_from_its_price(monkeypatch):
     monkeypatch.setattr("app.agents.checkout.fees.since", lambda: __import__("datetime").datetime(2026, 12, 1))
+    use_squad(monkeypatch)
 
     async def go():
         db, bag = await _shop()
@@ -79,6 +95,7 @@ def test_new_shops_add_the_fee_and_a_shop_can_take_it_from_its_price(monkeypatch
 
 def test_the_fee_follows_the_order_when_it_changes(monkeypatch):
     monkeypatch.setattr("app.agents.checkout.fees.since", lambda: None)
+    use_squad(monkeypatch)
 
     async def go():
         db, bag = await _shop()

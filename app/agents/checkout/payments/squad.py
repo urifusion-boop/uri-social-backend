@@ -8,7 +8,7 @@ import asyncio
 from dataclasses import replace
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any, Optional
 
 import httpx
@@ -59,6 +59,8 @@ async def current() -> Optional["Squad"]:
 
 class Squad:
     name = "squad"
+    splits = False          # Squad sends the whole payment to the shop; Uri's cut is billed afterwards through the fee ledger
+    FEE = {"bp": 120, "most": 150_000, "flat": 0, "flat_from": 0}      # 1.2% of what is paid, capped at N1,500 (squadco.com/pricing)
 
     def __init__(self, key: str, transport: Optional[httpx.AsyncBaseTransport] = None, live: bool = False):
         self._key, self._transport = key, transport
@@ -206,7 +208,3 @@ def kept(got: dict, amount: int) -> Optional[int]:
         return fee if 0 <= fee <= amount else None
     except (KeyError, TypeError, ValueError):
         return None
-
-
-def expired(at: Optional[datetime], now: datetime) -> bool:
-    return at is None or at.replace(tzinfo=None) <= now.replace(tzinfo=None)

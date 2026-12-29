@@ -143,8 +143,8 @@ async def statement(db, business_id: str, can_pay: bool, before: str = "") -> di
 
 async def pay(db, business_id: str, actor: str) -> str:
     """The payment page for everything owed. The money comes to Uri's own account."""
+    from .payments.base import expired
     from .payments.flow import RECEIPTS
-    from .payments.squad import expired
     if since() is None:
         raise OrderError("There are no fees here.", 404)
     await refresh(db, business_id)
@@ -213,7 +213,9 @@ async def heard(db, payload: Any) -> None:
     """Squad named one of these payments. Like every webhook here it is only a nudge to ask."""
     payload = payload if isinstance(payload, dict) else {}
     body = payload.get("Body") if isinstance(payload.get("Body"), dict) else payload
-    for ref in {str(src.get(k) or "") for src in (payload, body) for k in ("TransactionRef", "transaction_ref", "merchant_reference")}:
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}      # Paystack's shape
+    for ref in {str(src.get(k) or "") for src in (payload, body, data)
+                for k in ("TransactionRef", "transaction_ref", "merchant_reference", "reference")}:
         if _OURS.match(ref) and (p := await db[PAYINS].find_one({"_id": ref})):
             await _check(db, p)
 

@@ -8,7 +8,9 @@ from typing import Any, Optional
 from app.agents.catalog.models import utcnow
 from app.agents.orders.models import OrderError
 
-from . import fee, squad
+from app.core.config import settings
+
+from . import fee, paystack, squad
 from .base import PaymentError, Provider
 
 PAYOUTS = "checkout_payouts"
@@ -25,6 +27,9 @@ LINK_MOST = 50
 
 
 async def provider() -> Optional[Provider]:
+    """The payment company this environment is set to use. Squad unless PAYMENTS_PROVIDER says paystack."""
+    if (settings.PAYMENTS_PROVIDER or "squad").strip().lower() == "paystack":
+        return await paystack.current()
     return await squad.current()
 
 
@@ -73,9 +78,9 @@ async def save(db, business_id: str, body: Any, shop: str, actor: str) -> None:
             payee = await company.add_payee(shop, code, BANKS[code], number, name)
         except PaymentError as e:
             print(f"[Checkout] payout account for {business_id} not linked: {e}", flush=True)
-            problem = "Squad hasn't linked this account yet. We'll keep trying by ourselves."
+            problem = "This account isn't linked yet. We'll keep trying by ourselves."
             if not company.test:                  # real money is never taken without somewhere of the business's own to send it
-                raise OrderError("Squad couldn't link this account. Check the details and try again.", 502)
+                raise OrderError("We couldn't link this account. Check the details and try again.", 502)
     change = {**account, "at": utcnow(), "by": actor}
     await db[PAYOUTS].update_one({"workspace_id": business_id}, {
         "$set": {**account, "on": True, "payee": payee, "problem": problem, "link_tried_at": utcnow(), "updated_at": utcnow(), "updated_by": actor},
