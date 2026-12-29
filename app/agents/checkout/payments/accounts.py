@@ -88,27 +88,33 @@ async def save(db, business_id: str, body: Any, shop: str, actor: str) -> None:
 
 
 async def retry_links(db, now: Optional[datetime] = None) -> int:
-    """Shops that saved their bank account while Squad couldn't link it: try again by ourselves. Returns how many got linked."""
+    """Link shops' bank accounts by ourselves when they aren't linked with the CURRENT payment company. Two cases:
+    a shop that saved its account while the company couldn't link it (empty payee), and — after an environment is
+    switched between companies — a shop still carrying the old company's code (a payee the current company doesn't
+    own). Each gets a fresh sub-account with the current company, so nobody has to re-save. Returns how many linked."""
     company = await provider()
     if company is None:
         return 0
     from app.agents.checkout.service import _shop
     now, linked = now or utcnow(), 0
     waiting = await db[PAYOUTS].find({
-        "on": True, "payee": {"$in": ["", None]}, "account_number": {"$nin": ["", None]},
+        "on": True, "account_number": {"$nin": ["", None]},
         "$or": [{"link_tried_at": {"$exists": False}}, {"link_tried_at": {"$lte": now - LINK_AGAIN}}]}).limit(LINK_MOST).to_list(LINK_MOST)
     for p in waiting:
-        code, same = p.get("bank_code", ""), {"_id": p["_id"], "payee": {"$in": ["", None]}, "account_number": p.get("account_number"),
-                                             "bank_code": p.get("bank_code")}
+        payee, code = p.get("payee") or "", p.get("bank_code", "")
+        if company.owns_payee(payee):             # already linked with the current company — nothing to do
+            continue
+        # guard: only write if the shop hasn't changed its account or been re-linked elsewhere in the meantime
+        same = {"_id": p["_id"], "payee": p.get("payee"), "account_number": p.get("account_number"), "bank_code": p.get("bank_code")}
         if code not in BANKS:
             continue
         try:
-            payee = await company.add_payee((await _shop(db, p["workspace_id"]))["name"], code, BANKS[code], p["account_number"], p["account_name"])
-        except Exception as e:                    # Squad still refusing: try again later
+            fresh = await company.add_payee((await _shop(db, p["workspace_id"]))["name"], code, BANKS[code], p["account_number"], p["account_name"])
+        except Exception as e:                    # the company still won't link it: try again later
             print(f"[Checkout] payout account for {p['workspace_id']} still not linked: {e}", flush=True)
             await db[PAYOUTS].update_one(same, {"$set": {"link_tried_at": now}})
             continue
-        if payee:                                 # only if the shop hasn't changed its account in the meantime
-            done = await db[PAYOUTS].update_one(same, {"$set": {"payee": payee, "problem": "", "link_tried_at": now, "linked_at": now}})
+        if fresh:
+            done = await db[PAYOUTS].update_one(same, {"$set": {"payee": fresh, "problem": "", "link_tried_at": now, "linked_at": now}})
             linked += done.modified_count
     return linked
