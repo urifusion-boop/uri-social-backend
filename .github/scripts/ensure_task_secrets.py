@@ -59,6 +59,12 @@ REQUIRED = {
     # Onebox delivery (app/agents/delivery): Uri's Chowdeck Relay key. Staging holds the TEST-mode key, so
     # bookings here send no real rider. Empty = delivery stays off. The parameter exists (created 2026-12-21).
     "CHOWDECK_API_KEY": f"{SSM_PREFIX}/CHOWDECK_API_KEY",
+    # Which payment company the checkout uses: "squad" or "paystack" (app/agents/checkout/payments). Staging
+    # runs Paystack to test the money split; the parameter must EXIST before this ships or the task can't start.
+    "PAYMENTS_PROVIDER": f"{SSM_PREFIX}/PAYMENTS_PROVIDER",
+    # Paystack test keys (sk_test_/pk_test_). Empty leaves Paystack unavailable. The parameters must EXIST first.
+    "PAYSTACK_SECRET_KEY": f"{SSM_PREFIX}/PAYSTACK_SECRET_KEY",
+    "PAYSTACK_PUBLIC_KEY": f"{SSM_PREFIX}/PAYSTACK_PUBLIC_KEY",
 }
 
 
