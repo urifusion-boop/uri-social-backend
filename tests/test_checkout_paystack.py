@@ -159,6 +159,19 @@ def test_the_split_sends_uris_cut_to_uri_and_the_ledger_doesnt_bill_it_again(env
     assert owed["balance"] == 0, "Uri's cut was already taken at the bank, so the shop owes nothing more"
 
 
+def test_verify_counts_the_delivery_fee_moved_to_uri_not_only_the_commission(env):
+    # On a Uri-delivered order flow.start sets one transaction_charge = the 2% commission plus the delivery fee,
+    # and records the two parts (online.split and online.delivery) on the attempt. verify must report the whole
+    # amount that already landed in Uri's account; reading only the commission would make the delivery fee look
+    # like the shop's money and leave delivery_taken at 0.
+    env.paystack.txns["REFDLV"] = {"status": "success", "amount": 1_064_000}
+    provider = run(accounts.provider())
+    attempt = {"reference": "REFDLV", "currency": "NGN", "online": {"split": 10_000, "delivery": 528_000}}
+    verdict = run(provider.verify(attempt))
+    assert verdict.state == PAID
+    assert verdict.split == 538_000, "commission (N100) + delivery (N5,280) both already moved to Uri"
+
+
 # ── the fee shape is the provider's, not baked into shared code ────────────────
 
 def test_cost_shape_matches_each_providers_pricing():
