@@ -247,6 +247,16 @@ async def payouts(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_
     return await accounts.view(db, ctx["business_id"], await permissions.can_change_payments(db, ctx["business_id"], ctx["role"]))
 
 
+@settings_router.get("/payouts/resolve")
+async def resolve_payout_account(bank_code: str = "", account_number: str = "", ctx: Ctx = Depends(_ctx),
+                                 db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    await _payments(db, ctx)
+    try:
+        return await accounts.resolve(bank_code, account_number)
+    except OrderError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
+
+
 @settings_router.put("/payouts")
 async def save_payouts(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
     await _payments(db, ctx)

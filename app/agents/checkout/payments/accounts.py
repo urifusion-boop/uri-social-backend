@@ -68,23 +68,50 @@ async def save(db, business_id: str, body: Any, shop: str, actor: str) -> None:
         raise OrderError("Choose your bank.")
     if not re.fullmatch(r"[0-9]{10}", number):
         raise OrderError("Enter the 10-digit account number.")
+    payee, problem = old.get("payee", ""), ""
+    changed = not payee or old.get("bank_code") != code or old.get("account_number") != number
+    if changed:
+        payee = ""
+        # The real name on the account, looked up from the number, so a typo never sticks. When the company
+        # can't look names up (resolve returns ""), the name the person typed stands.
+        try:
+            resolved = await company.resolve(code, number)
+        except PaymentError:
+            raise OrderError(f"We couldn't find that account at {BANKS[code]}. Check the number, and that you picked the right bank.", 404)
+        name = resolved or name
     if len(name) < 3:
         raise OrderError("Enter the name on the account.")
     account = {"bank_code": code, "account_number": number, "account_name": name}
-    payee, problem = old.get("payee", ""), ""
-    if not payee or any(old.get(k) != v for k, v in account.items()):
-        payee = ""
+    if changed:
         try:
             payee = await company.add_payee(shop, code, BANKS[code], number, name)
         except PaymentError as e:
             print(f"[Checkout] payout account for {business_id} not linked: {e}", flush=True)
             problem = "This account isn't linked yet. We'll keep trying by ourselves."
             if not company.test:                  # real money is never taken without somewhere of the business's own to send it
-                raise OrderError("We couldn't link this account. Check the details and try again.", 502)
+                raise OrderError(f"We couldn't link your {BANKS[code]} account just now. We'll keep trying on our side — you can also check the number and save again.", 502)
     change = {**account, "at": utcnow(), "by": actor}
     await db[PAYOUTS].update_one({"workspace_id": business_id}, {
         "$set": {**account, "on": True, "payee": payee, "problem": problem, "link_tried_at": utcnow(), "updated_at": utcnow(), "updated_by": actor},
         "$push": {"history": {"$each": [change], "$slice": -20}}}, upsert=True)
+
+
+async def resolve(bank_code: str, account_number: str) -> dict:
+    """The real name on a bank account, for the screen to fill in as the person types the number. Empty name
+    when the payment company can't look names up, so the person types it themselves."""
+    company = await provider()
+    if company is None:
+        raise OrderError("Online payments aren't available here yet.", 409)
+    code, number = str(bank_code or ""), re.sub(r"\s", "", str(account_number or ""))
+    if code not in BANKS:
+        raise OrderError("Choose your bank.")
+    if not re.fullmatch(r"[0-9]{10}", number):
+        raise OrderError("Enter the 10-digit account number.")
+    try:
+        name = await company.resolve(code, number)
+    except PaymentError:
+        raise OrderError(f"We couldn't find that account at {BANKS[code]}. Check the number, and that you picked the right bank.", 404)
+    return {"account_name": name, "bank_code": code, "account_number": number}
 
 
 async def retry_links(db, now: Optional[datetime] = None) -> int:
