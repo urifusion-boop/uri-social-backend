@@ -65,6 +65,12 @@ class Provider(Protocol):
     async def add_payee(self, shop: str, bank_code: str, bank_name: str, account_number: str, account_name: str) -> str: ...
     async def pretend(self, account_number: str, amount: int, page: bool = False) -> None: ...
 
+    async def resolve(self, bank_code: str, account_number: str) -> str:
+        """The real name on this bank account, looked up from the account number. "" when this company can't
+        look names up, so the person types the name themselves. Raises PaymentError when the company could look
+        up but the number is wrong, so the screen can say the account wasn't found."""
+        return ""
+
     def owns_payee(self, payee: str) -> bool:
         """True when this payee code was created by THIS company. After an environment is switched from one
         company to another, a shop still carries the old company's code; the background re-link uses this to
