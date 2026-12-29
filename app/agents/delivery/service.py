@@ -20,7 +20,7 @@ from app.agents.orders.models import DELIVERY_FAILED, FULFILLED, ON_THE_WAY, OPE
 from . import balance
 from .chowdeck import local_phone
 from .models import (
-    ACTIVE, AWAITING_PICKUP, BOOKING, CANCELLABLE, CANCELLED, FAILED, IN_TRANSIT, JOBS, LOCKS, PREPARING, REJECTED, SETTINGS, SUCCESS, TERMINAL,
+    ACTIVE, AWAITING_PICKUP, BOOKING, CANCELLABLE, CANCELLED, CONFIG, FAILED, IN_TRANSIT, JOBS, LOCKS, PREPARING, REJECTED, SETTINGS, SUCCESS, TERMINAL,
     DeliveryError,
 )
 
@@ -30,10 +30,49 @@ DEFAULT_ITEM_TYPE = "Package"
 
 # ── settings and price ───────────────────────────────────────────────────────
 
-def margin_pct() -> float:
+def _default_margin() -> float:
+    """The fallback margin when an admin hasn't set one: the deploy's DELIVERY_MARGIN_PCT, else the built-in 10%."""
     from app.core.config import settings
     value = getattr(settings, "DELIVERY_MARGIN_PCT", DEFAULT_MARGIN_PCT)
-    return DEFAULT_MARGIN_PCT if value is None else value
+    return DEFAULT_MARGIN_PCT if value is None else float(value)
+
+
+async def margin_pct(db) -> float:
+    """Uri's markup on Chowdeck's price, as a percent. Set by a platform admin and read live (no deploy); until one is
+    set it falls back to the deploy setting, then the built-in default. A find is nothing next to the Chowdeck call it
+    sits beside, so there is no cache to go stale and mis-price money."""
+    doc = await db[CONFIG].find_one({"_id": "global"})
+    if doc and doc.get("margin_pct") is not None:
+        return float(doc["margin_pct"])
+    return _default_margin()
+
+
+async def get_delivery_config(db) -> dict:
+    """What the admin screen shows: the live margin, the fallback it would use, and who last changed it."""
+    doc = await db[CONFIG].find_one({"_id": "global"}) or {}
+    return {
+        "margin_pct": float(doc["margin_pct"]) if doc.get("margin_pct") is not None else _default_margin(),
+        "default_margin_pct": _default_margin(),
+        "is_custom": doc.get("margin_pct") is not None,
+        "updated_at": doc.get("updated_at"),
+        "updated_by": doc.get("updated_by", ""),
+    }
+
+
+async def set_delivery_margin(db, pct, actor: str) -> dict:
+    """An admin sets Uri's delivery margin. Takes effect on the next quote, no deploy."""
+    try:
+        value = float(pct)
+    except (TypeError, ValueError):
+        raise DeliveryError("Enter the margin as a number, like 10 or 12.5.", 400, "bad_margin")
+    if not 0 <= value <= 100:
+        raise DeliveryError("The delivery margin has to be between 0 and 100 percent.", 400, "bad_margin")
+    await db[CONFIG].update_one(
+        {"_id": "global"},
+        {"$set": {"margin_pct": value, "updated_at": utcnow(), "updated_by": actor or ""}},
+        upsert=True,
+    )
+    return await get_delivery_config(db)
 
 
 def customer_price(chowdeck_amount: int, pct: float) -> int:
@@ -89,7 +128,7 @@ async def quote(db, business_id: str, dropoff_address: str, relay) -> dict:
         raise DeliveryError("Add the delivery address first.", 400, "no_address")
     s = await _ready_settings(db, business_id)
     q = await _price(relay, s["pickup_address"], dropoff)
-    return {"price": customer_price(q["amount"], margin_pct()), "currency": "NGN", "chowdeck_amount": q["amount"],
+    return {"price": customer_price(q["amount"], await margin_pct(db)), "currency": "NGN", "chowdeck_amount": q["amount"],
             "fee_id": q["fee_id"], "pickup_address": s["pickup_address"], "dropoff_address": dropoff}
 
 
@@ -150,7 +189,7 @@ async def book(db, business_id: str, order_id: str, actor: str, relay) -> dict:
         raise DeliveryError("A rider is already booked for this order.", 409, "already_booked")
 
     q = await _price(relay, s["pickup_address"], address)
-    price = customer_price(q["amount"], margin_pct())
+    price = customer_price(q["amount"], await margin_pct(db))
     job = {"_id": uuid.uuid4().hex, "business_id": business_id, "order_id": order_id, "provider": "chowdeck",
            "status": BOOKING, "price": price, "chowdeck_amount": q["amount"], "fee_id": q["fee_id"],
            "pickup_address": s["pickup_address"], "dropoff_address": address, "created_by": actor,
