@@ -1484,3 +1484,51 @@ async def end_user_onebox_plan(
     if not sub:
         raise HTTPException(status_code=404, detail="This workspace has no Onebox plan.")
     return {"workspace_id": ws, "status": sub.get("status")}
+
+
+# ── Delivery: Uri's margin on Chowdeck's price (set here, no deploy) ──────────
+
+class DeliveryMarginRequest(BaseModel):
+    margin_pct: float = Field(..., ge=0, le=100)
+
+
+@router.get("/delivery/config")
+async def get_delivery_config(
+    admin_user: dict = Depends(verify_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """The live delivery margin every quote and rider booking uses, plus the fallback it defaults to."""
+    from app.agents.delivery import service as delivery
+    return await delivery.get_delivery_config(db)
+
+
+@router.put("/delivery/config")
+async def set_delivery_config(
+    body: DeliveryMarginRequest,
+    admin_user: dict = Depends(verify_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Change Uri's delivery margin live. Takes effect on the next quote; nothing to redeploy."""
+    from app.agents.delivery import service as delivery
+    admin_email = (admin_user.get("claims") or {}).get("email", "")
+    try:
+        return await delivery.set_delivery_margin(db, body.margin_pct, admin_email)
+    except delivery.DeliveryError as e:
+        raise HTTPException(status_code=e.status, detail=e.detail)
+
+
+@router.get("/money/overview")
+async def money_overview(
+    admin_user: dict = Depends(verify_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Uri's money at a glance: the Chowdeck wallet balance that pays riders, the delivery fees collected
+    versus what the riders cost (the delivery margin), and the 2% commission income — all in kobo. There
+    is no shop-owes-Uri balance any more: the split settles both commission and delivery at payment."""
+    from app.agents.delivery import overview
+    from app.agents.delivery.chowdeck import default_client
+    try:
+        relay = default_client()
+    except Exception:
+        relay = None
+    return await overview.admin_overview(db, relay)

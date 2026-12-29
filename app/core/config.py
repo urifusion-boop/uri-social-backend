@@ -238,6 +238,16 @@ class Settings(BaseSettings):
     DELIVERY_WALLET_ALERT_NGN: int = 20000
     CHOWDECK_WEBHOOK_SECRET: str = ""      # from Chowdeck's dashboard; when set, webhook calls must be signed with it
 
+    # Which company checkout payments go through: "squad" (default, unchanged) or "paystack". Paystack
+    # splits each payment at the bank, sending Uri's cut straight to Uri's own account and the rest to the
+    # shop, so nothing has to be collected together and settled afterwards. Switch one environment at a
+    # time; Squad keeps working until this is changed.
+    PAYMENTS_PROVIDER: str = "squad"
+    # Paystack keys decide the mode by themselves: sk_test_... takes test money, sk_live_... takes real money.
+    # Empty = Paystack stays unavailable (the selector falls back to nothing, so payments are simply off).
+    PAYSTACK_SECRET_KEY: Optional[str] = None
+    PAYSTACK_PUBLIC_KEY: Optional[str] = None
+
     # SSL (optional for local dev)
     SSL_KEY_PATH: str = ""
     SSL_CERT_PATH: str = ""

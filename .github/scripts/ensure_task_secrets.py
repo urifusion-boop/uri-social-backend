@@ -54,6 +54,13 @@ REQUIRED = {
     # Chowdeck riders for Onebox orders (app/agents/delivery). Without it no rider can be priced or
     # booked and every shop sees "Chowdeck switched on by Uri" as missing. Added 2026-12-28.
     "CHOWDECK_API_KEY": f"{SSM_PREFIX}/CHOWDECK_API_KEY",
+    # Which payment company the checkout uses: "squad" or "paystack" (app/agents/checkout/payments). Prod
+    # runs Paystack to split each payment at the bank; the parameter must EXIST before this ships or the
+    # task can't start. Added 2026-12-29.
+    "PAYMENTS_PROVIDER": f"{SSM_PREFIX}/PAYMENTS_PROVIDER",
+    # Paystack keys (sk_live_/pk_live_ on prod). Empty leaves Paystack unavailable. The parameters must EXIST first.
+    "PAYSTACK_SECRET_KEY": f"{SSM_PREFIX}/PAYSTACK_SECRET_KEY",
+    "PAYSTACK_PUBLIC_KEY": f"{SSM_PREFIX}/PAYSTACK_PUBLIC_KEY",
 }
 
 # Plain, non-secret config — a literal value on the task definition's

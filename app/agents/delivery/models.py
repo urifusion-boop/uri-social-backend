@@ -9,6 +9,7 @@ LEDGER = "delivery_ledger"
 JOBS = "delivery_jobs"
 LOCKS = "delivery_locks"          # _id = order_id while that order has a rider booked or being booked
 TOPUPS = "delivery_topups"
+CONFIG = "delivery_config"        # _id = "global": platform-wide delivery knobs (Uri's margin), set by an admin
 
 # Chowdeck Relay statuses, plus our own: booking (between charge and Chowdeck's answer), failed, cancelled.
 BOOKING, PREPARING, AWAITING_PICKUP, IN_TRANSIT, SUCCESS, REJECTED = (

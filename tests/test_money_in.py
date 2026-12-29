@@ -36,8 +36,27 @@ def test_a_card_payment_shows_squads_fee_and_uris_and_what_the_shop_keeps(env):
     row = got["rows"][0]
     assert row["paid"] == 4_500_000 and row["payment_fee"] == 54_000 and row["uri_fee"] == 90_000
     assert row["you_get"] == 4_500_000 - 54_000 - 90_000 and row["how"] == ["Squad, card"] and not row["fee_unknown"]
-    assert got["total"] == {"paid": 4_500_000, "refunded": 0, "payment_fees": 54_000, "uri_fees": 90_000, "you_get": 4_356_000}
+    assert got["total"] == {"paid": 4_500_000, "refunded": 0, "payment_fees": 54_000, "uri_fees": 90_000, "delivery": 0, "you_get": 4_356_000}
     assert got["fees_owed"] == 90_000 and got["currency"] == "NGN"
+
+
+def test_delivery_routed_to_uri_is_not_counted_as_the_shops_money(env):
+    # When the split sends the delivery fee to Uri (Uri books and pays the rider), the shop's "you get"
+    # excludes it, and it shows on its own line.
+    from app.agents.orders.models import PAYMENTS
+    _, oid, url, _ = placed(env)
+    ref = ref_of(env, pay(env, url, "card").json())
+    env.squad.pages[ref].update(transaction_status="Success", merchant_amount=4_500_000 - 54_000)
+    env.post("/checkout/webhooks/squad", json={"TransactionRef": ref})
+    # the split sent Uri the 2% commission (fee_taken) and the delivery fee (delivery_taken)
+    run(env.db[PAYMENTS].update_one({"order_id": oid, "status": "paid"},
+                                    {"$set": {"online.delivery_taken": 150_000}}))
+    got = month(env)
+    row = got["rows"][0]
+    assert row["delivery"] == 150_000
+    assert row["you_get"] == 4_500_000 - 54_000 - 90_000 - 150_000
+    assert got["total"]["delivery"] == 150_000
+    assert got["total"]["you_get"] == 4_500_000 - 54_000 - 90_000 - 150_000
 
 
 def test_squad_not_saying_its_fee_is_shown_as_unknown_not_zero(env):
