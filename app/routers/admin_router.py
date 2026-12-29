@@ -1515,3 +1515,20 @@ async def set_delivery_config(
         return await delivery.set_delivery_margin(db, body.margin_pct, admin_email)
     except delivery.DeliveryError as e:
         raise HTTPException(status_code=e.status, detail=e.detail)
+
+
+@router.get("/money/overview")
+async def money_overview(
+    admin_user: dict = Depends(verify_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Uri's money at a glance: the Chowdeck wallet balance that pays riders, the delivery fees collected
+    versus what the riders cost (the delivery margin), and the 2% commission income — all in kobo. There
+    is no shop-owes-Uri balance any more: the split settles both commission and delivery at payment."""
+    from app.agents.delivery import overview
+    from app.agents.delivery.chowdeck import default_client
+    try:
+        relay = default_client()
+    except Exception:
+        relay = None
+    return await overview.admin_overview(db, relay)

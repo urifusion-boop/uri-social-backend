@@ -78,8 +78,8 @@ async def readiness(db, business_id: str, s: dict) -> list[str]:
         missing.append("Your pickup address")
     if not s.get("pickup_name") or not s.get("pickup_phone"):
         missing.append("A contact name and phone number for the rider")
-    if await balance.get(db, business_id) <= 0:
-        missing.append("Money in your delivery balance")
+    # No shop delivery balance any more: the customer pays delivery at checkout and Uri pays the rider
+    # from its own Chowdeck wallet, so there's nothing for the shop to top up before riders can book.
     if not getattr(settings, "CHOWDECK_API_KEY", ""):
         missing.append("Chowdeck switched on by Uri")
     return missing

@@ -101,14 +101,19 @@ async def start(db, order: dict, method: str, actor: str = ACTOR) -> dict:
     ends = now + timedelta(minutes=MINUTES)
     # With a provider that splits, Uri's cut on this payment is taken off at the bank and lands in Uri's own
     # account; `split` records how much, so the fee ledger nets it off and never bills the shop for it again.
-    split = fee.split_for(order, order["due_amount"]) if getattr(company, "splits", False) and payout.get("payee") else 0
+    splits = getattr(company, "splits", False) and payout.get("payee")
+    split = fee.split_for(order, order["due_amount"]) if splits else 0                     # Uri's 2% commission
+    deliv = fee.delivery_split_for(order, order["due_amount"]) if splits else 0            # the delivery fee (Uri pays the rider)
     pay = await orders.request_payment(db, order["business_id"], order["_id"], None, actor, online={
         "provider": company.name, "test": company.test, "method": method, "state": "open", "expires_at": ends,
-        "next_check_at": now + timedelta(minutes=1), "checked_at": now, **({"split": split} if split else {})})
+        "next_check_at": now + timedelta(minutes=1), "checked_at": now,
+        **({"split": split} if split else {}), **({"delivery": deliv} if deliv else {})})
     customer = order["customer"]
     try:
+        # The provider routes one amount to Uri: commission + delivery. The two are kept apart on our own
+        # record (fee_taken vs delivery_taken) so the commission ledger and the shop's earnings stay right.
         offer = await company.start(Ask(pay["reference"], pay["amount"], pay["currency"], method, customer.get("email") or RECEIPTS,
-                                        customer.get("name", ""), checkout_link(order), payout.get("payee", ""), split, MINUTES))
+                                        customer.get("name", ""), checkout_link(order), payout.get("payee", ""), split + deliv, MINUTES))
     except PaymentError as e:
         print(f"[Checkout] {company.name} could not start {pay['reference']}: {e}", flush=True)
         await db[PAYMENTS].update_one({"_id": pay["_id"]}, {"$set": {"online.state": "unavailable"}, "$unset": {"online.next_check_at": ""}})
@@ -149,9 +154,16 @@ async def check(db, pay: dict) -> str:
                                             currency=verdict.currency)
         scope = f"{mine['business_id']}:{company.name}:{mine['reference']}"
         if verdict.split is not None:
-            # A splitting provider already sent this much of the payment to Uri's own account. Recording it as
-            # fee_taken is what the Uri fee ledger reads, so the shop is never billed again for what is here.
-            await db[PAYMENTS].update_one({"txn_scope": scope}, {"$set": {"online.fee_taken": max(0, verdict.split)}})
+            # A splitting provider already sent this much of the payment to Uri's own account: the 2% commission
+            # plus the delivery fee. We split it back into its two parts from what we asked for, so the Uri fee
+            # ledger reads only the commission (fee_taken) and the shop's earnings exclude delivery (delivery_taken).
+            requested_split = max(0, mine["online"].get("split", 0))
+            requested_deliv = max(0, mine["online"].get("delivery", 0))
+            moved = max(0, verdict.split)
+            commission = min(requested_split, moved)                 # commission first; delivery is the remainder
+            await db[PAYMENTS].update_one({"txn_scope": scope}, {"$set": {
+                "online.fee_taken": commission,
+                "online.delivery_taken": min(requested_deliv, moved - commission)}})
         if verdict.fee is not None:
             # On the line that holds the money, which is the attempt itself unless that was already used
             await db[PAYMENTS].update_one({"txn_scope": scope}, {"$set": {"provider_fee": verdict.fee}})

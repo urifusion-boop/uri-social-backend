@@ -36,6 +36,20 @@ def split_for(order: dict, amount: int) -> int:
     return full * min(amount, total) // total
 
 
+def delivery_split_for(order: dict, amount: int) -> int:
+    """Kobo of a payment of `amount` that is the delivery fee, routed to Uri's own account because Uri
+    books and pays the rider (through its Chowdeck wallet). Only for orders Uri delivers (priced by
+    distance): a shop that delivers itself with its own flat fee keeps that fee, so this is 0 for it.
+    Scales with the amount charged, like the commission split, so partial payments carry their share."""
+    deliv = order.get("delivery") or {}
+    if not deliv.get("by_distance") or deliv.get("method") != "delivery":
+        return 0
+    fee, total = max(0, order.get("delivery_fee") or 0), order["total"]
+    if total <= 0 or amount <= 0 or fee <= 0:
+        return 0
+    return fee * min(amount, total) // total
+
+
 def rule(on: bool, uri: bool, provider_fee: Optional[dict] = None) -> Optional[dict]:
     """The fee rule an order keeps for its whole life, so a later change of setting, rate or provider never moves its
     total. `provider_fee` is the active payment company's fee shape (Provider.FEE)."""

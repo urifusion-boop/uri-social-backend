@@ -423,7 +423,10 @@ async def save_details(db, token: str, raw: Any, key: str = "") -> tuple[dict, s
             except DeliveryError as e:
                 raise CheckoutError(e.detail, 422, "details", {"address": e.detail}) from e
             own, changes[pricing.FIELD] = q["price"], q
+            # Uri books and pays this rider, so the delivery fee routes to Uri in the payment split.
+            delivery["by_distance"] = True
         else:
+            delivery.pop("by_distance", None)
             own = _delivery_fee(order) if not distance else (order.get("delivery_fee") or 0)
         fee = own if delivery["method"] == "delivery" else 0
         changes.update(delivery_fee=own, **_totals(order, order["lines"], fee))
