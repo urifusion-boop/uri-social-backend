@@ -214,7 +214,10 @@ async def catalog_sources(db, business_id: str, text: str, earlier: Optional[lis
         recent = " ".join(m["text"] for m in earlier if m.get("direction") == "inbound")[-400:]
         matched = await search(db, business_id, f"{recent} {text}")
     if not matched:
-        return await price_list(db, business_id, text)
+        # Nothing matches their words by name. The shop may not carry the exact thing (a brand it
+        # doesn't stock) but have others that do the same job — look by meaning and offer those.
+        close = await _same_purpose_sources(db, business_id, text, now)
+        return close or await price_list(db, business_id, text)
     out = []
     for item in matched:
         variant = await _variant_named(db, business_id, item, text)
@@ -239,6 +242,50 @@ async def catalog_sources(db, business_id: str, text: str, earlier: Optional[lis
                     "item_id": item["_id"], "item_name": item["name"],
                     "picture": photos[0] if photos else "", "caption": caption_for(item)})
     return out
+
+
+async def _same_purpose_sources(db, business_id: str, text: str, now: datetime) -> list[dict]:
+    """Same-purpose alternatives for a message whose words match no item by name. Ranked by meaning
+    (embeddings), only ones in stock, with their photos — offered as alternatives, never as the exact
+    thing the customer named. Empty when nothing is close enough, so the caller falls back cleanly."""
+    try:
+        from . import embeddings
+        ranked = await embeddings.rank_by_query(db, business_id, text, limit=6)
+    except Exception as e:                        # a ranking problem must never stop a reply
+        print(f"[catalog] same-purpose lookup failed: {e}", flush=True)
+        return []
+    if not ranked:
+        return []
+    from app.agents.inbox.pictures import caption_for, item_pictures
+    out, named = [], []
+    for _, item in ranked:
+        try:
+            res = await availability.check(db, business_id, item["_id"], now=now)
+        except CatalogError:
+            continue
+        if not res["available"]:
+            continue
+        photos = item_pictures(item)
+        photo_note = (" Photo: the business's photo of this item can be sent with your reply (show_pictures)."
+                      if photos else " Photo: none yet; there is no photo of this item to send.")
+        out.append({"id": f"catalog:{item['_id']}", "label": f"Catalog · {item['name']}",
+                    "text": _facts(item, res, None, []) + photo_note, "approved": True, "price_or_stock": False,
+                    "item_id": item["_id"], "item_name": item["name"],
+                    "picture": photos[0] if photos else "", "caption": caption_for(item)})
+        named.append(item["name"])
+        if len(out) >= 3:
+            break
+    if not out:
+        return []
+    guide = {"id": "catalog:same-purpose",
+             "label": "Catalog · Same-purpose alternatives",
+             "text": ("CLOSE MATCHES: the shop does not have exactly what the customer asked for, but these "
+                      f"serve the same purpose: {', '.join(named)}. Say warmly that you don't have that exact "
+                      "one, then offer these as alternatives (send their photos), say in a few words how each "
+                      "fits what they're after, and ask which they'd like. Never claim it is the same brand or "
+                      "product they named, and never pretend it is identical."),
+             "approved": True, "price_or_stock": False}
+    return [guide] + out
 
 
 _SIZES = {"small": "s", "medium": "m", "large": "l"}
