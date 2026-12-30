@@ -122,11 +122,20 @@ async def listing(db, business_id: str) -> list[dict]:
     return sorted(out, key=lambda i: i["sold_out"])
 
 
+def _bag_line(line: dict) -> dict:
+    """One line of the cart for the shop page: enough to list and change it, never how many are left."""
+    snap = line.get("snapshot") or {}
+    return {"id": line["id"], "item_id": line.get("catalog_item_id", ""), "variant_id": line.get("variant_id"),
+            "name": snap.get("name", ""), "variant": snap.get("variant", ""), "quantity": line["quantity"],
+            "unit_amount": line.get("unit_amount") or 0, "line_total": line.get("line_total") or 0,
+            "currency": line.get("currency") or "NGN"}
+
+
 def _bag_summary(bag: Optional[dict]) -> dict:
     if not bag:
-        return {"count": 0, "items_total": 0, "currency": "NGN", "token": ""}
+        return {"count": 0, "items_total": 0, "currency": "NGN", "token": "", "lines": []}
     return {"count": sum(line["quantity"] for line in bag["lines"]), "items_total": bag["subtotal"] - bag["discount_total"],
-            "currency": bag["currency"], "token": bag["public_token"]}
+            "currency": bag["currency"], "token": bag["public_token"], "lines": [_bag_line(line) for line in bag["lines"]]}
 
 
 async def _stopped(db, business_id: str, channel: str) -> str:
@@ -217,6 +226,31 @@ async def add(db, token: str, body: Any) -> dict:
     else:
         bag = await _into(db, bag, raw, quantity, key)
     return {"bag": _bag_summary(await db[ORDERS].find_one({"_id": bag["_id"]}))}
+
+
+async def change(db, token: str, body: Any) -> dict:
+    """Change quantities in this chat's cart. body: {"lines": [{"id", "quantity"}]}; quantity 0 takes a line out."""
+    body = body if isinstance(body, dict) else {}
+    conv = await _conversation(db, token)
+    business_id, cid = conv["workspace_id"], str(conv["_id"])
+    bag = await _bag(db, business_id, cid)
+    if not bag:
+        return {"bag": _bag_summary(None)}
+    changes = body.get("lines")
+    if not isinstance(changes, list) or not changes:
+        raise ShopError("Nothing to change.", 400, "no_changes")
+    await checkout.change_lines(db, bag["public_token"], changes)
+    return {"bag": _bag_summary(await _bag(db, business_id, cid))}
+
+
+async def clear(db, token: str) -> dict:
+    """Empty this chat's cart in one go."""
+    conv = await _conversation(db, token)
+    business_id, cid = conv["workspace_id"], str(conv["_id"])
+    bag = await _bag(db, business_id, cid)
+    if bag and bag.get("lines"):
+        await checkout.change_lines(db, bag["public_token"], [{"id": line["id"], "quantity": 0} for line in bag["lines"]])
+    return {"bag": _bag_summary(None)}
 
 
 # ── from the order page ──────────────────────────────────────────────────────
