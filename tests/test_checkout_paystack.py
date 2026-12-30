@@ -23,7 +23,7 @@ class Paybank:
     """Paystack's API, as its documentation describes it."""
 
     def __init__(self):
-        self.calls, self.txns = [], {}             # txns: reference -> {status, amount}
+        self.calls, self.txns, self.subaccounts = [], {}, []   # txns: reference -> {status, amount}
         self.linking = self.up = self.resolvable = True
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
@@ -38,7 +38,14 @@ class Paybank:
             return ok({"account_name": "Naya Hair Ltd", "account_number": req.url.params.get("account_number")}) \
                 if self.resolvable else no(400, "Account details are invalid")
         if path == "/subaccount":
-            return ok({"subaccount_code": "ACCT_shop1"}) if self.linking else no(400, "Could not resolve account")
+            if req.method == "GET":                # the reuse check: sub-accounts already made
+                return ok(list(self.subaccounts))
+            if not self.linking:
+                return no(400, "Could not resolve account")
+            code = f"ACCT_shop{len(self.subaccounts) + 1}"
+            self.subaccounts.append({"subaccount_code": code, "account_number": body.get("account_number"),
+                                     "settlement_bank": body.get("settlement_bank")})
+            return ok({"subaccount_code": code})
         if path == "/transaction/initialize":
             self.txns[body["reference"]] = {"status": "abandoned", "amount": body["amount"]}
             return ok({"authorization_url": f"https://checkout.paystack.com/{body['reference']}",
@@ -125,10 +132,24 @@ def test_a_shop_links_a_paystack_subaccount(env):
     got = online(env)
     assert got["on"] and got["linked"] and got["test"]
     assert env.paystack.calls == [("/bank/resolve", {}),
+                                  ("/subaccount", {}),      # the reuse check: nothing to reuse yet
                                   ("/subaccount", {"business_name": "The shop", "settlement_bank": "058",
                                                    "account_number": "0123456789", "percentage_charge": 0})]
     online(env)
-    assert len(env.paystack.calls) == 2, "the same account isn't resolved or linked twice"
+    assert len(env.paystack.calls) == 3, "the same account isn't resolved or linked twice"
+
+
+def test_a_retry_reuses_the_subaccount_already_made_instead_of_making_a_duplicate(env):
+    # A slow or lost response can leave a sub-account created at Paystack even when the save looked like it
+    # failed, so the shop stays unlinked. The next save must reuse that sub-account, not pile up a duplicate.
+    env.paystack.subaccounts.append(
+        {"subaccount_code": "ACCT_already", "account_number": "0123456789", "settlement_bank": "058"})
+    got = online(env)
+    assert got["on"] and got["linked"]
+    payout = run(env.db[accounts.PAYOUTS].find_one({"workspace_id": "b1"}))
+    assert payout["payee"] == "ACCT_already", "the existing sub-account is reused"
+    assert not any(p == "/subaccount" and b for p, b in env.paystack.calls), "no new sub-account was created"
+    assert len(env.paystack.subaccounts) == 1, "no duplicate sub-account"
 
 
 def test_an_account_paystack_wont_link_still_works_in_test_mode(env):
