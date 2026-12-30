@@ -55,7 +55,7 @@ def test_an_error_page_is_not_taken_for_a_video():
     client = _Client([_Response(b"<html>", status_ok=False)] * 3)
     with pytest.raises(vms.VideoMergeError) as e:
         _run(vms.VideoMergeService._fetch(client, "https://cdn/c1.mp4", "clip 2"))
-    assert "clip 2" in str(e.value) and len(client.calls) == 3
+    assert str(e.value) == "clip 2 could not be downloaded" and len(client.calls) == 3
 
 
 def test_an_empty_download_counts_as_failed():

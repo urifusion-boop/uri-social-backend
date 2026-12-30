@@ -59,7 +59,8 @@ class VideoMergeService:
                 print(f"[VideoMerge] {what}: download attempt {attempt}/{_DOWNLOAD_ATTEMPTS} failed: {e!r}", flush=True)
                 if attempt < _DOWNLOAD_ATTEMPTS:
                     await asyncio.sleep(attempt)
-        raise VideoMergeError(f"{what} could not be downloaded ({type(last).__name__})")
+        # The person sees this sentence; the exception's own name ("ConnectError") is in the log lines above.
+        raise VideoMergeError(f"{what} could not be downloaded")
 
     @staticmethod
     async def merge_clips(clip_urls: List[str], overlay_texts: Optional[List[Optional[str]]] = None,
