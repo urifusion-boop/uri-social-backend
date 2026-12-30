@@ -7,6 +7,7 @@ each with a headline and body copy.
 
 For story posts, generates a short punchy caption (max 125 chars).
 """
+from app.agents.social_media_manager.services.caption_validator_service import CaptionValidatorService
 from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
@@ -425,8 +426,8 @@ This is a {content_analysis['type'].upper()} carousel. Build a cohesive narrativ
             for slide in carousel_data["slides"]:
                 slides_with_specs.append({
                     "slide_number": slide.get("slide_number", len(slides_with_specs) + 1),
-                    "headline": slide["headline"],
-                    "body": slide["body"],
+                    "headline": CaptionValidatorService.without_dashes(slide["headline"]),
+                    "body": CaptionValidatorService.without_dashes(slide["body"]),
                     "image_url": None,
                     "image_specs": {"width": 1080, "height": 1080},
                     "image_retry_count": 0,  # Track retries per slide
@@ -438,7 +439,7 @@ This is a {content_analysis['type'].upper()} carousel. Build a cohesive narrativ
                 "request_id": request_id,
                 "user_id": user_id,
                 "platform": platform,
-                "content": carousel_data["caption"],
+                "content": CaptionValidatorService.without_dashes(carousel_data["caption"]),
                 "post_type": "carousel",
                 "slides": slides_with_specs,
                 "hashtags": carousel_data.get("hashtags", []),

@@ -3,6 +3,7 @@ from app.core import ai_models
 
 from app.core.ai_credit import is_out_of_credit
 import asyncio
+import contextvars
 import os
 from typing import Dict, List, Any, Optional
 from datetime import datetime
@@ -2647,6 +2648,106 @@ rich tonal range, no pure black or pure white."""
             'visible through floor-to-ceiling windows, warm afternoon side-light'
         )
     
+    # A logo the same colour as the picture behind it disappears (a pink logo on a pink background). The
+    # picture is what changes: image_engine tells Seedream the logo's colour and has it draw the picture
+    # again when the logo wouldn't show. Nothing (no box, plate, patch or glow) is ever drawn behind the logo.
+    LOGO_MIN_CONTRAST = 1.8
+    LOGO_LOST_SHARE = 0.3           # this much of the logo's main colour melting into the picture is too much
+
+    @staticmethod
+    def _luminance(rgb) -> float:
+        def ch(c):
+            c = c / 255.0
+            return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+        r, g, b = rgb
+        return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b)
+
+    @staticmethod
+    def _contrast(a, b) -> float:
+        la, lb = ImageContentService._luminance(a), ImageContentService._luminance(b)
+        hi, lo = max(la, lb), min(la, lb)
+        return (hi + 0.05) / (lo + 0.05)
+
+    @staticmethod
+    def logo_contrast(base_img: Any, logo_img: Any, x: int, y: int) -> float:
+        """How well the logo (RGBA, already sized) stands out from the picture under it at (x, y): the
+        contrast ratio between the logo's typical colour and the background's (1 = invisible, 21 = black
+        on white). Colourful logos are judged by their most common colour, against the background behind
+        each part of it, so a logo lying half on its own colour counts as badly as the half that is lost."""
+        import numpy as np
+        logo = np.asarray(logo_img.convert("RGBA"), dtype=np.float32)
+        under = np.asarray(base_img.convert("RGB").crop((x, y, x + logo_img.width, y + logo_img.height)),
+                           dtype=np.float32)
+        if under.shape[:2] != logo.shape[:2]:
+            return 21.0
+        solid = logo[..., 3] > 128
+        # A logo on its own coloured card shows on anything.
+        if solid.sum() < 10 or solid.mean() > 0.97:
+            return 21.0
+        logo_rgb = np.median(logo[..., :3][solid], axis=0)
+        main = solid & (np.abs(logo[..., :3] - logo_rgb).max(axis=2) < 40)
+        behind = under[main if main.sum() >= 10 else solid] / 255.0
+
+        def light(c):
+            c = np.where(c <= 0.03928, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+            return c @ np.array([0.2126, 0.7152, 0.0722])
+
+        ours, theirs = float(light(logo_rgb / 255.0)), light(behind)
+        ratios = (np.maximum(ours, theirs) + 0.05) / (np.minimum(ours, theirs) + 0.05)
+        return float(np.quantile(ratios, ImageContentService.LOGO_LOST_SHARE))
+
+    @staticmethod
+    def without_white_card(logo_img: Any) -> Any:
+        """The logo without the white card it was saved on (a JPG, or a PNG with no see-through part), so it
+        never lands on a post as a white box. Only plain white all round the edge is taken off: a logo on a
+        coloured card is the brand's design, and so is white inside a solid badge. Anything else, or a logo
+        that would be left with nothing, comes back unchanged."""
+        try:
+            import cv2
+            import numpy as np
+            from PIL import Image
+            a = np.array(logo_img.convert("RGBA"))
+            if min(a.shape[:2]) < 8 or (a[..., 3] < 250).mean() > 0.01:
+                return logo_img
+            rgb = a[..., :3].astype(np.float32)
+            low = rgb.min(axis=2)
+            edge = np.concatenate([low[0], low[-1], low[:, 0], low[:, -1]])
+            if (edge >= 244).mean() < 0.98:
+                return logo_img
+            ink = (low < 225).astype(np.uint8)
+            if ink.mean() < 0.005:
+                return logo_img
+            # How see-through each pixel is, and its colour with the white taken back out (soft edges).
+            alpha = np.clip((250.0 - low) / 110.0, 0, 1)
+            colour = np.where(alpha[..., None] > 0.02,
+                              (rgb - 255.0 * (1 - alpha[..., None])) / np.maximum(alpha[..., None], 0.02), rgb)
+            # White inside a solid badge stays: the mark's outline, filled in, is mostly ink already.
+            for outline in cv2.findContours(ink, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]:
+                x, y, w, h = cv2.boundingRect(outline)
+                if w * h < 0.25 * ink.size:
+                    continue
+                inside = np.zeros_like(ink)
+                cv2.drawContours(inside, [outline], -1, 1, cv2.FILLED)
+                if ink[inside > 0].mean() > 0.6:
+                    alpha = np.where(inside > 0, 1.0, alpha)
+                    colour = np.where(inside[..., None] > 0, rgb, colour)
+            out = np.dstack([np.clip(colour, 0, 255), alpha * 255]).round().astype(np.uint8)
+            return Image.fromarray(out, "RGBA")
+        except Exception as e:
+            print(f"⚠️ Logo background check failed ({e}); logo used as is")
+            return logo_img
+
+    @staticmethod
+    def open_logo(data: bytes) -> Any:
+        """The logo file as it goes on a picture: see-through, no white card, no empty margin round it.
+        Reads only the alpha channel's bounding box, so colour values hiding under fully transparent pixels
+        don't count as content."""
+        import io
+        from PIL import Image
+        logo = ImageContentService.without_white_card(Image.open(io.BytesIO(data)).convert("RGBA"))
+        box = logo.getchannel("A").getbbox()
+        return logo.crop(box) if box and box != (0, 0, logo.width, logo.height) else logo
+
     @staticmethod
     async def composite_logo_at_position(
         background_url: str, logo_url: str, x: int, y: int, width: int, height: int
@@ -2673,7 +2774,7 @@ rich tonal range, no pure black or pure white."""
             logo_resp.raise_for_status()
 
         base_img = Image.open(io.BytesIO(bg_resp.content)).convert("RGBA")
-        logo_img = Image.open(io.BytesIO(logo_resp.content)).convert("RGBA")
+        logo_img = ImageContentService.open_logo(logo_resp.content)
         logo_img = logo_img.resize((max(1, int(width)), max(1, int(height))), Image.LANCZOS)
 
         base_img.paste(logo_img, (int(x), int(y)), logo_img)
@@ -2816,8 +2917,6 @@ rich tonal range, no pure black or pure white."""
             # Download logo
             resp = _req.get(logo_url, timeout=10)
             resp.raise_for_status()
-            logo_img = Image.open(io.BytesIO(resp.content)).convert("RGBA")
-
             # Crop out any transparent padding baked into the logo file itself
             # before sizing it — a logo exported with extra breathing room
             # around the actual mark (common from Canva/Figma-style exports)
@@ -2827,9 +2926,8 @@ rich tonal range, no pure black or pure white."""
             # channel's bounding box (not all RGBA bands) avoids being thrown
             # off by non-zero RGB values hiding under fully transparent
             # pixels, which a plain getbbox() on the whole image would catch.
-            content_bbox = logo_img.split()[-1].getbbox()
-            if content_bbox and content_bbox != (0, 0, logo_img.width, logo_img.height):
-                logo_img = logo_img.crop(content_bbox)
+            # A white card the logo was saved on goes too (see without_white_card).
+            logo_img = ImageContentService.open_logo(resp.content)
 
             # Resize logo based on user preference or keep default at 8%
             # User can set logo_size: "small" (8%), "medium" (12%), "large" (16%)
@@ -3510,6 +3608,8 @@ Answer with exactly one word: "yes" or "no"."""
                     _gpt2_resp = await asyncio.wait_for(
                         loop.run_in_executor(
                             None,
+                            # copy_context: the admin Image test (app/core/image_twin.py) follows this call
+                            contextvars.copy_context().run,
                             lambda: ImageContentService._gpt2_call(
                                 _oai_client.images.edit, _gpt2_size, _gpt2_bucket,
                                 model=ai_models.IMAGE_EDIT,
@@ -3537,6 +3637,8 @@ Answer with exactly one word: "yes" or "no"."""
                     _gpt2_resp = await asyncio.wait_for(
                         loop.run_in_executor(
                             None,
+                            # copy_context: the admin Image test (app/core/image_twin.py) follows this call
+                            contextvars.copy_context().run,
                             lambda: ImageContentService._gpt2_call(
                                 _oai_client.images.generate, _gpt2_size, _gpt2_bucket,
                                 model=ai_models.IMAGE_GENERATE,

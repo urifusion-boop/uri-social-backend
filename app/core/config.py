@@ -108,6 +108,15 @@ class Settings(BaseSettings):
 
     # Google Gemini (Nano Banana 2 image generation)
     GOOGLE_GEMINI_API_KEY: Optional[str] = None
+    # Seedream 5.5 through OpenRouter (app/core/seedream.py). Empty: the key is read from SSM instead
+    # (OPENROUTER_API_KEY_PARAM), and with neither Seedream is never called.
+    OPENROUTER_API_KEY: str = ""
+    # SSM parameter holding the OpenRouter key, read with the task role. Empty: on staging
+    # (APP_ENV=development) /uri/social-backend/dev/OPENROUTER_API_KEY, elsewhere none.
+    OPENROUTER_API_KEY_PARAM: str = ""
+    # Admin "Image test" page (app/image_lab): most runs a day across all admins. Each GPT picture costs
+    # about 4-6 cents of OpenAI credit, each Seedream picture about 2-4 cents of OpenRouter credit.
+    IMAGE_LAB_DAILY_LIMIT: int = 40
 
     # Apify — Market Intelligence (social listening) collection actors
     APIFY_API_TOKEN: Optional[str] = None

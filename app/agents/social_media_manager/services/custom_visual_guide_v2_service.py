@@ -293,6 +293,33 @@ Return only the JSON. No preamble, no explanation."""
     ]
 
     @staticmethod
+    def colour_rule(brand_name: str, brand_colors: list, color_system: Dict[str, Any], accent_strategy: str,
+                    palette_role_note: str) -> str:
+        """The colour line of a style-guide picture: the reference's colour STRATEGY, the brand's own colours.
+        Staging, 18 Dec 2026: a blue-and-yellow reference gave a pink brand's carousel a yellow slide, because
+        the brand colours were only suggested and the reference's own colours were never ruled out."""
+        if not brand_colors:
+            return "match reference palette"
+        color_list = ", ".join(brand_colors[:3])
+        reference_colour = str((color_system or {}).get("dominant_color") or "").strip()
+        not_theirs = (f" The reference's own colour ({reference_colour}) and any other colour it uses must not "
+                      f"appear." if reference_colour.startswith("#") else " None of the reference's own colours may appear.")
+        return (
+            f"Use {brand_name}'s actual brand colors ({color_list}), "
+            f"following the reference's color strategy ({accent_strategy or 'its accent placement'})"
+            f"{', where ' + palette_role_note if palette_role_note else ''}. "
+            f"Every colour you add (background, panels, shapes, text, highlights and clothing accents) comes from "
+            f"{color_list}, with white, black or soft grey as neutrals.{not_theirs} Where this style description "
+            f"names a colour, it is the reference's: use {brand_name}'s colours there instead."
+        )
+
+    @staticmethod
+    def variation_for(carousel_id: Optional[str]) -> str:
+        """A composition variation. Every slide of one carousel gets the same one; separate posts get a random one."""
+        return (random.Random(carousel_id) if carousel_id else random).choice(
+            CustomVisualGuideV2Service.VARIATION_DIRECTIVES)
+
+    @staticmethod
     async def _compute_image_hash(image_url: str) -> str:
         """Compute hash of image for duplicate detection"""
         import httpx
@@ -557,9 +584,16 @@ Return only the JSON. No preamble, no explanation."""
         override_reference_image: Optional[str] = None,
         product_upload: Optional[str] = None,
         post_text: str = "",
+        carousel_id: Optional[str] = None,
+        slide_index: Optional[int] = None,
+        total_slides: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Generate image using Custom Visual Guide V2 + meta-prompt.
+
+        carousel_id / slide_index / total_slides: set for a carousel slide. All slides of one carousel then
+        get the same composition choice and are told they are one set (same person, colours, layout), instead
+        of each slide being pushed to look different like separate posts are.
 
         Flow:
         1. Load guide (style_profile + reference_image_url)
@@ -759,16 +793,8 @@ Return only the JSON. No preamble, no explanation."""
             # renders came out ignoring the brand's actual palette.
             brand_name = brand_context.get("brand_name") or "the brand"
             brand_colors = brand_context.get("brand_colors") or []
-            if brand_colors:
-                color_list = ", ".join(brand_colors[:3])
-                color_instruction = (
-                    f"Use {brand_name}'s actual brand colors ({color_list}) — apply them "
-                    f"following the reference's color strategy ({accent_strategy or 'its accent placement'})"
-                    f"{', where ' + palette_role_note if palette_role_note else ''}, "
-                    f"but the colors themselves must be {brand_name}'s, not the reference's original colors."
-                )
-            else:
-                color_instruction = "match reference palette"
+            color_instruction = CustomVisualGuideV2Service.colour_rule(
+                brand_name, brand_colors, color_system, accent_strategy, palette_role_note)
 
             # Composition variation — without this, GPT-Image-2's edit call
             # reproduces the reference's exact framing/pose every time (it's
@@ -849,7 +875,9 @@ Return only the JSON. No preamble, no explanation."""
                         f"{medium_enforcement}"
                     )
             else:
-                variation_directive = random.choice(CustomVisualGuideV2Service.VARIATION_DIRECTIVES)
+                # One carousel = one set: every slide gets the same choice (picked from the carousel's id),
+                # so the slides don't each get pushed toward a different framing and layout.
+                variation_directive = CustomVisualGuideV2Service.variation_for(carousel_id)
 
                 # Identity instruction — the reference photo often shows one specific
                 # person or product. Without calling that out explicitly, the same
@@ -862,6 +890,9 @@ Return only the JSON. No preamble, no explanation."""
                     identity_instruction = "The reference features a specific product — depict a DIFFERENT specific product of the same general category. Never reproduce the same packaging, label, or exact product shape."
                 else:
                     identity_instruction = ""
+                if identity_instruction and carousel_id:
+                    identity_instruction += (" Different from the reference only: within this carousel, every slide "
+                                             "shows the same new person or product.")
 
                 match_instruction = (
                     f"Match the reference image's medium, mood, and overall composition family closely — "
@@ -906,6 +937,12 @@ Return only the JSON. No preamble, no explanation."""
             style_lines.append(match_instruction)
             if identity_instruction:
                 style_lines.append(identity_instruction)
+            if carousel_id and slide_index is not None:
+                style_lines.append(
+                    f"This is slide {slide_index + 1}"
+                    f"{f' of {total_slides}' if total_slides else ''} of ONE carousel. Every slide is part of the "
+                    f"same set: the same person or product, the same background colour and treatment, the same "
+                    f"fonts and the same layout. Only the words and what they describe change from slide to slide.")
             style_lines.append("Include MINIMAL text - just a short headline and small CTA.")
             style_lines.append("Do NOT copy logos or brand names from the reference.")
 
