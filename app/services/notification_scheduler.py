@@ -351,6 +351,18 @@ def _job_catalog_expire():
     _run_async("catalog_expire", _run)
 
 
+def _job_inbox_after_hours():
+    """Answer messages that arrived while the business was closed, now that it has opened."""
+    async def _run():
+        from app.agents.inbox import after_hours
+        from app.core.primary_db import primary
+        from app.database import get_db
+        answered = await after_hours.sweep(primary(get_db()))
+        if answered:
+            print(f"🌅 Inbox: answered {answered} message(s) held until opening time")
+    _run_async("inbox_after_hours", _run)
+
+
 def _job_catalog_alerts():
     """Tell owners about low stock, empty stock and thin capacity (once a day per alert)."""
     async def _run():
@@ -686,6 +698,15 @@ def start_notification_scheduler():
         _job_catalog_alerts,
         CronTrigger(minute=40),
         id="catalog_alerts",
+        **_JOB_DEFAULTS,
+    )
+
+    # Answer messages held until opening time — every 5 minutes, so a chat that waited overnight is
+    # picked up within minutes of the business opening, not left for a person.
+    _scheduler.add_job(
+        _job_inbox_after_hours,
+        CronTrigger(minute="*/5"),
+        id="inbox_after_hours",
         **_JOB_DEFAULTS,
     )
 

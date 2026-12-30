@@ -1217,6 +1217,11 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
 
 # ── The auto-reply decision ──────────────────────────────────────────────────
 
+# The one hold reason that clears itself with time: a message that arrived while the business was closed
+# is answered when it next opens (see after_hours.sweep), not left for a person.
+OUTSIDE_HOURS = "Outside business hours"
+
+
 def gate(settings: dict, conv: dict, auto_sent: int, human_replied: bool,
          at: Optional[datetime] = None) -> str:
     """Why the agent may not send anything at all in this conversation right now,
@@ -1234,7 +1239,7 @@ def gate(settings: dict, conv: dict, auto_sent: int, human_replied: bool,
     if auto_sent >= MAX_AUTO_REPLIES_PER_HOUR:
         return "Paused: this looks like another bot replying"
     if not within_business_hours(settings["business_hours"], at):
-        return "Outside business hours"
+        return OUTSIDE_HOURS
     try:
         check_eligibility(conv, at)
     except SendRefused as e:
@@ -2105,10 +2110,17 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
     account = await account_for(db, conv)
 
     if not send:
-        await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {
+        # A message that only has to wait for opening time is answered then, not handed to a person.
+        off_hours = reason == OUTSIDE_HOURS and settings["auto_reply_enabled"]
+        update: dict = {"$set": {
             "needs_human": True,
             "handoff_reason": reason if settings["auto_reply_enabled"] else "",
-        }})
+        }}
+        if off_hours:
+            update["$set"]["awaiting_open"] = True
+        else:
+            update["$unset"] = {"awaiting_open": ""}
+        await db[CONVERSATIONS].update_one({"_id": conv["_id"]}, update)
         held = False
         if not settings["auto_reply_enabled"]:
             return {"status": "drafted", "reason": reason}
