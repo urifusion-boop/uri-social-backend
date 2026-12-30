@@ -1011,6 +1011,8 @@ _POINTS_BACK = re.compile(
     r"|\b(see|check|look at) (it |them |the [\w ]{1,30})?(above|earlier)\b"
     r"|\b(i|we)('ve| have)? (already )?(sent|shared) [^.!?\n]{0,50}\b(earlier|above|before|already)\b", re.I)
 _SENTENCE = re.compile(r"[^.!?\n]+[.!?]*")
+# A link is one token, never sentences to split: www.urisocial.com/shop/?s=… must stay whole.
+_LINK = re.compile(r"https?://\S+|www\.\S+")
 # Filler a person texting wouldn't write. Only whole sentences, and only when something real is left.
 _FILLER = re.compile(
     r"^\s*(certainly|absolutely|of course|great question|good question|sure thing|no problem|happy to help)[!.,]?\s*$"
@@ -1038,6 +1040,15 @@ def human_text(reply: str) -> str:
     """The reply without dashes as punctuation or stock filler, so it reads like a person typed it."""
     if not reply:
         return reply
+    # Hide links behind placeholders first: the sentence split below breaks on "." and "?",
+    # which would turn www.urisocial.com/shop/?s=… into "www. urisocial. com/shop/? s=…".
+    links: list[str] = []
+
+    def _stash(m: "re.Match") -> str:
+        links.append(m.group(0))
+        return f"\x00L{len(links) - 1}\x00"
+
+    reply = _LINK.sub(_stash, reply)
     out = re.sub(r"(?<=\d)\s*[–—]\s*(?=[\d₦$£€N])", " to ", reply)   # N5,000–N7,000 → N5,000 to N7,000
     out = re.sub(r"(?<=\w)–(?=\w)", " to ", out)                          # Mon–Fri → Mon to Fri
     out = re.sub(r"\s*[—–]\s*", ", ", out)                              # "chat—please" / "chat — please"
@@ -1052,7 +1063,10 @@ def human_text(reply: str) -> str:
         cleaned = _drop_sentences(line, lambda k: bool(_FILLER.match(k))) if line.strip() else line
         lines.append(cleaned if cleaned or not line.strip() else "")
     tidy = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
-    return tidy or out.strip()
+    result = tidy or out.strip()
+    for i, link in enumerate(links):
+        result = result.replace(f"\x00L{i}\x00", link)
+    return result
 
 
 def _pictures_named(sources: list[dict], *texts: str) -> list[dict]:
@@ -1410,19 +1424,34 @@ async def _history(db, workspace_id: str, conversation_id: str) -> list[dict]:
 
 
 async def _shop_source(db, workspace_id: str, conv: dict) -> list[dict]:
-    """This chat's own link to the shop page, for when the customer wants to look through everything."""
+    """This chat's own link to the shop page, plus a few items to show, for when the customer wants to buy or browse."""
     from app.agents.checkout import shop
+    from app.agents.catalog import ai_tools
     from app.core.primary_db import primary
-    if not await shop.has_items(db, workspace_id) or not (url := await shop.link_for(primary(db), conv)):
+    pdb = primary(db)
+    if not await shop.has_items(db, workspace_id) or not (url := await shop.link_for(pdb, conv)):
         return []
+    try:
+        items = [i for i in await shop.listing(pdb, workspace_id) if not i.get("sold_out")][:6]
+    except Exception:
+        items = []
+    few = "; ".join(
+        f"{i['name']} ({'from ' if i.get('from_price') else ''}{ai_tools.money((i.get('price') or 0) / 100, i.get('currency') or 'NGN')})"
+        for i in items if i.get("name")
+    )
+    have = f" A few of what they sell: {few}." if few else ""
     return [{"id": "business:shop", "label": "Business details · Shop page",
-             "text": (f"Everything the business sells, with photos, descriptions and prices, is on this page: {url} "
-                      "Share this link, exactly as written, when the customer wants to see what's available, browse, see "
-                      "more options or pictures, or asks for a catalogue or price list. They can view the photos as a grid "
-                      "and tick the ones they want there, and they go into this order. To open the page already filtered to "
-                      "what they asked for, add '&q=' and the words for it to the end of the link, for example "
-                      f"{url}&q=silver%20wristwatch (spaces as %20). Use the filtered link when they asked for a particular "
-                      "kind, colour or design and there are several to look through; otherwise share the plain link."),
+             "text": (f"Everything the business sells, with photos, descriptions and prices, is on this page: {url}"
+                      f"{have} When the customer wants to buy or browse and hasn't settled on one item, do NOT just send the "
+                      "link on its own: first name two or three of these items with their prices so they have something to "
+                      "look at (their photos go out with your reply when you name them), then invite them to see the rest. "
+                      "End the message with the shop link LAST, on its own with nothing written after it, so it becomes a "
+                      "tappable 'See all items' button. Share the link exactly as written whenever they want to see what's "
+                      "available, browse, see more options or pictures, or ask for a catalogue or price list; the items they "
+                      "tick on that page go into this order. To open it already filtered to what they asked for, add '&q=' "
+                      f"and the words to the end of the link, for example {url}&q=silver%20wristwatch (spaces as %20); use the "
+                      "filtered link when they asked for a particular kind, colour or design and there are several to look "
+                      "through, and still put it last."),
              "approved": True, "price_or_stock": False}]
 
 
