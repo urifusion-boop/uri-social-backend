@@ -87,6 +87,19 @@ def test_later_messages_stay_held_until_the_owner_answers(w):
     assert w.sent == [] and conv["label_suggestion"]["label"] == labels.PERSONAL
 
 
+def test_a_pending_suggestion_still_answers_a_clear_customer_question(w):
+    # A Personal suggestion is waiting for the owner, but the same person asks a real product question.
+    # Jane answers the safe part (going silent on a real customer reads as being ignored) and the
+    # suggestion keeps waiting for the owner.
+    _says(w, "personal")
+    _, conv = w.message(GLORIA, "Are you coming to mum's for lunch on Sunday?")
+    assert conv["label_suggestion"]["label"] == labels.PERSONAL and w.sent == []
+    _says(w, "customer", intent="purchase")
+    out, conv = w.message(GLORIA, "how much is the starter plan?")
+    assert out["status"] == "auto_sent" and len(w.sent) == 1
+    assert conv["label_suggestion"]["label"] == labels.PERSONAL and not conv.get("tags")
+
+
 def test_yes_labels_the_chat_and_jane_stays_out(w):
     _says(w, "personal")
     _, conv = w.message(GLORIA, "Are you coming to mum's for lunch on Sunday?")
