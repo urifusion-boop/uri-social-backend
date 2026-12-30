@@ -268,6 +268,13 @@ async def save_payouts(body: dict = Body(...), ctx: Ctx = Depends(_ctx), db: Asy
     return await accounts.view(db, ctx["business_id"], True)
 
 
+@settings_router.delete("/payouts")
+async def unlink_payouts(ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    await _payments(db, ctx)
+    await accounts.unlink(db, ctx["business_id"], ctx["user_id"])
+    return await accounts.view(db, ctx["business_id"], True)
+
+
 @settings_router.get("/fees")
 async def uri_fees(before: str = "", ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
     """What the business owes Uri, newest line first. before: the `next` of the page above."""
