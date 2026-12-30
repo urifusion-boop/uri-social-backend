@@ -72,3 +72,38 @@ def test_an_ai_error_degrades_to_empty(captured):
 def test_a_refusal_degrades_to_empty(captured):
     captured["ret"] = _completion(["x"], [], refusal="no")
     assert run(suggest.suggest_attributes("Tote")) == {"tags": [], "attributes": {}}
+
+
+# ── Jane suggests a label per photo, so she can send the exact colour/design asked for ───────────
+
+def _labels(labels, refusal=None):
+    msg = SimpleNamespace(parsed=suggest._Labels(labels=labels), refusal=refusal)
+    return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+
+
+G = "https://img.example/watch-gold.jpg"
+S = "https://img.example/watch-silver.jpg"
+
+
+def test_photo_labels_align_to_the_photos_and_are_cleaned(captured):
+    captured["ret"] = _labels(["Gold", "silver", "ignored extra"])
+    out = run(suggest.suggest_image_labels("Female wristwatch", "Watches", [G, S]))
+    assert out["labels"] == {"0": "gold", "1": "silver"}          # lowercased, aligned, extras past the photos dropped
+    # every photo is sent to the vision model, in order
+    imgs = [p for p in captured["messages"][1]["content"] if p.get("type") == "image_url"]
+    assert [p["image_url"]["url"] for p in imgs] == [G, S]
+
+
+def test_a_non_distinct_photo_label_is_dropped(captured):
+    captured["ret"] = _labels(["main", "red"])
+    assert run(suggest.suggest_image_labels("Tee", "Shirts", [G, S]))["labels"] == {"1": "red"}
+
+
+def test_fewer_than_two_photos_needs_no_labels(captured):
+    assert run(suggest.suggest_image_labels("Watch", "Watches", [G])) == {"labels": {}}
+    assert "messages" not in captured      # the model was never called for a single photo
+
+
+def test_label_suggestion_degrades_to_empty_on_error(captured):
+    captured["ret"] = {"error": "quota"}
+    assert run(suggest.suggest_image_labels("Watch", "Watches", [G, S])) == {"labels": {}}

@@ -22,6 +22,10 @@ class _Suggestion(BaseModel):
     attributes: list[_Attr]
 
 
+class _Labels(BaseModel):
+    labels: list[str]
+
+
 _SYSTEM = (
     "You help a Nigerian small business tag a product so its chat assistant can match it to what "
     "customers ask for. From the product's name, category, description and photo, return two things.\n"
@@ -55,6 +59,60 @@ def _clean_attrs(raw: list) -> dict[str, str]:
         if len(out) >= 12:
             break
     return out
+
+
+_LABEL_SYSTEM = (
+    "You label a product's photos so a chat assistant can send the exact one a customer asks for "
+    "('do you have it in silver?', 'show me the back'). You get the product's name and category and "
+    "its photos in order. Return one short label per photo, in the same order, saying what sets THAT "
+    "photo apart from the others for a shopper: usually the colour or design it shows ('gold', "
+    "'silver', 'red'), otherwise the view ('back view', 'close-up', 'on the wrist'). Use the plain "
+    "word a customer would say, lowercase, 1 to 3 words. When photos differ mainly by colour, give "
+    "each its colour. If a photo shows nothing distinct, label it 'main'. Never invent a colour you "
+    "cannot see. Return exactly one label for each photo given."
+)
+
+
+def _clean_labels(raw: list[str], count: int) -> dict:
+    """{"0": "gold", "1": "silver"} aligned to the photos, labels the model was unsure of dropped."""
+    out: dict = {}
+    for i, label in enumerate(raw or []):
+        if i >= count:
+            break
+        label = (label or "").strip().lower()[:60]
+        if label and label not in ("main", "none", "n/a", "unknown", ""):
+            out[str(i)] = label
+    return out
+
+
+async def suggest_image_labels(name: str, category: str, image_urls: list[str]) -> dict:
+    """{"labels": {"0": "gold", "1": "silver"}} for a product's photos, so Jane can send the colour or
+    design a customer asks for. Best-effort: empty when there's nothing to go on or the model is
+    unavailable, so the upload form simply shows no suggestions."""
+    urls = [u for u in (image_urls or []) if str(u).startswith(("http://", "https://"))][:10]
+    if not (name or "").strip() or len(urls) < 2:        # one photo needs no distinguishing label
+        return {"labels": {}}
+    facts = f"Name: {(name or '').strip()}\nCategory: {(category or '').strip() or '(none)'}\nPhotos: {len(urls)}, in order."
+    content: list[dict] = [{"type": "text", "text": facts + "\n\nLabel each photo."}]
+    for u in urls:
+        content.append({"type": "image_url", "image_url": {"url": u, "detail": "low"}})
+    try:
+        req = AIService.build_ai_model(
+            model=ai_models.SMALL,
+            messages=[{"role": "system", "content": _LABEL_SYSTEM}, {"role": "user", "content": content}],
+            temperature=0.2,
+        )
+        completion = await AIService.structured_chat_completion(req, response_model=_Labels)
+        if isinstance(completion, dict) and "error" in completion:
+            return {"labels": {}}
+        choice = completion.choices[0]
+        if getattr(choice.message, "refusal", None) or not choice.message.parsed:
+            return {"labels": {}}
+        parsed = choice.message.parsed
+    except Exception as e:
+        print(f"[catalog] image-label suggestion failed: {e}", flush=True)
+        return {"labels": {}}
+    return {"labels": _clean_labels(parsed.labels, len(urls))}
 
 
 async def suggest_attributes(name: str, description: str = "", category: str = "",
