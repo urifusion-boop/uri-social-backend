@@ -61,6 +61,47 @@ def item_pictures(item: dict) -> list[str]:
     return out
 
 
+def _image_label(item: dict, index: int) -> str:
+    """The vendor's optional note on what a given photo shows ("silver", "back view"). Labels are
+    aligned to images by position; a product may label some, all or none of its photos."""
+    labels = item.get("image_labels")
+    if isinstance(labels, dict):                       # {"0": "gold", "1": "silver"}
+        return str(labels.get(str(index)) or labels.get(index) or "").strip()[:60]
+    if isinstance(labels, (list, tuple)) and index < len(labels):
+        return str(labels[index] or "").strip()[:60]
+    return ""
+
+
+def item_photo_entries(item: dict) -> list[dict]:
+    """Every photo of the item, main first, each with the vendor's optional label. This is what lets
+    Jane show all the designs and pick the colour or variation a customer actually asked for, instead
+    of only ever sending the main shot."""
+    entries = []
+    for i, url in enumerate(item_pictures(item)):
+        entries.append({"url": url, "label": _image_label(item, i)})
+    return entries
+
+
+def photo_source_note(item_id: str, entries: list[dict]) -> str:
+    """How a catalog source tells Jane which photos it can send. One photo reads as before; several
+    are listed with their ids and labels so Jane can send the colour/design asked for, or a few to
+    compare. The first photo keeps the plain `catalog:<id>` id; the rest are `catalog:<id>#1`, `#2`…"""
+    if not entries:
+        return " Photo: none yet; there is no photo of this item to send."
+    if len(entries) == 1:
+        return " Photo: the business's photo of this item can be sent with your reply (show_pictures)."
+    bits = []
+    for i, e in enumerate(entries):
+        pid = f"catalog:{item_id}" if i == 0 else f"catalog:{item_id}#{i}"
+        what = e.get("label") or ("main" if i == 0 else f"view {i + 1}")
+        bits.append(f"{pid} ({what})")
+    return (f" Photos: {len(entries)} available of this item — send any by putting its id in show_pictures: "
+            + "; ".join(bits)
+            + ". When the customer asks to see the designs, colours or variations, or asks for a specific one "
+              "(like a colour), send the photo(s) whose label matches what they asked for; if they want to "
+              "compare or just say 'show me the options', send several. At most 3 photos in one reply.")
+
+
 def caption_for(item: dict) -> str:
     """"Ginger Bone Straight · ₦75,000": what the business would write under the photo."""
     from app.agents.catalog.ai_tools import money
