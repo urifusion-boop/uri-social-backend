@@ -25,6 +25,7 @@ class Paybank:
     def __init__(self):
         self.calls, self.txns, self.subaccounts = [], {}, []   # txns: reference -> {status, amount}
         self.linking = self.up = self.resolvable = True
+        self.dead_channels = set()             # channels the account can't process (e.g. card not switched on)
 
     def __call__(self, req: httpx.Request) -> httpx.Response:
         body, path = json.loads(req.content or b"{}"), req.url.path
@@ -47,6 +48,9 @@ class Paybank:
                                      "settlement_bank": body.get("settlement_bank")})
             return ok({"subaccount_code": code})
         if path == "/transaction/initialize":
+            asked = body.get("channels")
+            if asked and self.dead_channels and all(c in self.dead_channels for c in asked):
+                return no(400, "No active channel to process transaction. Please contact merchant")
             self.txns[body["reference"]] = {"status": "abandoned", "amount": body["amount"]}
             return ok({"authorization_url": f"https://checkout.paystack.com/{body['reference']}",
                        "access_code": "ac_x", "reference": body["reference"]})
@@ -264,3 +268,39 @@ def test_shared_code_names_no_concrete_provider():
         text = (root / name).read_text()
         for bad in ("import squad", "import paystack", "squad.", "paystack.", "from .squad", "from .paystack"):
             assert bad not in text, f"{name} reaches for a concrete provider: {bad!r}"
+
+
+# ── a way to pay the account can't process doesn't dead-end the customer ──────
+
+def test_card_off_falls_back_to_a_working_page(env):
+    """When the account can't process the channel the customer picked (card not switched on yet),
+    Paystack answers 'No active channel'. We don't error out: we re-open the page letting Paystack
+    offer every channel that IS live, so the customer still gets a working page."""
+    env.paystack.dead_channels = {"card"}
+    prov = run(accounts.provider())
+    ask = base.Ask(reference="REF-card", amount=45_000, currency="NGN", method="card", email="c@x.com")
+    offer = run(prov.start(ask))
+    assert offer.url.startswith("https://")                      # a working page, not an error
+    inits = [b for p, b in env.paystack.calls if p == "/transaction/initialize"]
+    assert len(inits) == 2                                       # card-only refused, then retried
+    assert inits[0].get("channels") == ["card"]
+    assert "channels" not in inits[1]                            # the retry lets Paystack show every live channel
+
+
+def test_a_live_channel_opens_on_the_first_try(env):
+    """No needless retry when the chosen channel works: one call, and it keeps the channel limit."""
+    prov = run(accounts.provider())
+    ask = base.Ask(reference="REF-ok", amount=45_000, currency="NGN", method="card", email="c@x.com")
+    offer = run(prov.start(ask))
+    assert offer.url.startswith("https://")
+    inits = [b for p, b in env.paystack.calls if p == "/transaction/initialize"]
+    assert len(inits) == 1 and inits[0].get("channels") == ["card"]
+
+
+def test_a_real_failure_still_raises(env):
+    """The fallback is only for 'no active channel' — a genuine error is not swallowed."""
+    env.paystack.up = False                                      # the API is down
+    prov = run(accounts.provider())
+    ask = base.Ask(reference="REF-down", amount=45_000, currency="NGN", method="card", email="c@x.com")
+    with pytest.raises(base.PaymentError):
+        run(prov.start(ask))
