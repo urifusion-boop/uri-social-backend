@@ -1424,19 +1424,34 @@ async def _history(db, workspace_id: str, conversation_id: str) -> list[dict]:
 
 
 async def _shop_source(db, workspace_id: str, conv: dict) -> list[dict]:
-    """This chat's own link to the shop page, for when the customer wants to look through everything."""
+    """This chat's own link to the shop page, plus a few items to show, for when the customer wants to buy or browse."""
     from app.agents.checkout import shop
+    from app.agents.catalog import ai_tools
     from app.core.primary_db import primary
-    if not await shop.has_items(db, workspace_id) or not (url := await shop.link_for(primary(db), conv)):
+    pdb = primary(db)
+    if not await shop.has_items(db, workspace_id) or not (url := await shop.link_for(pdb, conv)):
         return []
+    try:
+        items = [i for i in await shop.listing(pdb, workspace_id) if not i.get("sold_out")][:6]
+    except Exception:
+        items = []
+    few = "; ".join(
+        f"{i['name']} ({'from ' if i.get('from_price') else ''}{ai_tools.money((i.get('price') or 0) / 100, i.get('currency') or 'NGN')})"
+        for i in items if i.get("name")
+    )
+    have = f" A few of what they sell: {few}." if few else ""
     return [{"id": "business:shop", "label": "Business details · Shop page",
-             "text": (f"Everything the business sells, with photos, descriptions and prices, is on this page: {url} "
-                      "Share this link, exactly as written, when the customer wants to see what's available, browse, see "
-                      "more options or pictures, or asks for a catalogue or price list. They can view the photos as a grid "
-                      "and tick the ones they want there, and they go into this order. To open the page already filtered to "
-                      "what they asked for, add '&q=' and the words for it to the end of the link, for example "
-                      f"{url}&q=silver%20wristwatch (spaces as %20). Use the filtered link when they asked for a particular "
-                      "kind, colour or design and there are several to look through; otherwise share the plain link."),
+             "text": (f"Everything the business sells, with photos, descriptions and prices, is on this page: {url}"
+                      f"{have} When the customer wants to buy or browse and hasn't settled on one item, do NOT just send the "
+                      "link on its own: first name two or three of these items with their prices so they have something to "
+                      "look at (their photos go out with your reply when you name them), then invite them to see the rest. "
+                      "End the message with the shop link LAST, on its own with nothing written after it, so it becomes a "
+                      "tappable 'See all items' button. Share the link exactly as written whenever they want to see what's "
+                      "available, browse, see more options or pictures, or ask for a catalogue or price list; the items they "
+                      "tick on that page go into this order. To open it already filtered to what they asked for, add '&q=' "
+                      f"and the words to the end of the link, for example {url}&q=silver%20wristwatch (spaces as %20); use the "
+                      "filtered link when they asked for a particular kind, colour or design and there are several to look "
+                      "through, and still put it last."),
              "approved": True, "price_or_stock": False}]
 
 

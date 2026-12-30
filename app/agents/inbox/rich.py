@@ -16,6 +16,8 @@ PREFIX = "uri:"                 # every id Uri puts on a button; a tap on anyone
 TITLE = 20
 WHATSAPP_BODY, META_BODY = 1024, 640
 _ORDER_LINK = re.compile(r"\s*(https?://[^\s]+/order/?\?t=[\w-]+)\s*$")
+# An order link or a shop link at the very end of a message becomes a button to tap.
+_LINK_AT_END = re.compile(r"\s*(https?://[^\s]+/(?:order/?\?t=[\w-]+|shop/?\?s=[\w.%&=-]+))\s*$")
 
 
 def tapped(value: Any) -> str:
@@ -30,9 +32,16 @@ def short(text: str, limit: int = TITLE) -> str:
 
 
 def split_link(text: str) -> tuple[str, str]:
-    """("the words", "the order's link") when a message ends with one."""
-    found = _ORDER_LINK.search(text or "")
+    """("the words", "the link") when a message ends with an order or shop link."""
+    found = _LINK_AT_END.search(text or "")
     return (text[:found.start()].rstrip(), found.group(1)) if found else (text, "")
+
+
+def _button_label(link: str, given: str = "") -> str:
+    """What the button to a trailing link should say when nothing else was set."""
+    if given:
+        return given
+    return "See all items" if "/shop/" in link else "See your order"
 
 
 def whatsapp(text: str, extras: dict) -> Optional[dict]:
@@ -47,7 +56,7 @@ def whatsapp(text: str, extras: dict) -> Optional[dict]:
     body, link = split_link(text)
     if link and body and len(body) <= WHATSAPP_BODY:
         return {"type": "cta_url", "body": {"text": body},
-                "action": {"name": "cta_url", "parameters": {"display_text": short(extras.get("link_label") or "See your order"), "url": link}}}
+                "action": {"name": "cta_url", "parameters": {"display_text": short(_button_label(link, extras.get("link_label"))), "url": link}}}
     return None
 
 
@@ -71,5 +80,5 @@ def meta(platform: str, text: str, extras: dict) -> Optional[dict]:
     # Instagram's website doesn't show a message with a link button at all, so there the link stays in the words.
     if platform == "facebook" and link and body and len(body) <= META_BODY:
         return {"attachment": {"type": "template", "payload": {"template_type": "button", "text": body, "buttons": [
-            {"type": "web_url", "url": link, "title": short(extras.get("link_label") or "See your order")}]}}}
+            {"type": "web_url", "url": link, "title": short(_button_label(link, extras.get("link_label")))}]}}}
     return None
