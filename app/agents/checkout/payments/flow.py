@@ -18,7 +18,13 @@ from app.agents.orders.models import OPEN, ORDERS, PAYMENTS, OrderError
 from app.agents.orders.notify import _money
 
 from . import accounts, fee
-from .base import FAILED, METHODS, PAID, RETURNED, TRANSFER, Ask, PaymentError, expired
+from .base import ANY, FAILED, METHODS, PAID, RETURNED, TRANSFER, Ask, PaymentError, expired
+
+# What the customer may pick: a dedicated bank-transfer account number, or "Pay online" (ANY), which opens
+# the provider's own page where card, bank/OPay/PalmPay, transfer and USSD are all offered together. Card
+# isn't a button of its own — if it's live on the account it shows up inside that page, and if it isn't the
+# page simply offers the other ways, so a customer is never dead-ended on a channel that can't take money.
+PICKABLE = (TRANSFER, ANY)
 
 ACTOR = "customer:checkout"
 MINUTES = 30                                # how long an account number or payment page is offered for
@@ -71,7 +77,7 @@ async def offered(db, order: dict) -> Optional[dict]:
     now, tries = utcnow(), await _attempts(db, order["_id"])
     live = next((p for p in tries if p["online"].get("account") and _live(p, order, now)), None)
     last = tries[0]["online"]["state"] if tries else ""
-    return {"test": on[0].test, "methods": list(METHODS), "last": last if last in (FAILED, RETURNED) else "",
+    return {"test": on[0].test, "methods": list(PICKABLE), "last": last if last in (FAILED, RETURNED) else "",
             "waiting": any(p["online"]["state"] == "open" for p in tries),
             "test_page": bool(on[0].test and not live and any(_page_open(p, order, now) for p in tries)),
             "account": {**live["online"]["account"], "amount": live["amount"], "expires_at": iso(live["online"]["expires_at"])} if live else None}
@@ -80,7 +86,7 @@ async def offered(db, order: dict) -> Optional[dict]:
 async def start(db, order: dict, method: str, actor: str = ACTOR) -> dict:
     """The attempt to pay with: the one already open, or a new one for exactly what is still owed."""
     from app.agents.checkout.service import _awaiting_shop
-    if method not in METHODS:
+    if method not in (*METHODS, ANY):
         raise PayError("Choose how to pay.")
     if order["status"] not in OPEN or order["due_amount"] <= 0:
         raise PayError("There is nothing to pay on this order.", 409, "nothing_due")
