@@ -1,9 +1,10 @@
 """
 Unified Inbox — who Jane may reply to (PRD "Label Management & AI Response Rules", 11 Dec 2026).
 
-A conversation's labels (its "tags") decide first: Personal is always left to people, Existing
-Customers / Clients is left to people unless the business turns Jane on for it, and any other label
-can be turned off. Then the business's choice of who Jane replies to: everyone, only new people, or
+A conversation's labels (its "tags") decide first: Personal is always left to people, Team is left to
+people unless the business turns Jane on for it, and any other label — Existing Customers / Clients
+included — gets Jane unless the business turns her off. Then the business's choice of who Jane replies
+to: everyone, only new people, or
 only people who came from an ad. A number used for private chats too needs that second part, because
 a friend's first message arrives before anybody could label it.
 
@@ -25,7 +26,10 @@ CLIENTS = "Existing Customers / Clients"
 TEAM = "Team"                           # colleagues, staff and contractors writing about the business's own work
 AD_LEAD = "Ad lead"                     # put on a chat by the system when Meta says an ad opened it
 NEW_DEFAULTS = (CLIENTS, PERSONAL, TEAM)
-OFF_BY_DEFAULT = (CLIENTS, TEAM)        # Jane stays out unless the business turns her on for the label
+# Jane stays out unless the business turns her on for the label. Only Team (colleagues and staff) is here:
+# Existing Customers / Clients get Jane by default, so marking a buyer a customer keeps her serving them;
+# a business that would rather handle its clients itself can still turn Jane off for the label.
+OFF_BY_DEFAULT = (TEAM,)
 
 # Jane labels a chat herself only when she is this sure (0-100) it is personal or team, and only once:
 # if the owner takes the label off, she never puts it back.
