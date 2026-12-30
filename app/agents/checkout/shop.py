@@ -309,3 +309,23 @@ async def add_to_order(db, token: str, body: Any) -> dict:
     raw = await _chosen(db, order["business_id"], body.get("item_id"), body.get("variant_id"))
     saved = await _into(db, order, raw, _quantity(body.get("quantity", 1)), str(body.get("key") or "")[:64])
     return {"bag": await _bag_summary(db, saved)}
+
+
+async def change_in_order(db, token: str, body: Any) -> dict:
+    """Change quantities while adding more to this order. body: {"lines": [{"id", "quantity"}]}; 0 removes a line."""
+    order = await _editable(db, token)
+    changes = body.get("lines") if isinstance(body, dict) else None
+    if not isinstance(changes, list) or not changes:
+        raise ShopError("Nothing to change.", 400, "no_changes")
+    await checkout.change_lines(db, order["public_token"], changes)
+    # Emptying the last line cancels the order; show a clean, empty cart then, like the shop link does.
+    fresh = await orders.get_by_token(db, token)
+    return {"bag": await _bag_summary(db, fresh if fresh["status"] in EDITABLE else None)}
+
+
+async def clear_in_order(db, token: str) -> dict:
+    """Empty what's being added back to this order, in one go."""
+    order = await _editable(db, token)
+    if order.get("lines"):
+        await checkout.change_lines(db, order["public_token"], [{"id": line["id"], "quantity": 0} for line in order["lines"]])
+    return {"bag": await _bag_summary(db, None)}
