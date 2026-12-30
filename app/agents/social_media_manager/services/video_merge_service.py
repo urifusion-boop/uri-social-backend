@@ -117,28 +117,6 @@ class VideoMergeService:
             return None
 
     @staticmethod
-    def _stamp_logo(video_path: str, logo_bytes: bytes, position: str, size: str, tmp: str) -> Optional[str]:
-        """The video with the logo over it, or None if ffmpeg could not do it (e.g. the logo is not an image)."""
-        logo_path = os.path.join(tmp, "logo.img")
-        with open(logo_path, "wb") as f:
-            f.write(logo_bytes)
-        out = os.path.join(tmp, "merged_logo.mp4")
-        cmd = [
-            "ffmpeg", "-y", "-i", video_path, "-i", logo_path,
-            "-filter_complex", logo_overlay.logo_filter(position, size, _TARGET_WIDTH, _TARGET_HEIGHT),
-            "-map", "[vout]", "-map", "0:a?",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", _ENCODE_PRESET, "-crf", "18",
-            "-c:a", "copy", "-movflags", "+faststart", out,
-        ]
-        try:
-            subprocess.run(cmd, check=True, capture_output=True)
-            return out
-        except subprocess.CalledProcessError as e:
-            print(f"[VideoMerge] logo overlay failed, merging without it: "
-                  f"{(e.stderr or b'').decode(errors='replace')[-300:]}", flush=True)
-            return None
-
-    @staticmethod
     def _normalize_and_concat(clips: List[bytes], overlay_texts: Optional[List[Optional[str]]] = None,
                               logo_bytes: Optional[bytes] = None, logo_position: str = logo_overlay.DEFAULT_POSITION,
                               logo_size: str = logo_overlay.DEFAULT_SIZE) -> bytes:
@@ -156,52 +134,77 @@ class VideoMergeService:
                 f"setsar=1"
             )
 
-            normalized_paths = []
-            for i, raw_path in enumerate(raw_paths):
-                norm_path = os.path.join(tmp, f"norm_{i}.mp4")
-                has_audio = VideoMergeService._has_audio_stream(raw_path)
+            logo_path = None
+            if logo_bytes:
+                logo_path = os.path.join(tmp, "logo.img")
+                with open(logo_path, "wb") as f:
+                    f.write(logo_bytes)
 
-                def normalize(video_filter: str) -> None:
-                    cmd = ["ffmpeg", "-y", "-i", raw_path]
-                    if has_audio:
-                        cmd += [
-                            "-vf", video_filter, "-r", str(_TARGET_FPS),
-                            "-map", "0:v:0", "-map", "0:a:0",
-                        ]
-                    else:
-                        # Synthesize a silent track so every normalized clip has
-                        # an audio stream — concat with some clips silent and some
-                        # not is its own source of desync/glitching.
-                        cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
-                        cmd += [
-                            "-vf", video_filter, "-r", str(_TARGET_FPS),
-                            "-map", "0:v:0", "-map", "1:a:0", "-shortest",
-                        ]
-                    cmd += [
-                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", _ENCODE_PRESET, "-crf", _NORMALIZE_CRF,
-                        "-c:a", "aac", "-ar", "44100", "-ac", "2",
-                        norm_path,
-                    ]
-                    subprocess.run(cmd, check=True, capture_output=True)
-
-                # On-screen text is drawn AFTER the scale to 1080x1920 so it is crisp at the final size.
-                wrapped, fontsize = overlay.wrap_overlay_text(
-                    overlay_texts[i] if overlay_texts and i < len(overlay_texts) else "", _TARGET_WIDTH)
-                if wrapped:
-                    text_path = os.path.join(tmp, f"text_{i}.txt")
-                    with open(text_path, "w", encoding="utf-8") as tf:
-                        tf.write(wrapped)
-                    drawtext = overlay.drawtext_filter(text_path, fontsize, VideoMergeService._duration_seconds(raw_path))
-                    try:
-                        normalize(f"{vf},{drawtext}")
-                    except subprocess.CalledProcessError as e:
-                        # Never lose the clip over its caption (e.g. the font is missing on this host).
-                        print(f"[VideoMerge] clip {i}: text overlay failed, merging without it: "
-                              f"{(e.stderr or b'').decode(errors='replace')[-300:]}", flush=True)
-                        normalize(vf)
+            def normalize(raw_path: str, norm_path: str, video_filter: str, has_audio: bool, logo: bool) -> None:
+                cmd = ["ffmpeg", "-y", "-i", raw_path]
+                if logo:
+                    # The logo goes on in the same encode as the resize, so the finished video is encoded once.
+                    cmd += ["-i", logo_path]
+                if not has_audio:
+                    # Synthesize a silent track so every normalized clip has an audio stream — concat with some
+                    # clips silent and some not is its own source of desync/glitching.
+                    cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
+                audio = "0:a:0" if has_audio else f"{2 if logo else 1}:a:0"
+                if logo:
+                    graph = f"[0:v]{video_filter}[base];" + logo_overlay.logo_filter(
+                        logo_position, logo_size, _TARGET_WIDTH, _TARGET_HEIGHT, video_in="[base]", logo_in="[1:v]")
+                    cmd += ["-filter_complex", graph, "-map", "[vout]"]
                 else:
-                    normalize(vf)
-                normalized_paths.append(norm_path)
+                    cmd += ["-vf", video_filter, "-map", "0:v:0"]
+                cmd += ["-r", str(_TARGET_FPS), "-map", audio]
+                if not has_audio:
+                    cmd += ["-shortest"]
+                cmd += [
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", _ENCODE_PRESET, "-crf", _NORMALIZE_CRF,
+                    "-c:a", "aac", "-ar", "44100", "-ac", "2",
+                    norm_path,
+                ]
+                subprocess.run(cmd, check=True, capture_output=True)
+
+            def normalize_all(logo: bool) -> List[str]:
+                paths = []
+                for i, raw_path in enumerate(raw_paths):
+                    norm_path = os.path.join(tmp, f"norm_{i}.mp4")
+                    has_audio = VideoMergeService._has_audio_stream(raw_path)
+                    # On-screen text is drawn AFTER the scale to 1080x1920 so it is crisp at the final size.
+                    wrapped, fontsize = overlay.wrap_overlay_text(
+                        overlay_texts[i] if overlay_texts and i < len(overlay_texts) else "", _TARGET_WIDTH)
+                    if wrapped:
+                        text_path = os.path.join(tmp, f"text_{i}.txt")
+                        with open(text_path, "w", encoding="utf-8") as tf:
+                            tf.write(wrapped)
+                        drawtext = overlay.drawtext_filter(
+                            text_path, fontsize, VideoMergeService._duration_seconds(raw_path))
+                        try:
+                            normalize(raw_path, norm_path, f"{vf},{drawtext}", has_audio, logo)
+                        except subprocess.CalledProcessError as e:
+                            if logo:
+                                raise
+                            # Never lose the clip over its caption (e.g. the font is missing on this host).
+                            print(f"[VideoMerge] clip {i}: text overlay failed, merging without it: "
+                                  f"{(e.stderr or b'').decode(errors='replace')[-300:]}", flush=True)
+                            normalize(raw_path, norm_path, vf, has_audio, logo)
+                    else:
+                        normalize(raw_path, norm_path, vf, has_audio, logo)
+                    paths.append(norm_path)
+                return paths
+
+            if logo_path:
+                try:
+                    normalized_paths = normalize_all(logo=True)
+                except subprocess.CalledProcessError as e:
+                    # Never lose the video over its logo (e.g. the file is not an image). Every clip is made again
+                    # without it, so the logo is on all of the video or none of it.
+                    print(f"[VideoMerge] logo overlay failed, merging without it: "
+                          f"{(e.stderr or b'').decode(errors='replace')[-300:]}", flush=True)
+                    normalized_paths = normalize_all(logo=False)
+            else:
+                normalized_paths = normalize_all(logo=False)
 
             list_path = os.path.join(tmp, "list.txt")
             with open(list_path, "w") as f:
@@ -217,11 +220,6 @@ class VideoMergeService:
                 check=True,
                 capture_output=True,
             )
-
-            if logo_bytes:
-                with_logo = VideoMergeService._stamp_logo(out_path, logo_bytes, logo_position, logo_size, tmp)
-                if with_logo:
-                    out_path = with_logo
 
             with open(out_path, "rb") as f:
                 return f.read()
