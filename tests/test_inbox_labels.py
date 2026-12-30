@@ -93,9 +93,20 @@ def test_personal_gets_nothing_automatic_and_bothers_nobody(w):
     assert not w.asked and not w.alerts and not conv.get("needs_human")      # not even read by the AI
 
 
-def test_clients_are_left_to_the_team_who_are_told_once(w):
+def test_jane_replies_to_existing_customers_by_default(w):
+    """Marking a buyer an existing customer keeps Jane serving them — she answers by default now,
+    instead of leaving the chat to a person (decision of 30 Dec 2026)."""
+    _, conv = w.message(GLORIA)
+    run(w.db[CONVERSATIONS].update_one({"_id": conv["_id"]}, {"$set": {"lead_stage": ""}}))
+    w.tag(conv, labels.CLIENTS)
+    out, conv = w.message(GLORIA, "please can you check my order")
+    assert out["status"] == "auto_sent" and not conv.get("needs_human")
+
+
+def test_a_business_can_still_turn_jane_off_for_its_clients(w):
     _, conv = w.message(GLORIA)
     w.tag(conv, labels.CLIENTS)
+    w.prefs(label_rules=[{"label": labels.CLIENTS, "jane": False}])
     w.message(GLORIA, "please can you check my order")
     out, conv = w.message(GLORIA, "hello?")
     assert out["status"] == "left_to_people" and len(w.sent) == 1 and conv["needs_human"] is True
@@ -130,7 +141,7 @@ def test_no_automatic_message_gets_past_a_label_but_a_person_does(w):
         with pytest.raises(SendRefused):
             run(send_reply(w.db, WS, str(conv["_id"]), "auto", f"k{extra}", agent.AGENT_ACTOR, **args, **extra))
     assert run(send_reply(w.db, WS, str(conv["_id"]), "from me", "k2", "u1", **args))["delivery"] == "accepted"
-    w.tag(conv, labels.CLIENTS)
+    w.tag(conv, labels.TEAM)                                 # a label Jane still stays out of by default
     with pytest.raises(SendRefused):
         run(send_reply(w.db, WS, str(conv["_id"]), "auto", "k3", agent.AGENT_ACTOR, **args))
     assert run(send_reply(w.db, WS, str(conv["_id"]), "Your order is on its way", "k4", agent.AGENT_ACTOR, **args,
