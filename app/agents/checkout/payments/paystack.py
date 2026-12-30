@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 import os
+import re
 from typing import Optional
 
 import httpx
@@ -121,9 +122,35 @@ class Paystack:
 
     # ── the business's own account ───────────────────────────────────────────
 
+    async def _existing_subaccount(self, account_number: str) -> str:
+        """A sub-account already made for this exact bank account, if one exists. A slow or lost response can
+        leave a sub-account created at Paystack even when the attempt looked like it failed; reusing it stops
+        retries from piling up duplicates and lets a shop whose linking "failed" before link on the next try."""
+        number = re.sub(r"\s", "", account_number or "")
+        if not number:
+            return ""
+        page = 1
+        while page <= 20:
+            status, data = await self._call("GET", f"/subaccount?perPage=100&page={page}")
+            if status != 200 or not data.get("status"):
+                return ""                         # can't list: fall through and let add_payee try to create
+            rows = data.get("data") or []
+            for row in rows:
+                if re.sub(r"\s", "", str(row.get("account_number") or "")) == number:
+                    return str(row.get("subaccount_code") or "")
+            pages = int((data.get("meta") or {}).get("pageCount") or page)
+            if len(rows) < 100 or page >= pages:
+                break
+            page += 1
+        return ""
+
     async def add_payee(self, shop: str, bank_code: str, bank_name: str, account_number: str, account_name: str) -> str:
         """A Paystack sub-account for this shop. Paystack resolves the bank account itself, so a wrong number
-        is refused here. percentage_charge is 0: Uri's cut is set per payment instead, so a refund lowers it."""
+        is refused here. percentage_charge is 0: Uri's cut is set per payment instead, so a refund lowers it.
+        A sub-account already made for this account is reused, so a retry after a timeout never makes a duplicate."""
+        found = await self._existing_subaccount(account_number)
+        if found:
+            return found
         data = await self._ok("POST", "/subaccount", {
             "business_name": shop or account_name, "settlement_bank": bank_code,
             "account_number": account_number, "percentage_charge": 0})
