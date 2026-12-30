@@ -167,6 +167,7 @@ def test_the_cart_lists_its_lines_for_the_shop_page(env):
     line = bag["lines"][0]
     assert line["name"] == "Bone straight wig" and line["quantity"] == 2
     assert line["unit_amount"] == 4_500_000 and line["line_total"] == 9_000_000 and line["id"]
+    assert line["image"] == "https://img.test/wig.jpg"   # the cart shows the product picture
 
 
 def test_changing_a_line_quantity_from_the_shop_page(env):
