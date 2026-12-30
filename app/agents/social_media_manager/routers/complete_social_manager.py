@@ -8224,6 +8224,39 @@ class MergeVideoRequest(BaseModel):
     use_logo: bool = True  # the owner can switch their Brand Playbook logo off for a video
 
 
+async def _mergeable_job(job_id: str, token: dict) -> Dict[str, Any]:
+    """The caller's finished video job, or the HTTP error that says why it cannot be merged."""
+    from app.agents.social_media_manager.services.video_generation_service import get_job
+
+    job = _own_job(await get_job(job_id), _get_user_id(token))
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job.get("status") != "complete":
+        raise HTTPException(status_code=400, detail="Job is not complete yet")
+    if not any(c.get("video_url") for c in job.get("clips", [])):
+        raise HTTPException(status_code=400, detail="No completed clips to merge")
+    return job
+
+
+async def _merge_logo(ctx: dict, db: AsyncIOMotorDatabase, use_logo: bool) -> Optional[Dict[str, str]]:
+    """The Brand Playbook's logo for the finished video, unless the owner switched it off."""
+    from app.agents.social_media_manager.services.video_logo_overlay import logo_from_brand_context
+    if not use_logo:
+        return None
+    try:
+        return logo_from_brand_context(await _video_brand_context(ctx, db))
+    except Exception as e:
+        print(f"[VideoMerge] could not read the brand's logo, merging without it: {e}")
+        return None
+
+
+def _merge_job_clips(job: Dict[str, Any], logo: Optional[Dict[str, str]]):
+    """The merge of the job's finished clips (each scene's on-screen text drawn sharply onto its clip)."""
+    from app.agents.social_media_manager.services.video_merge_service import VideoMergeService
+    done = [c for c in job.get("clips", []) if c.get("video_url")]
+    return VideoMergeService.merge_clips([c["video_url"] for c in done], [c.get("text_overlay") for c in done], logo)
+
+
 @router.post("/merge-video-job/{job_id}")
 async def merge_video_job(
     job_id: str,
@@ -8233,51 +8266,69 @@ async def merge_video_job(
     request: Optional[MergeVideoRequest] = None,
 ):
     """
-    Merge all completed clips from a finished video job into a single video.
-    Returns the merged Cloudinary video URL.
+    Merge all completed clips from a finished video job into a single video, inside this request.
+    Returns the merged video URL. Kept for pages loaded before the background merge (start + status below), which
+    is what the video screens use now: a long merge here can outlast the load balancer.
     """
-    from app.agents.social_media_manager.services.video_generation_service import get_job
-    from app.agents.social_media_manager.services.video_merge_service import VideoMergeService
+    from app.agents.social_media_manager.services import video_merge_jobs
 
-    user_id = _get_user_id(token)
-
-    job = _own_job(await get_job(job_id), user_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-    if job.get("status") != "complete":
-        raise HTTPException(status_code=400, detail="Job is not complete yet")
-
-    done = [c for c in job.get("clips", []) if c.get("video_url")]
-    clip_urls = [c["video_url"] for c in done]
-    if not clip_urls:
-        raise HTTPException(status_code=400, detail="No completed clips to merge")
-
-    # The owner's logo from the Brand Playbook goes on the finished video, unless they switched it off.
-    from app.agents.social_media_manager.services.video_logo_overlay import logo_from_brand_context
-    logo = None
-    if request is None or request.use_logo:
-        try:
-            logo = logo_from_brand_context(await _video_brand_context(ctx, db))
-        except Exception as e:
-            print(f"[VideoMerge] could not read the brand's logo, merging without it: {e}")
-
+    job = await _mergeable_job(job_id, token)
+    logo = await _merge_logo(ctx, db, request is None or request.use_logo)
     # Whatever goes wrong must leave as a proper error response. An exception that escapes here becomes a bare 500
     # from outside the CORS layer, which the browser reports as a "CORS error" and hides the real reason.
     from app.agents.social_media_manager.services.video_merge_service import VideoMergeError
     try:
-        # Each scene's on-screen text is drawn onto its clip here, sharply, rather than baked into the picture.
-        merged_url = await VideoMergeService.merge_clips(clip_urls, [c.get("text_overlay") for c in done], logo)
-    except VideoMergeError as e:
-        print(f"[VideoMerge] job {job_id}: {e}", flush=True)
-        raise HTTPException(status_code=502, detail=f"The video could not be merged: {e}. Please try again.")
-    except subprocess.CalledProcessError as e:
-        print(f"[VideoMerge] job {job_id}: ffmpeg failed: {(e.stderr or b'').decode(errors='replace')[-600:]}", flush=True)
-        raise HTTPException(status_code=500, detail="The video could not be merged (the video tool failed). Please try again.")
+        merged_url = await _merge_job_clips(job, logo)
     except Exception as e:
-        print(f"[VideoMerge] job {job_id}: unexpected {type(e).__name__}: {e}", flush=True)
-        raise HTTPException(status_code=500, detail="The video could not be merged. Please try again.")
+        stderr = (getattr(e, "stderr", None) or b"")
+        print(f"[VideoMerge] job {job_id}: {type(e).__name__}: {e} "
+              f"{stderr.decode(errors='replace')[-600:] if isinstance(stderr, bytes) else ''}", flush=True)
+        raise HTTPException(status_code=502 if isinstance(e, VideoMergeError) else 500,
+                            detail=video_merge_jobs.error_message(e))
 
     return UriResponse.get_single_data_response("merged_video", {"merged_video_url": merged_url})
+
+
+@router.post("/merge-video-job/{job_id}/start")
+async def start_video_merge(
+    job_id: str,
+    token: dict = Depends(flexible_token),
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    ctx: dict = Depends(get_flexible_brand_context),
+    request: Optional[MergeVideoRequest] = None,
+):
+    """
+    Start merging a finished video job's clips in the background and answer at once with the merge's state.
+    Poll GET /merge-video-job/{job_id} until it is done (with the video) or failed (with the reason).
+    Asking again while it runs does not start a second merge; asking again once it is done, with the same logo
+    choice, hands back the same video.
+    """
+    from app.agents.social_media_manager.services import video_merge_jobs
+
+    job = await _mergeable_job(job_id, token)
+    use_logo = request is None or request.use_logo
+    current = video_merge_jobs.view(job)
+    if current["status"] == "running" or (current["status"] == "done" and current["use_logo"] == use_logo):
+        return UriResponse.get_single_data_response("video_merge", current)
+
+    logo = await _merge_logo(ctx, db, use_logo)
+    run_id = await video_merge_jobs.claim(job_id, use_logo)
+    if run_id:
+        video_merge_jobs.run_in_background(job_id, run_id, lambda: _merge_job_clips(job, logo))
+    from app.agents.social_media_manager.services.video_generation_service import get_job
+    return UriResponse.get_single_data_response("video_merge", video_merge_jobs.view(await get_job(job_id)))
+
+
+@router.get("/merge-video-job/{job_id}")
+async def video_merge_status(job_id: str, token: dict = Depends(flexible_token)):
+    """How the job's background merge is going: none | running | done (with the video) | failed (with why)."""
+    from app.agents.social_media_manager.services import video_merge_jobs
+    from app.agents.social_media_manager.services.video_generation_service import get_job
+
+    job = _own_job(await get_job(job_id), _get_user_id(token))
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return UriResponse.get_single_data_response("video_merge", video_merge_jobs.view(job))
 
 
 class SaveVideoDraftRequest(BaseModel):

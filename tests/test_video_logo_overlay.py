@@ -91,16 +91,18 @@ def _logo_cmds(log):
     return [c for c in log.cmds if c[0] == "ffmpeg" and "-filter_complex" in c]
 
 
-def test_a_video_with_a_logo_gets_it_overlaid_once_after_the_clips_are_joined(ffmpeg):
+def test_the_logo_goes_on_in_the_same_encode_as_each_clip_not_a_second_pass(ffmpeg):
     out = vms.VideoMergeService._normalize_and_concat([b"a", b"b"], None, b"PNG", "top_right", "medium")
-    assert out == b"logo-video"
-    cmds = _logo_cmds(ffmpeg)
-    assert len(cmds) == 1
-    fc = cmds[0][cmds[0].index("-filter_complex") + 1]
-    assert "overlay=W-w-54:153" in fc and "scale=172:-2" in fc          # top_right, medium = 16% of 1080
-    assert cmds[0][cmds[0].index("-c:a") + 1] == "copy"                  # the sound is not re-encoded
+    encodes = [c for c in ffmpeg.cmds if c[0] == "ffmpeg" and "libx264" in c]
+    assert len(encodes) == 2                                             # one per clip, nothing after the join
+    for cmd in encodes:
+        fc = cmd[cmd.index("-filter_complex") + 1]
+        assert "overlay=W-w-54:153" in fc and "scale=172:-2" in fc      # top_right, medium = 16% of 1080
+        assert fc.startswith("[0:v]scale=1080:1920")                     # the logo sits on the resized clip
     concat = [c for c in ffmpeg.cmds if c[0] == "ffmpeg" and "concat" in c]
-    assert ffmpeg.cmds.index(concat[0]) < ffmpeg.cmds.index(cmds[0])     # logo goes on after the join
+    assert len(concat) == 1 and concat[0][concat[0].index("-c") + 1] == "copy"
+    assert ffmpeg.cmds.index(concat[0]) == len(ffmpeg.cmds) - 1         # the join is the last step
+    assert out == b"video"
 
 
 def test_no_logo_means_the_merge_is_exactly_as_before(ffmpeg):
@@ -108,11 +110,15 @@ def test_no_logo_means_the_merge_is_exactly_as_before(ffmpeg):
     assert out == b"video" and _logo_cmds(ffmpeg) == []
 
 
-def test_if_the_logo_cannot_be_applied_the_video_is_still_delivered_without_it(ffmpeg):
+def test_if_the_logo_cannot_be_applied_the_video_is_still_delivered_without_it_on_every_clip(ffmpeg):
     ffmpeg.fail_on_logo = True
-    out = vms.VideoMergeService._normalize_and_concat([b"a"], None, b"not-an-image", "bottom_right", "small")
+    out = vms.VideoMergeService._normalize_and_concat([b"a", b"b"], None, b"not-an-image", "bottom_right", "small")
     assert out == b"video"
-    assert len(_logo_cmds(ffmpeg)) == 1                                  # it was tried, then dropped
+    tried = _logo_cmds(ffmpeg)
+    assert len(tried) == 1                                               # it was tried once, then dropped for all
+    after = ffmpeg.cmds[ffmpeg.cmds.index(tried[0]) + 1:]
+    clip_encodes = [c for c in after if c[0] == "ffmpeg" and "libx264" in c]
+    assert len(clip_encodes) == 2 and all("-filter_complex" not in c for c in clip_encodes)
 
 
 def test_merge_clips_fetches_the_logo_and_survives_a_failed_download(monkeypatch):

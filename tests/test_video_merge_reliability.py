@@ -55,7 +55,7 @@ def test_an_error_page_is_not_taken_for_a_video():
     client = _Client([_Response(b"<html>", status_ok=False)] * 3)
     with pytest.raises(vms.VideoMergeError) as e:
         _run(vms.VideoMergeService._fetch(client, "https://cdn/c1.mp4", "clip 2"))
-    assert "clip 2" in str(e.value) and len(client.calls) == 3
+    assert str(e.value) == "clip 2 could not be downloaded" and len(client.calls) == 3
 
 
 def test_an_empty_download_counts_as_failed():
@@ -97,5 +97,5 @@ def test_clips_and_logo_are_encoded_with_the_faster_preset(monkeypatch):
     monkeypatch.setattr(vms.subprocess, "run", fake_run)
     vms.VideoMergeService._normalize_and_concat([b"a", b"b"], None, b"PNG", "top_left", "small")
     encodes = [c for c in cmds if c[0] == "ffmpeg" and "libx264" in c]
-    assert len(encodes) == 3                                              # two clips + the logo pass
+    assert len(encodes) == 2                                              # two clips; the logo rides along
     assert all(c[c.index("-preset") + 1] == "veryfast" for c in encodes)

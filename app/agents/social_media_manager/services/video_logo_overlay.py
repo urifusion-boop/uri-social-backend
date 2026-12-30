@@ -31,8 +31,10 @@ def logo_from_brand_context(brand_context: Optional[Dict[str, Any]]) -> Optional
     return {"url": url, "position": position, "size": size if size in LOGO_WIDTH_FRACTION else DEFAULT_SIZE}
 
 
-def logo_filter(position: str, size: str, video_width: int, video_height: int) -> str:
-    """ffmpeg -filter_complex: input 0 is the video, input 1 the logo; scales the logo and overlays it."""
+def logo_filter(position: str, size: str, video_width: int, video_height: int,
+                video_in: str = "[0:v]", logo_in: str = "[1:v]") -> str:
+    """ffmpeg -filter_complex: scales the logo (default input 1) and overlays it on the video (default input 0).
+    video_in can name an earlier filter's output, so the logo goes on in the same encode as the resize."""
     width = max(48, int(video_width * LOGO_WIDTH_FRACTION.get(size, LOGO_WIDTH_FRACTION[DEFAULT_SIZE])))
     side = int(video_width * _SIDE_MARGIN_FRACTION)
     top = int(video_height * _TOP_MARGIN_FRACTION)
@@ -46,4 +48,4 @@ def logo_filter(position: str, size: str, video_width: int, video_height: int) -
         "bottom_right": (f"W-w-{side}", f"H-h-{bottom}"),
         "center": ("(W-w)/2", "(H-h)/2"),
     }.get(position, (f"W-w-{side}", f"H-h-{bottom}"))
-    return f"[1:v]scale={width}:-2,format=rgba[logo];[0:v][logo]overlay={xy[0]}:{xy[1]}:format=auto[vout]"
+    return f"{logo_in}scale={width}:-2,format=rgba[logo];{video_in}[logo]overlay={xy[0]}:{xy[1]}:format=auto[vout]"
