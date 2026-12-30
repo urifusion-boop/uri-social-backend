@@ -8,7 +8,8 @@ from __future__ import annotations
 import secrets
 from typing import Any, Optional
 
-from app.agents.catalog.models import ITEMS, utcnow
+from app.agents.catalog.items import get_item
+from app.agents.catalog.models import ITEMS, CatalogError, utcnow
 from app.agents.inbox.entities import CONVERSATIONS
 from app.agents.orders import service as orders
 from app.agents.orders.models import EDITABLE, MAX_LINES, ORDERS, OrderError, to_minor
@@ -122,20 +123,34 @@ async def listing(db, business_id: str) -> list[dict]:
     return sorted(out, key=lambda i: i["sold_out"])
 
 
-def _bag_line(line: dict) -> dict:
+def _bag_line(line: dict, image: str = "") -> dict:
     """One line of the cart for the shop page: enough to list and change it, never how many are left."""
     snap = line.get("snapshot") or {}
     return {"id": line["id"], "item_id": line.get("catalog_item_id", ""), "variant_id": line.get("variant_id"),
             "name": snap.get("name", ""), "variant": snap.get("variant", ""), "quantity": line["quantity"],
             "unit_amount": line.get("unit_amount") or 0, "line_total": line.get("line_total") or 0,
-            "currency": line.get("currency") or "NGN"}
+            "currency": line.get("currency") or "NGN", "image": image}
 
 
-def _bag_summary(bag: Optional[dict]) -> dict:
+async def _line_images(db, business_id: str, lines: list) -> dict:
+    """The product picture for each cart line, so the cart shows the same image as the shop grid.
+    One lookup per distinct item; a line whose item is gone just has no picture."""
+    out: dict[str, str] = {}
+    for item_id in {line.get("catalog_item_id") for line in lines if line.get("catalog_item_id")}:
+        try:
+            out[item_id] = _image(await get_item(db, business_id, item_id))
+        except CatalogError:
+            out[item_id] = ""
+    return out
+
+
+async def _bag_summary(db, bag: Optional[dict]) -> dict:
     if not bag:
         return {"count": 0, "items_total": 0, "currency": "NGN", "token": "", "lines": []}
+    images = await _line_images(db, bag["business_id"], bag["lines"])
     return {"count": sum(line["quantity"] for line in bag["lines"]), "items_total": bag["subtotal"] - bag["discount_total"],
-            "currency": bag["currency"], "token": bag["public_token"], "lines": [_bag_line(line) for line in bag["lines"]]}
+            "currency": bag["currency"], "token": bag["public_token"],
+            "lines": [_bag_line(line, images.get(line.get("catalog_item_id", ""), "")) for line in bag["lines"]]}
 
 
 async def _stopped(db, business_id: str, channel: str) -> str:
@@ -201,7 +216,7 @@ async def view(db, token: str) -> dict:
     conv = await _conversation(db, token)
     business_id = conv["workspace_id"]
     return {"shop": await checkout._shop(db, business_id), "items": await listing(db, business_id),
-            "bag": _bag_summary(await _bag(db, business_id, str(conv["_id"]))),
+            "bag": await _bag_summary(db, await _bag(db, business_id, str(conv["_id"]))),
             "stopped": await _stopped(db, business_id, conv.get("platform", ""))}
 
 
@@ -225,7 +240,7 @@ async def add(db, token: str, body: Any) -> dict:
             await db[ORDERS].update_one({"_id": bag["_id"]}, {"$addToSet": {"taps": key}})
     else:
         bag = await _into(db, bag, raw, quantity, key)
-    return {"bag": _bag_summary(await db[ORDERS].find_one({"_id": bag["_id"]}))}
+    return {"bag": await _bag_summary(db, await db[ORDERS].find_one({"_id": bag["_id"]}))}
 
 
 async def change(db, token: str, body: Any) -> dict:
@@ -235,12 +250,12 @@ async def change(db, token: str, body: Any) -> dict:
     business_id, cid = conv["workspace_id"], str(conv["_id"])
     bag = await _bag(db, business_id, cid)
     if not bag:
-        return {"bag": _bag_summary(None)}
+        return {"bag": await _bag_summary(db, None)}
     changes = body.get("lines")
     if not isinstance(changes, list) or not changes:
         raise ShopError("Nothing to change.", 400, "no_changes")
     await checkout.change_lines(db, bag["public_token"], changes)
-    return {"bag": _bag_summary(await _bag(db, business_id, cid))}
+    return {"bag": await _bag_summary(db, await _bag(db, business_id, cid))}
 
 
 async def clear(db, token: str) -> dict:
@@ -250,7 +265,7 @@ async def clear(db, token: str) -> dict:
     bag = await _bag(db, business_id, cid)
     if bag and bag.get("lines"):
         await checkout.change_lines(db, bag["public_token"], [{"id": line["id"], "quantity": 0} for line in bag["lines"]])
-    return {"bag": _bag_summary(None)}
+    return {"bag": await _bag_summary(db, None)}
 
 
 # ── from the order page ──────────────────────────────────────────────────────
@@ -265,7 +280,7 @@ async def _editable(db, token: str) -> dict:
 async def for_order(db, token: str) -> dict:
     order = await _editable(db, token)
     return {"shop": await checkout._shop(db, order["business_id"]), "items": await listing(db, order["business_id"]),
-            "bag": _bag_summary(order), "stopped": ""}
+            "bag": await _bag_summary(db, order), "stopped": ""}
 
 
 async def add_to_order(db, token: str, body: Any) -> dict:
@@ -273,4 +288,4 @@ async def add_to_order(db, token: str, body: Any) -> dict:
     order = await _editable(db, token)
     raw = await _chosen(db, order["business_id"], body.get("item_id"), body.get("variant_id"))
     saved = await _into(db, order, raw, _quantity(body.get("quantity", 1)), str(body.get("key") or "")[:64])
-    return {"bag": _bag_summary(saved)}
+    return {"bag": await _bag_summary(db, saved)}
