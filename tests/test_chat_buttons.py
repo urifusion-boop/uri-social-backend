@@ -32,6 +32,20 @@ def test_a_message_that_ends_with_the_order_link_becomes_a_button():
         assert rich.whatsapp(plain, {}) is None
 
 
+def test_a_message_that_ends_with_the_shop_link_becomes_a_see_all_button():
+    # Buy/browse: name a few items, then end with the shop link so it is a tappable button, not bare text.
+    shop_link = "https://shop.test/shop/?s=zYd9-tok"
+    text = f"We've got Classic Hoodie (₦15,000) and Logo Tee (₦6,000). See everything here:\n{shop_link}"
+    card = rich.whatsapp(text, {})
+    assert card["type"] == "cta_url" and "http" not in card["body"]["text"]
+    assert card["action"]["parameters"] == {"display_text": "See all items", "url": shop_link}
+    assert rich.meta("facebook", text, {})["attachment"]["payload"]["buttons"][0]["title"] == "See all items"
+    # A filtered shop link (…&q=…) is still recognised, and a given label still wins.
+    filtered = "Silver ones:\nhttps://shop.test/shop/?s=tok&q=silver%20watch"
+    assert rich.whatsapp(filtered, {})["action"]["parameters"]["url"].endswith("q=silver%20watch")
+    assert rich.whatsapp(text, {"link_label": "Browse shop"})["action"]["parameters"]["display_text"] == "Browse shop"
+
+
 def test_whatsapps_limits_are_kept():
     rows = [(f"uri:buy:i:{n}", "A very long option name that goes on", "₦1") for n in range(14)]
     card = rich.whatsapp("x", {"choices": {"body": "Which?", "button": "Choose", "rows": rows}})
