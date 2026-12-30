@@ -76,13 +76,14 @@ def _line(row: dict) -> str:
 
 
 def _photo(row: dict) -> dict:
-    """The item as its own catalog source, so its photo can go with the reply."""
-    from .pictures import caption_for, item_pictures
-    item, photos = row["item"], item_pictures(row["item"])
+    """The item as its own catalog source, so its photo(s) can go with the reply."""
+    from .pictures import caption_for, item_photo_entries, photo_source_note
+    item = row["item"]
+    entries = item_photo_entries(item)
     return {"id": f"catalog:{item['_id']}", "label": f"Catalog · {item['name']}", "approved": True, "price_or_stock": False,
-            "text": "CATALOG ITEM: " + _line(row) + (" Photo: the business's photo of this item can be sent with your reply (show_pictures)."
-                                                     if photos else " Photo: none yet."),
-            "item_id": item["_id"], "item_name": item["name"], "picture": photos[0] if photos else "", "caption": caption_for(item)}
+            "text": "CATALOG ITEM: " + _line(row) + photo_source_note(item["_id"], entries),
+            "item_id": item["_id"], "item_name": item["name"],
+            "picture": entries[0]["url"] if entries else "", "pictures": entries, "caption": caption_for(item)}
 
 
 def _differences(rows: list[dict]) -> str:
