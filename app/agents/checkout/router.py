@@ -93,6 +93,26 @@ async def order_shop_add(token: str, response: Response, body: dict = Body(...),
         _fail(e)
 
 
+@router.patch("/{token}/shop/items")
+async def order_shop_change(token: str, response: Response, body: dict = Body(...), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """Change a line's quantity while adding more to the order (0 removes it)."""
+    _private(response)
+    try:
+        return await shop.change_in_order(db, token, body)
+    except OrderError as e:
+        _fail(e)
+
+
+@router.delete("/{token}/shop/items")
+async def order_shop_clear(token: str, response: Response, db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """Empty what's being added back to the order in one go."""
+    _private(response)
+    try:
+        return await shop.clear_in_order(db, token)
+    except OrderError as e:
+        _fail(e)
+
+
 @router.post("/{token}/place")
 async def place(token: str, response: Response, body: dict = Body(...), x_checkout_key: str = Header(default=""),
                 db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
