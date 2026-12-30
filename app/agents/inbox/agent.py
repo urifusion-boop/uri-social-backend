@@ -1011,6 +1011,8 @@ _POINTS_BACK = re.compile(
     r"|\b(see|check|look at) (it |them |the [\w ]{1,30})?(above|earlier)\b"
     r"|\b(i|we)('ve| have)? (already )?(sent|shared) [^.!?\n]{0,50}\b(earlier|above|before|already)\b", re.I)
 _SENTENCE = re.compile(r"[^.!?\n]+[.!?]*")
+# A link is one token, never sentences to split: www.urisocial.com/shop/?s=… must stay whole.
+_LINK = re.compile(r"https?://\S+|www\.\S+")
 # Filler a person texting wouldn't write. Only whole sentences, and only when something real is left.
 _FILLER = re.compile(
     r"^\s*(certainly|absolutely|of course|great question|good question|sure thing|no problem|happy to help)[!.,]?\s*$"
@@ -1038,6 +1040,15 @@ def human_text(reply: str) -> str:
     """The reply without dashes as punctuation or stock filler, so it reads like a person typed it."""
     if not reply:
         return reply
+    # Hide links behind placeholders first: the sentence split below breaks on "." and "?",
+    # which would turn www.urisocial.com/shop/?s=… into "www. urisocial. com/shop/? s=…".
+    links: list[str] = []
+
+    def _stash(m: "re.Match") -> str:
+        links.append(m.group(0))
+        return f"\x00L{len(links) - 1}\x00"
+
+    reply = _LINK.sub(_stash, reply)
     out = re.sub(r"(?<=\d)\s*[–—]\s*(?=[\d₦$£€N])", " to ", reply)   # N5,000–N7,000 → N5,000 to N7,000
     out = re.sub(r"(?<=\w)–(?=\w)", " to ", out)                          # Mon–Fri → Mon to Fri
     out = re.sub(r"\s*[—–]\s*", ", ", out)                              # "chat—please" / "chat — please"
@@ -1052,7 +1063,10 @@ def human_text(reply: str) -> str:
         cleaned = _drop_sentences(line, lambda k: bool(_FILLER.match(k))) if line.strip() else line
         lines.append(cleaned if cleaned or not line.strip() else "")
     tidy = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
-    return tidy or out.strip()
+    result = tidy or out.strip()
+    for i, link in enumerate(links):
+        result = result.replace(f"\x00L{i}\x00", link)
+    return result
 
 
 def _pictures_named(sources: list[dict], *texts: str) -> list[dict]:
