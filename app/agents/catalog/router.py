@@ -463,6 +463,19 @@ async def ai_suggest_attributes(body: dict = Body(...), ctx: Ctx = Depends(_ctx)
         str(body.get("category") or ""), image)
 
 
+@router.post("/ai/suggest-image-labels")
+async def ai_suggest_image_labels(body: dict = Body(...), ctx: Ctx = Depends(_ctx),
+                                  db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
+    """Short labels Jane suggests for a product's photos (gold, silver, back view…), so she can send
+    the exact colour or design a customer asks for. The vendor accepts or edits them before saving."""
+    from . import suggest
+    _manager(ctx)
+    images = body.get("images") if isinstance(body, dict) else None
+    return await suggest.suggest_image_labels(
+        str(body.get("name") or ""), str(body.get("category") or ""),
+        [str(u) for u in images] if isinstance(images, list) else [])
+
+
 @router.get("/ai/items/{item_id}")
 async def ai_item(item_id: str, ctx: Ctx = Depends(_ctx), db: AsyncIOMotorDatabase = Depends(_db)) -> dict:
     try:
