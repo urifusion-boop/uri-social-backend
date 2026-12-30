@@ -438,3 +438,23 @@ async def shop_add(token: str, response: Response, body: dict = Body(...), db: A
         return await shop.add(db, token, body)
     except OrderError as e:
         _fail(e)
+
+
+@shop_router.patch("/{token}/items")
+async def shop_change(token: str, response: Response, body: dict = Body(...), db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """Change quantities in this chat's cart (quantity 0 removes the line). Answers with the bag."""
+    _private(response)
+    try:
+        return await shop.change(db, token, body)
+    except OrderError as e:
+        _fail(e)
+
+
+@shop_router.delete("/{token}/items")
+async def shop_clear(token: str, response: Response, db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """Empty this chat's cart. Answers with the (now empty) bag."""
+    _private(response)
+    try:
+        return await shop.clear(db, token)
+    except OrderError as e:
+        _fail(e)

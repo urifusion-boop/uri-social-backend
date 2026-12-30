@@ -144,3 +144,50 @@ def test_jane_gets_the_chats_shop_link_only_when_the_shop_has_items(env):
     fresh = run(env.db[CONVERSATIONS].find_one({"_id": conv["_id"]}))
     got = run(agent._shop_source(env.db, "b1", fresh))
     assert len(got) == 1 and f"https://shop.test/shop/?s={fresh['shop_token']}" in got[0]["text"]
+
+
+def test_jane_is_told_to_list_the_items_one_per_line_not_packed_together(env):
+    wig(env)
+    wig(env, name="Red heels", sku="H1", price=30000)
+    conv, _ = chat(env)
+    fresh = run(env.db[CONVERSATIONS].find_one({"_id": conv["_id"]}))
+    text = run(agent._shop_source(env.db, "b1", fresh))[0]["text"]
+    # the few-items hint is a line-broken list, never a semicolon-packed run
+    assert "\n- Bone straight wig — " in text and "\n- Red heels — " in text
+    assert "); " not in text.split("do NOT")[0], "items are not packed as 'Name (price); Name (price)'"
+    assert "EACH ON ITS OWN LINE" in text
+
+
+def test_the_cart_lists_its_lines_for_the_shop_page(env):
+    w = wig(env)
+    _, token = chat(env)
+    env.post(f"/shop/{token}/items", json={"item_id": w["id"], "quantity": 2, "key": "k1"})
+    bag = env.get(f"/shop/{token}").json()["bag"]
+    assert len(bag["lines"]) == 1
+    line = bag["lines"][0]
+    assert line["name"] == "Bone straight wig" and line["quantity"] == 2
+    assert line["unit_amount"] == 4_500_000 and line["line_total"] == 9_000_000 and line["id"]
+
+
+def test_changing_a_line_quantity_from_the_shop_page(env):
+    w = wig(env)
+    _, token = chat(env)
+    env.post(f"/shop/{token}/items", json={"item_id": w["id"], "quantity": 2, "key": "k1"})
+    lid = env.get(f"/shop/{token}").json()["bag"]["lines"][0]["id"]
+    bag = env.patch(f"/shop/{token}/items", json={"lines": [{"id": lid, "quantity": 1}]}).json()["bag"]
+    assert bag["count"] == 1 and bag["items_total"] == 4_500_000
+    gone = env.patch(f"/shop/{token}/items", json={"lines": [{"id": lid, "quantity": 0}]}).json()["bag"]
+    assert gone["count"] == 0 and gone["lines"] == [], "quantity 0 takes the line out"
+
+
+def test_clearing_empties_the_whole_cart(env):
+    w = wig(env)
+    shoe = wig(env, name="Red heels", sku="H1")
+    _, token = chat(env)
+    env.post(f"/shop/{token}/items", json={"item_id": w["id"], "quantity": 2, "key": "k1"})
+    env.post(f"/shop/{token}/items", json={"item_id": shoe["id"], "quantity": 1, "key": "k2"})
+    assert env.get(f"/shop/{token}").json()["bag"]["count"] == 3
+    bag = env.delete(f"/shop/{token}/items").json()["bag"]
+    assert bag["count"] == 0 and bag["lines"] == [] and bag["token"] == ""
+    again = env.post(f"/shop/{token}/items", json={"item_id": w["id"], "quantity": 1, "key": "k3"}).json()["bag"]
+    assert again["count"] == 1, "a fresh add starts a new cart"
