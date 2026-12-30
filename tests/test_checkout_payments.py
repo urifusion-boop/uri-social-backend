@@ -204,7 +204,7 @@ def test_the_test_bank_refuses_real_money():
 @pytest.mark.parametrize("method", ["card", "ussd"])
 def test_card_and_ussd_open_squads_page_and_only_squads_answer_pays_the_order(env, method):
     shoe, oid, url, body = placed(env)
-    assert body["pay"]["state"] == "ready" and body["pay"]["online"]["methods"] == ["card", "transfer", "ussd"]
+    assert body["pay"]["state"] == "ready" and body["pay"]["online"]["methods"] == ["transfer", "any"]
     got = pay(env, url, method).json()
     ref = ref_of(env, got)
     path, sent = env.squad.calls[-1]
@@ -223,6 +223,17 @@ def test_card_and_ussd_open_squads_page_and_only_squads_answer_pays_the_order(en
     assert [p["method"] for p in order["payments"] if p["status"] == "paid"] == [method]
     assert [t for t, _ in env.alerts].count(f"Test payment for {order['order_number']}") <= 1
     assert env.get(url).json()["pay"] is None and stock_of(env, shoe["id"])["on_hand"] == 1
+
+
+def test_pay_online_opens_the_full_page_with_every_channel(env):
+    """"Pay online" (any) sends the customer to Squad's page offering every channel at once — card,
+    transfer, OPay/PalmPay and USSD — so a dead card channel never dead-ends them."""
+    _, oid, url, body = placed(env)
+    assert body["pay"]["online"]["methods"] == ["transfer", "any"]
+    got = pay(env, url, "any").json()
+    assert got["pay_url"].startswith("https://")
+    assert env.squad.calls[-1][1]["payment_channels"] == ["card", "transfer", "ussd"]
+    assert ref_of(env, pay(env, url, "any").json()) == ref_of(env, got)    # a second tap is the same payment
 
 
 def test_coming_back_to_pay_on_an_untouched_page_gets_a_fresh_one(env, monkeypatch):
