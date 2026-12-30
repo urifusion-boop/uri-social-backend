@@ -104,3 +104,6 @@ async def test_overview_handles_an_empty_workspace():
     assert r["today"] == {"orders": 0, "money_in": 0}
     assert r["jane_handled_pct"] is None
     assert r["recent_conversations"] == [] and r["recent_orders"] == []
+    # a workspace with no plan is flagged so the overview can show a subscribe banner
+    assert r["subscription"]["active"] is False and r["subscription"]["status"] == "none"
+    assert r["subscription"]["message"]
