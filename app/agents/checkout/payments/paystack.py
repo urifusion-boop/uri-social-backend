@@ -81,7 +81,19 @@ class Paystack:
             body["bearer"] = "subaccount"         # the shop carries Paystack's own fee, as the price was worked out to cover
             if ask.split > 0:                     # Uri's cut off the top, into Uri's main account
                 body["transaction_charge"] = ask.split
-        data = await self._ok("POST", "/transaction/initialize", body)
+        try:
+            data = await self._ok("POST", "/transaction/initialize", body)
+        except PaymentError as e:
+            # The customer asked for one way to pay (say card) but the account can't process that
+            # channel right now — Paystack answers "No active channel to process transaction". Don't
+            # dead-end them: drop the single-channel limit and open the page with every way that IS
+            # live (transfer, USSD, …), so they still get a working page. The preferred channel comes
+            # back on its own the moment the account can process it.
+            if ask.method != ANY and "no active channel" in str(e).lower() and "channels" in body:
+                body.pop("channels", None)
+                data = await self._ok("POST", "/transaction/initialize", body)
+            else:
+                raise
         url = str(data.get("authorization_url") or "")
         if not url.startswith("https://"):
             raise PaymentError("/transaction/initialize: no authorization_url")
