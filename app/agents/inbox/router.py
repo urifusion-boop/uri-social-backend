@@ -778,6 +778,18 @@ async def get_setup_checklist(
     return await business.checklist(db, brand_ctx.get("brand_id"))
 
 
+@router.get("/overview")
+async def get_overview(
+    db: AsyncIOMotorDatabase = Depends(get_db_dependency),
+    brand_ctx: dict = Depends(get_active_brand_context),
+) -> dict:
+    """The Messaging Overview: counts, today's orders and money in, Jane's share of replies,
+    a 30-day activity series, the recent conversations and orders, setup state and the delivery
+    wallet — one read for the whole page, scoped to the caller's workspace."""
+    from . import overview
+    return await overview.overview(db, brand_ctx.get("brand_id"))
+
+
 @router.get("/rules")
 async def list_automation_rules(
     db: AsyncIOMotorDatabase = Depends(get_db_dependency),
