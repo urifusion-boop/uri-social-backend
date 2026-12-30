@@ -215,6 +215,26 @@ def test_the_shop_keeps_the_cart_after_the_order_is_placed_and_lets_you_add_more
     assert run(env.db.orders.count_documents({"source_ref": str(conv["_id"])})) == 1
 
 
+def test_add_more_on_the_order_shows_the_live_cart_and_can_change_or_clear_it(env):
+    """"Add more items" uses the same live cart as the shop link: it lists what's in the bag, lets you change a
+    quantity and empty it — all on the order's own token."""
+    w = wig(env, initial_quantity=9)
+    conv, token = chat(env)
+    bag = env.post(f"/shop/{token}/items", json={"item_id": w["id"], "quantity": 2, "key": "k1"}).json()["bag"]
+    otoken = bag["token"]
+
+    shown = env.get(f"/checkout/{otoken}/shop").json()["bag"]            # the order-page shop shows the cart
+    assert shown["count"] == 2 and len(shown["lines"]) == 1
+    line = shown["lines"][0]
+
+    changed = env.patch(f"/checkout/{otoken}/shop/items", json={"lines": [{"id": line["id"], "quantity": 5}]}).json()["bag"]
+    assert changed["count"] == 5
+    assert env.get(f"/shop/{token}").json()["bag"]["count"] == 5         # mirrors the real order
+
+    emptied = env.delete(f"/checkout/{otoken}/shop/items").json()["bag"]
+    assert emptied["count"] == 0 and emptied["lines"] == []
+
+
 def test_reopen_leaves_an_already_editable_order_as_it_is(env):
     from app.agents.orders import service as orders
     w = wig(env)
