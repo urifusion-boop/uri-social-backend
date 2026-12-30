@@ -192,3 +192,34 @@ def test_clearing_empties_the_whole_cart(env):
     assert bag["count"] == 0 and bag["lines"] == [] and bag["token"] == ""
     again = env.post(f"/shop/{token}/items", json={"item_id": w["id"], "quantity": 1, "key": "k3"}).json()["bag"]
     assert again["count"] == 1, "a fresh add starts a new cart"
+
+
+def test_the_shop_keeps_the_cart_after_the_order_is_placed_and_lets_you_add_more(env):
+    """The pain point: add items, reach the pay page (order placed, unpaid), go back to the shop link — the cart
+    is still there, and adding more reopens the SAME order instead of starting over."""
+    from app.agents.orders import service as orders
+    w = wig(env, initial_quantity=5)
+    conv, token = chat(env)
+    env.post(f"/shop/{token}/items", json={"item_id": w["id"], "quantity": 1, "key": "k1"})
+    order = run(env.db[ORDERS].find_one({"source_ref": str(conv["_id"])}))
+    run(orders.confirm(env.db, "b1", order["_id"], True, "customer"))        # place it: CONFIRMED, unpaid
+    assert run(env.db[ORDERS].find_one({"_id": order["_id"]}))["status"] == "confirmed"
+
+    bag = env.get(f"/shop/{token}").json()["bag"]                            # shop link still shows the cart
+    assert bag["count"] == 1 and len(bag["lines"]) == 1
+
+    env.post(f"/shop/{token}/items", json={"item_id": w["id"], "quantity": 1, "key": "k2"})
+    after = run(env.db[ORDERS].find_one({"_id": order["_id"]}))
+    assert after["status"] == "awaiting_customer"                            # reopened to editable
+    assert env.get(f"/shop/{token}").json()["bag"]["count"] == 2             # same order, now two
+    assert run(env.db.orders.count_documents({"source_ref": str(conv["_id"])})) == 1
+
+
+def test_reopen_leaves_an_already_editable_order_as_it_is(env):
+    from app.agents.orders import service as orders
+    w = wig(env)
+    conv, token = chat(env)
+    env.post(f"/shop/{token}/items", json={"item_id": w["id"], "quantity": 1, "key": "k1"})
+    order = run(env.db[ORDERS].find_one({"source_ref": str(conv["_id"])}))
+    same = run(orders.reopen(env.db, "b1", order["_id"], "customer"))
+    assert same["_id"] == order["_id"] and same["status"] in ("draft", "awaiting_customer")
