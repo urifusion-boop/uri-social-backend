@@ -719,6 +719,39 @@ async def cancel(db, business_id: str, order_id: str, reason: str, actor: str, r
     return order
 
 
+async def reopen(db, business_id: str, order_id: str, actor: str) -> dict:
+    """Put a placed-but-unpaid order back to editable, so the customer can add to it or change it before paying.
+    Releases the stock it was holding, calls off any rider and drops any pending payment page. Refuses the moment
+    money or real work is in it — then the customer cancels instead. Already-editable orders are returned as-is."""
+    order = await get_order(db, business_id, order_id)
+    if order["status"] in EDITABLE:
+        return order
+    if order["status"] != CONFIRMED:
+        raise OrderError(f"This order is {order['status']} and can't be changed now.", 409, "not_reopenable")
+    if order["paid_amount"] or order.get("payment_claimed_at") or order["payment_status"] == PAID:
+        raise OrderError("A payment has already started on this order, so it can't be changed. Cancel it instead.",
+                         409, "has_payment")
+    if order["fulfilment_status"] not in (NOT_STARTED, QUEUED) or any(
+            line["fulfilment_status"] in (FULFILLED, RETURNED) for line in order["lines"]):
+        raise OrderError("This order is already being prepared, so it can't be changed.", 409, "in_progress")
+    now = utcnow()
+    from app.agents.delivery import service as delivery
+    await delivery.call_off(db, order, "Customer reopened the order to change it", actor)
+    released, _ = await _release_lines(db, order, "Order reopened to edit", actor)
+    for pay in await db[PAYMENTS].find({"order_id": order_id, "status": PENDING}).to_list(50):
+        await mark_payment_failed(db, business_id, order_id, pay["reference"], actor)
+    order = await get_order(db, business_id, order_id)                       # re-read: payment status may have moved
+    for line in order["lines"]:
+        line["reservation_id"], line["fulfilment_status"] = None, NOT_STARTED
+    await db[ORDERS].update_one({"_id": order_id}, {
+        "$set": {"status": AWAITING_CUSTOMER, "lines": order["lines"], "fulfilment_status": NOT_STARTED,
+                 "payment_status": UNPAID, "payment_due_at": None, "updated_at": now},
+        "$unset": {"confirmed_at": "", "accepted_at": ""}})
+    order = await get_order(db, business_id, order_id)
+    await _log(db, order, "reopened", actor, {"released": released}, f"reopened:{order_id}:{now.timestamp()}")
+    return order
+
+
 async def waiting_for_ok(db, order: dict) -> list[dict]:
     """The lines held until the shop says yes (items set to "You confirm each order first"). Until then the
     customer isn't asked to pay (checkout's _awaiting_shop). [{line_id, name, reservation_id, until}]"""

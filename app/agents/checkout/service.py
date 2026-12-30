@@ -665,6 +665,13 @@ async def ask_cancel(db, token: str, raw: Any) -> dict:
     return saved
 
 
+async def reopen(db, token: str) -> dict:
+    """"Add more items" / going back from the pay page: put the placed-but-unpaid order back to editable, so the
+    customer keeps the same order instead of starting a new one. Refuses once a payment or real work is in it."""
+    order = await orders.get_by_token(db, token)
+    return await orders.reopen(db, order["business_id"], order["_id"], ACTOR)
+
+
 async def received(db, token: str, got: bool, note: Any = "") -> dict:
     """The customer's own answer on their order page: it arrived, or it hasn't."""
     order = await orders.get_by_token(db, token)
