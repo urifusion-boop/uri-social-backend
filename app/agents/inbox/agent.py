@@ -80,6 +80,10 @@ EXCLUSIONS = {
 # Intents an FAQ answer can settle. Support and complaints always need a person.
 # Every label but spam: answering spam only invites more of it.
 AUTO_INTENTS = tuple(i for i in INTENTS if i != "spam")
+# Clearly transactional intents: a confident reply to one of these is sent even while a Personal/Team
+# label suggestion waits for the owner (answer the safe part; the suggestion still waits). Casual or
+# personal chat is not here, so it keeps being held quietly until the owner decides.
+_ANSWER_DESPITE_SUGGESTION = ("purchase", "booking", "product_question")
 # Not a cap on customers: every message they send gets a reply. This only stops two bots answering
 # each other forever, so it counts only when the other side writes like one (_looks_automatic). A
 # customer buying something wrote 11 messages in an hour and was met with silence at their "Yes"
@@ -2026,10 +2030,14 @@ async def _process_inbound(db, workspace_id: str, conversation_id: str, message_
     missing = await business.note_asks(db, workspace_id, conversation_id, result["target"].get("text", ""), details)
     if "payments" in missing:
         send, reason = False, PAY_WITHOUT_DETAILS
-    # A Personal/Team suggestion waiting for the owner holds every reply, quietly: no holding line to
-    # the person (it may be a friend), just the draft for the owner.
+    # A Personal/Team suggestion waits for the owner (the writer may be a friend or a colleague). It no
+    # longer silences a clear, answerable customer question, though: a real customer going unanswered reads
+    # as being ignored, and a confident buying/product reply is safe to send even if the chat is later
+    # labelled. Jane answers that safe part (purchase, booking, a product question) and the suggestion keeps
+    # waiting for the owner; casual or personal chat, and anything that wasn't going to auto-send anyway,
+    # is still held quietly, with the suggestion as its reason.
     waiting = labels.pending_suggestion(fresh)
-    if waiting:
+    if waiting and not (send and cls["intent"] in _ANSWER_DESPITE_SUGGESTION):
         send, reason = False, labels.suggestion_text(waiting)
 
     if cls["intent"] == "spam" and settings["auto_reply_enabled"] and not (set(cls["exclusions"]) & _SERIOUS):
