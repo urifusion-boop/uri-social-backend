@@ -1418,7 +1418,11 @@ async def _shop_source(db, workspace_id: str, conv: dict) -> list[dict]:
     return [{"id": "business:shop", "label": "Business details · Shop page",
              "text": (f"Everything the business sells, with photos, descriptions and prices, is on this page: {url} "
                       "Share this link, exactly as written, when the customer wants to see what's available, browse, see "
-                      "more options or pictures, or asks for a catalogue or price list. They can add items to their order there."),
+                      "more options or pictures, or asks for a catalogue or price list. They can view the photos as a grid "
+                      "and tick the ones they want there, and they go into this order. To open the page already filtered to "
+                      "what they asked for, add '&q=' and the words for it to the end of the link, for example "
+                      f"{url}&q=silver%20wristwatch (spaces as %20). Use the filtered link when they asked for a particular "
+                      "kind, colour or design and there are several to look through; otherwise share the plain link."),
              "approved": True, "price_or_stock": False}]
 
 
