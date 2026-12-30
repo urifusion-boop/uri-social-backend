@@ -64,12 +64,32 @@ def _hide(value: str, keep: int = 4) -> str:
 
 # ── what the page shows ──────────────────────────────────────────────────────
 
+_HEX = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+
+
+def _brand_color(colors: Any) -> str:
+    """The shop's own colour for the public pages: the first brand colour dark enough to carry white
+    text, so a vendor's deep brand colour themes the page while a pale one leaves the default in place."""
+    for raw in colors or []:
+        c = str(raw or "").strip()
+        if not _HEX.match(c):
+            continue
+        h = c[1:]
+        if len(h) == 3:
+            h = "".join(ch * 2 for ch in h)
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        if (0.299 * r + 0.587 * g + 0.114 * b) / 255 <= 0.62:   # dark enough for white-on-colour
+            return f"#{h.lower()}"
+    return ""
+
+
 async def _shop(db, workspace_id: str) -> dict:
     from app.agents.inbox.agent import _brand_profile
     profile = await _brand_profile(db, workspace_id) or {}
     logo = str(profile.get("logo_url") or "")
     return {"name": str(profile.get("brand_name") or "").strip() or "The shop",
-            "logo": logo if logo.startswith(("https://", "http://")) else ""}
+            "logo": logo if logo.startswith(("https://", "http://")) else "",
+            "color": _brand_color(profile.get("brand_colors"))}
 
 
 async def _line(db, order: dict, line: dict, now: datetime) -> dict:
