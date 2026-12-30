@@ -394,3 +394,9 @@ def test_replies_read_like_a_person_typed_them():
     assert h("Our well-known 2-day delivery") == "Our well-known 2-day delivery"
     assert h("Account: 0123456789\nBank: GTBank") == "Account: 0123456789\nBank: GTBank"
     assert h("Thanks for reaching out!") == "Thanks for reaching out!"  # nothing else left: kept
+    # Common AI-sounding filler is dropped so the reply reads like a person, not a bot.
+    assert h("Thank you for your message! The bracelet is N4,000.") == "The bracelet is N4,000."
+    assert h("I'd be happy to help! We open at 9am.") == "We open at 9am."
+    assert h("No problem. Delivery to Lekki is N2,500.") == "Delivery to Lekki is N2,500."
+    assert h("I hope this message finds you well. Your order ships today.") == "Your order ships today."
+    assert h("Happy to help!") == "Happy to help!"  # nothing else left: kept

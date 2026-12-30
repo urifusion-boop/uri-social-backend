@@ -32,6 +32,7 @@ def test_the_check_is_asked_who_is_writing():
     ({"relationship": "team", "relationship_sure": 90}, "Kindly review the Vchain video before 5", "other", ("team", 90)),
     ({"relationship": "personal", "relationship_sure": 99}, "Hi", "engagement", ("unsure", 0)),        # a greeting can't show it
     ({"relationship": "personal", "relationship_sure": 99}, "I want to order 2 trays", "purchase", ("unsure", 0)),
+    ({"relationship": "personal", "relationship_sure": 95}, "how much is the bracelet?", "product_question", ("unsure", 0)),
     ({"relationship": "team", "relationship_sure": 99}, "my order never came", "complaint", ("unsure", 0)),
     ({"relationship": "boss", "relationship_sure": "x"}, "hello there friend", "engagement", ("unsure", 0)),
     ({}, "how much is it", "product_question", ("unsure", 0)),

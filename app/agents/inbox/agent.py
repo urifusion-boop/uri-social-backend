@@ -631,15 +631,17 @@ RELATIONSHIPS = ("customer", "personal", "team", "unsure")
 
 
 def _relationship(data: dict, text: str, intent: str) -> dict:
-    """Who is writing. A greeting can't show it, and someone buying, booking or complaining is a customer
-    whatever the model thought, so neither can lead to a chat being labelled personal or team."""
+    """Who is writing. A greeting can't show it, and someone buying, booking, asking about a product or
+    price, or complaining is behaving as a customer whatever the model thought, so none of those can lead to
+    a chat being labelled personal or team (that over-flagged real buyers as friends)."""
     said = str(data.get("relationship") or "").strip().lower()
     rel = said if said in RELATIONSHIPS else "unsure"
     try:
         sure = max(0, min(100, int(data.get("relationship_sure") or 0)))
     except (TypeError, ValueError):
         sure = 0
-    if rel in ("personal", "team") and (is_greeting(text) or intent in ("purchase", "booking", "complaint", "support")):
+    if rel in ("personal", "team") and (
+            is_greeting(text) or intent in ("purchase", "booking", "product_question", "complaint", "support")):
         rel, sure = "unsure", 0
     return {"relationship": rel, "relationship_sure": sure}
 
@@ -1010,10 +1012,15 @@ _POINTS_BACK = re.compile(
 _SENTENCE = re.compile(r"[^.!?\n]+[.!?]*")
 # Filler a person texting wouldn't write. Only whole sentences, and only when something real is left.
 _FILLER = re.compile(
-    r"^\s*(certainly|absolutely|of course|great question|good question|sure thing)[!.,]?\s*$"
-    r"|^\s*(i hope (this|that) helps|feel free to [^.!?]*|let me know if you have any (other|more|further) questions?"
-    r"|thank you for reaching out( to us)?|thanks for reaching out( to us)?)[.!]?\s*$", re.I)
-_FILLER_LEAD = re.compile(r"^\s*(certainly|absolutely|great question|good question)[!,.]\s+", re.I)
+    r"^\s*(certainly|absolutely|of course|great question|good question|sure thing|no problem|happy to help)[!.,]?\s*$"
+    r"|^\s*(i hope (this|that) (helps|message finds you well)|feel free to [^.!?]*"
+    r"|let me know if you have any (other|more|further) questions?"
+    r"|i('?d| would| am|'?m)?\s*(be\s+)?(more than\s+)?(happy|glad|delighted)\s+to\s+(help|assist)[^.!?]*"
+    r"|thank you for reaching out( to us)?|thanks for reaching out( to us)?"
+    r"|thank you for your (message|enquiry|inquiry|patience|interest)[^.!?]*"
+    r"|thanks for your (message|enquiry|inquiry|patience|interest)[^.!?]*)[.!]?\s*$", re.I)
+_FILLER_LEAD = re.compile(
+    r"^\s*(certainly|absolutely|great question|good question|of course|sure thing|no problem)[!,.]\s+", re.I)
 
 
 def points_back(reply: str) -> bool:
