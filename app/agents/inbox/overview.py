@@ -141,15 +141,42 @@ async def overview(db, business_id: str) -> dict:
             if i is not None:
                 conv_series[i] += 1
 
+    # customer name lives on the order (order["customer"]["name"]); when the chat
+    # never captured it, fall back to the linked conversation's contact identity —
+    # the same place the inbox and recent-conversation names come from.
+    recent_order_src = orders[:RECENT]
+    conv_by_id = {str(c["_id"]): c for c in convs}
+    missing_ids = set()
+    for o in recent_order_src:
+        if not (o.get("customer") or {}).get("name"):
+            conv = conv_by_id.get(o.get("source_ref") or "")
+            cid = conv.get("contact_identity_id") if conv else None
+            if cid and cid not in names:
+                missing_ids.add(cid)
+    if missing_ids:
+        from bson import ObjectId
+        oids = [ObjectId(i) for i in missing_ids if ObjectId.is_valid(i)]
+        async for ident in db[IDENTITIES].find({"_id": {"$in": oids}}):
+            names[str(ident["_id"])] = ident.get("display_name") or ""
+
+    def _order_customer(o: dict) -> str:
+        nm = (o.get("customer") or {}).get("name") or ""
+        if not nm:
+            conv = conv_by_id.get(o.get("source_ref") or "")
+            cid = conv.get("contact_identity_id") if conv else None
+            if cid:
+                nm = names.get(cid, "") or ""
+        return nm
+
     recent_orders = [{
         "id": str(o["_id"]),
         "number": o.get("order_number") or "",
-        "customer": o.get("customer_name") or "",
+        "customer": _order_customer(o),
         "amount": o.get("paid_amount") or o.get("total_amount") or o.get("total") or 0,
         "currency": o.get("currency") or "NGN",
         "tag": _order_tag(o),
         "at": o.get("created_at"),
-    } for o in orders[:RECENT]]
+    } for o in recent_order_src]
 
     # ---- compliance cases that need the shop ----
     compliance = 0
