@@ -7,11 +7,14 @@ import pytest
 from mongomock_motor import AsyncMongoMockClient
 
 from app.agents.catalog.models import utcnow
+from bson import ObjectId
+
 from app.agents.inbox import overview
-from app.agents.inbox.entities import CONVERSATIONS, MESSAGES
+from app.agents.inbox.entities import CONVERSATIONS, IDENTITIES, MESSAGES
 from app.agents.orders.models import ORDERS
 
 WS = "ws-overview"
+ZINO = ObjectId()  # a contact identity whose name the order never stored
 
 
 async def _seed(db):
@@ -25,11 +28,13 @@ async def _seed(db):
                           "opened_at": now, "last_at": now}],
          "last_activity_at": now, "created_at": today},
         {"_id": "c-done", "workspace_id": WS, "status": "open", "platform": "facebook",
+         "contact_identity_id": str(ZINO),
          "last_activity_at": now, "created_at": now - timedelta(days=5)},
         {"_id": "c-closed", "workspace_id": WS, "status": "closed",
          "last_activity_at": now, "created_at": today},
     ]
     await db[CONVERSATIONS].insert_many(convs)
+    await db[IDENTITIES].insert_one({"_id": ZINO, "display_name": "Zino"})
     # replies in the last 7 days: 3 by Jane, 1 by a human → 75% handled
     msgs = [
         {"conversation_id": "c-wait", "direction": "outbound", "actor_id": "uri-agent", "received_at": now, "text": "Hi!"},
@@ -41,9 +46,12 @@ async def _seed(db):
     await db[MESSAGES].insert_many(msgs)
     orders = [
         {"_id": "o-paid-today", "business_id": WS, "source": "onebox", "created_at": today,
-         "paid_amount": 2_400_000, "status": "completed", "order_number": "44", "customer_name": "Tunde", "currency": "NGN"},
+         "paid_amount": 2_400_000, "status": "completed", "order_number": "44",
+         "customer": {"name": "Tunde"}, "currency": "NGN"},
+        # no name stored on this order — it must be resolved from its conversation's identity
         {"_id": "o-draft-today", "business_id": WS, "source": "onebox", "created_at": today,
-         "paid_amount": 0, "status": "draft", "order_number": "45", "currency": "NGN"},
+         "paid_amount": 0, "status": "draft", "order_number": "45",
+         "source_ref": "c-done", "customer": {"name": ""}, "currency": "NGN"},
         {"_id": "o-old-paid", "business_id": WS, "source": "onebox", "created_at": long_ago,
          "paid_amount": 1_000_000, "status": "completed", "order_number": "40", "currency": "NGN"},
         {"_id": "o-test", "business_id": WS, "source": "onebox", "created_at": today,
@@ -81,6 +89,9 @@ async def test_overview_activity_series_and_lists():
     tags = {c["tag"] for c in r["recent_conversations"]}
     assert "waiting" in tags and "team" in tags
     assert r["recent_orders"][0]["number"]                 # newest first, carries its number
+    by_num = {o["number"]: o for o in r["recent_orders"]}
+    assert by_num["44"]["customer"] == "Tunde"             # name stored on the order
+    assert by_num["45"]["customer"] == "Zino"              # name resolved from the conversation's identity
     assert r["wallet"]["low"] is True                      # empty balance is flagged low
     assert r["setup"]["total"] >= 1                        # the Jane-ready checklist came through
 
