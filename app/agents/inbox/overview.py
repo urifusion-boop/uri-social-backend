@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import timedelta
 
 from app.agents.catalog.models import utcnow
-from app.agents.inbox import business, labels, team_topics
+from app.agents.inbox import business, labels, onebox, team_topics
 from app.agents.inbox.entities import CONVERSATIONS, IDENTITIES, MESSAGES, Direction
 from app.agents.orders.models import CANCELLED, COMPLETED, FULFILLED, ORDERS
 
@@ -200,6 +200,12 @@ async def overview(db, business_id: str) -> dict:
     except Exception:  # pragma: no cover
         setup = {"items": [], "done": 0, "total": 0, "asked": []}
 
+    # ---- Onebox plan (so the overview can warn when AI replies aren't covered) ----
+    try:
+        subscription = await onebox.standing(db, business_id)
+    except Exception:  # pragma: no cover
+        subscription = {"status": "unknown", "active": True, "plan": "", "message": ""}
+
     return {
         "currency": "NGN",
         "counts": {
@@ -230,4 +236,5 @@ async def overview(db, business_id: str) -> dict:
             "currency": "NGN",
             "low": wallet_balance < WALLET_LOW_KOBO,
         },
+        "subscription": subscription,
     }

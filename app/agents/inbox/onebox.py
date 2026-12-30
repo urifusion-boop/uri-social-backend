@@ -420,6 +420,37 @@ async def commit(db, ws: str, res: Optional[dict], provider_message_id: str) -> 
 
 # ── Usage, warnings ──────────────────────────────────────────────────────────
 
+async def standing(db, ws: str, at: Optional[datetime] = None) -> dict:
+    """A read-only summary of the workspace's Onebox plan for the overview: whether AI replies are
+    covered right now, the plan name, when the period ends, and how much allowance is left. It never
+    starts a trial, so merely opening the overview changes nothing.
+
+    active is False when the plan has expired, there is none at all, or the month's allowance is used
+    up — the three states that stop Jane replying and that the overview must warn about."""
+    at = at or _now()
+    sub = await get_subscription(db, ws, create_trial=False)
+    if not sub:
+        return {"status": "none", "active": False, "plan": "", "allowance": 0, "used": 0,
+                "remaining": 0, "ends_at": None, "exhausted": False, "message": REASONS["no_subscription"]}
+    status = sub.get("status") or "expired"
+    end = _aware(sub.get("period_end"))
+    allowance, used = int(sub.get("allowance") or 0), int(sub.get("used") or 0)
+    remaining = max(0, allowance - used)
+    expired = status == "expired" or bool(end and at >= end)
+    exhausted = allowance > 0 and used >= allowance
+    active = not expired and not exhausted and status in ("active", "trial")
+    message = REASONS["no_subscription"] if expired else (REASONS["quota"] if exhausted else "")
+    return {
+        "status": "expired" if expired else status,      # trial | active | expired
+        "active": active,
+        "plan": sub.get("name") or sub.get("plan_name") or "",
+        "allowance": allowance, "used": used, "remaining": remaining,
+        "ends_at": end.isoformat() if end else None,
+        "exhausted": exhausted,
+        "message": message,
+    }
+
+
 async def usage(db, ws: str) -> dict:
     """What the workspace dashboard shows."""
     cfg = await get_config(db)

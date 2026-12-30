@@ -300,3 +300,40 @@ def test_usage_still_loads_when_the_new_trial_row_cannot_be_read_back():
 
     out = run(onebox.usage(Lagging(db), "fresh-ws"))
     assert out["plan_id"] == "trial" and out["allowance"] > 0 and out["used"] == 0
+
+
+# ── standing(): the read-only plan summary the Messaging Overview shows ───────
+
+def test_standing_warns_when_there_is_no_plan_at_all():
+    db = make_db()
+    st = run(onebox.standing(db, WS))                 # never acted, no trial created
+    assert st["status"] == "none" and st["active"] is False
+    assert "subscribe" in st["message"].lower()
+    # it must not have created a trial just by looking
+    assert run(db[onebox.SUBSCRIPTIONS].find_one({"workspace_id": WS})) is None
+
+
+def test_standing_is_active_on_a_live_plan():
+    db = make_db()
+    subscribe(db, allowance=300, plan="starter")
+    st = run(onebox.standing(db, WS))
+    assert st["active"] is True and st["status"] == "active"
+    assert st["plan"] == "Starter" and st["allowance"] == 300 and st["remaining"] == 300 and st["ends_at"]
+    assert st["message"] == ""
+
+
+def test_standing_warns_when_the_plan_has_expired():
+    db = make_db()
+    subscribe(db)
+    run(db[onebox.SUBSCRIPTIONS].update_one({"workspace_id": WS}, {"$set": {"status": "expired"}}))
+    st = run(onebox.standing(db, WS))
+    assert st["active"] is False and st["status"] == "expired" and "subscribe" in st["message"].lower()
+
+
+def test_standing_warns_when_the_months_allowance_is_used_up():
+    db = make_db()
+    subscribe(db, allowance=10)
+    run(db[onebox.SUBSCRIPTIONS].update_one({"workspace_id": WS}, {"$set": {"used": 10}}))
+    st = run(onebox.standing(db, WS))
+    assert st["active"] is False and st["exhausted"] is True and st["remaining"] == 0
+    assert "allowance" in st["message"].lower()
