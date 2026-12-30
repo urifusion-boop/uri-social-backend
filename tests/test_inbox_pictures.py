@@ -274,7 +274,61 @@ def test_catalog_sources_carry_the_main_photo(db, monkeypatch):
     monkeypatch.setattr(ai_tools, "customer_message", lambda item, res: "In stock.")
     src = run(ai_tools.catalog_sources(db, WS, "do you have the ginger bone straight wig"))
     wig = next(s for s in src if s["id"] == "catalog:wig1")
-    assert wig["picture"] == WIG and "photo of this item can be sent" in wig["text"]
+    assert wig["picture"] == WIG and wig["pictures"][0]["url"] == WIG
+    # the wig has two photos, so the source lists them as sendable ids, not just the main one
+    assert "show_pictures" in wig["text"] and "catalog:wig1#1" in wig["text"]
+
+
+# ── Jane can send every colour/design, and the exact one a customer asks for ─────────────────────
+
+GOLD = "https://cdn.example.com/catalog/watch-gold.jpg"
+SILVER = "https://cdn.example.com/catalog/watch-silver.jpg"
+
+
+def test_image_labels_are_flexible_and_optional():
+    from app.agents.catalog.models import normalize_item
+    base = {"name": "Female wristwatch", "item_type": "physical", "category": "Watches",
+            "description": "Classic female wristwatch.", "price": 15000, "currency": "NGN",
+            "images": [GOLD, SILVER]}
+    # a list aligned to the images, or a dict by position — both work, and a vendor may label just some
+    assert normalize_item({**base, "image_labels": ["gold", "silver"]})["image_labels"] == {"0": "gold", "1": "silver"}
+    assert normalize_item({**base, "image_labels": {"1": "silver"}})["image_labels"] == {"1": "silver"}
+    assert normalize_item(base)["image_labels"] == {}      # none is fine
+
+
+def test_every_photo_is_exposed_with_its_label():
+    item = {"_id": "w1", "name": "Female wristwatch", "price": 15000, "currency": "NGN",
+            "images": [GOLD, SILVER], "image_labels": {"0": "gold", "1": "silver"}}
+    entries = pictures.item_photo_entries(item)
+    assert [e["url"] for e in entries] == [GOLD, SILVER]
+    assert [e["label"] for e in entries] == ["gold", "silver"]
+    note = pictures.photo_source_note("w1", entries)
+    # both photos are listed as sendable ids, tagged with their colour
+    assert "catalog:w1 (gold)" in note and "catalog:w1#1 (silver)" in note
+    # a single photo keeps the simple wording; none says there is none
+    assert "catalog:" not in pictures.photo_source_note("w1", entries[:1])
+    assert "none yet" in pictures.photo_source_note("w1", [])
+
+
+def test_jane_sends_the_colour_the_customer_asked_for():
+    item = {"_id": "w1", "name": "Female wristwatch", "price": 15000, "currency": "NGN",
+            "images": [GOLD, SILVER], "image_labels": {"0": "gold", "1": "silver"}}
+    src = {"id": "catalog:w1", "label": "Catalog · Female wristwatch", "approved": True,
+           "price_or_stock": False, "text": "", "item_id": "w1", "item_name": "Female wristwatch",
+           "picture": GOLD, "pictures": pictures.item_photo_entries(item), "caption": "Female wristwatch"}
+    known = {src["id"]: src}
+    for i, pic in enumerate(src["pictures"]):
+        if i:
+            known[f"catalog:w1#{i}"] = {"id": f"catalog:w1#{i}", "approved": True, "price_or_stock": False,
+                                        "item_id": "w1", "item_name": "Female wristwatch", "picture": pic["url"],
+                                        "caption": f"Female wristwatch — {pic['label']}"}
+    # the model picks the silver id — the silver photo is sent, not the main gold one
+    out = agent._pictures_to_show(["catalog:w1#1"], {}, known)
+    assert [p["url"] for p in out] == [SILVER]
+    assert out[0]["item_id"] == "w1" and "silver" in out[0]["caption"]
+    # "show me both" → both colours, main first
+    both = agent._pictures_to_show(["catalog:w1", "catalog:w1#1"], {}, known)
+    assert [p["url"] for p in both] == [GOLD, SILVER]
 
 
 # ── Improvements: every photo of an item, narrowing by look, skipping receipts, team uploads ────

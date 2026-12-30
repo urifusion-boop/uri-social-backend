@@ -163,6 +163,27 @@ def _flag(value: Any) -> bool:
     return value is True or str(value).strip().lower() in ("true", "1", "yes", "y")
 
 
+def _image_labels(value: Any) -> dict:
+    """Per-photo labels keyed by the photo's position as a string ("0", "1", ...). Accepts a dict
+    ({"1": "silver"}) or a list aligned to the images (["gold", "silver"]); empties are dropped, so a
+    vendor can label just the photos that matter. Up to 10, each 60 chars."""
+    out: dict = {}
+    if isinstance(value, dict):
+        pairs = value.items()
+    elif isinstance(value, (list, tuple)):
+        pairs = enumerate(value)
+    else:
+        return out
+    for k, v in pairs:
+        key = str(k).strip()
+        label = str(v or "").strip()[:60]
+        if key.isdigit() and label:
+            out[key] = label
+        if len(out) >= 10:
+            break
+    return out
+
+
 # ── availability configuration, per model ────────────────────────────────────
 
 def normalize_config(kind: str, raw: Optional[dict]) -> dict:
@@ -256,6 +277,10 @@ def normalize_item(raw: dict, existing: Optional[dict] = None) -> dict:
         "attributes": {str(k).strip()[:40]: str(v).strip()[:120]
                        for k, v in list(attrs.items())[:30] if str(k).strip() and str(v).strip()},
         "images": [u for u in _strings(merged.get("images"), 10, 600) if u.startswith(("http://", "https://", "/"))],
+        # Optional, flexible note on what each photo shows ("gold", "silver", "back view"), keyed by the
+        # photo's position. A vendor may label some, all or none; Jane uses any labels to send the exact
+        # colour or design a customer asks for.
+        "image_labels": _image_labels(merged.get("image_labels")),
         "sku": sku,
         "pricing_model": pricing, "price": price, "currency": currency,
         "availability_type": availability, "availability_config": config,
@@ -283,7 +308,7 @@ def normalize_item(raw: dict, existing: Optional[dict] = None) -> dict:
 
 
 _ITEM_FIELDS = {
-    "name", "description", "item_type", "category", "images", "sku", "tags", "attributes",
+    "name", "description", "item_type", "category", "images", "image_labels", "sku", "tags", "attributes",
     "pricing_model", "price", "currency",
     "availability_type", "availability_source", "external_provider", "status", "sales_notes", "cost_price",
     "requires_confirmation", "reservation_minutes", "confirmation_hours", "billing_interval", "plan_features",

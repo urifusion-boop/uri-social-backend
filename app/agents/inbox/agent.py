@@ -953,7 +953,7 @@ def plain_links(text: str) -> str:
     return re.sub(r"\[([^\]\n]*)\]\((https?://[^\s)]+)\)", plain, text)
 
 
-PHOTO_RULE = """   - Photos: a catalog source that says "Photo: the business's photo of this item can be sent" has a real photo. When the customer asks to see something, asks for a picture, or asks whether the business has what their own photo shows and a catalog source is that item, put that source's id in show_pictures (the photo is sent right after your reply, with its name and price) and write the reply as if handing it over ("Here's the ginger bone straight"). Never say the team will send a photo when one can be sent, and never offer one for an item whose source says there is no photo: say there's no photo of it yet. When they ask for a photo you already sent ("send it again", "show me again"), send it again the same way: never tell them to scroll up or look earlier in the chat. At most 3 items.
+PHOTO_RULE = """   - Photos: a catalog source that says "Photo: the business's photo of this item can be sent" has a real photo. When the customer asks to see something, asks for a picture, or asks whether the business has what their own photo shows and a catalog source is that item, put that source's id in show_pictures (the photo is sent right after your reply, with its name and price) and write the reply as if handing it over ("Here's the ginger bone straight"). Some catalog sources say "Photos: N available" and list several ids (catalog:ID, catalog:ID#1, catalog:ID#2…) with a label for each (a colour, design or view): when the customer asks to see the designs, colours or variations, or asks for a specific one ("the silver one", "do you have it in black"), put the id(s) whose label matches what they asked for in show_pictures — send the matching one, or several so they can compare — never just the main photo when they asked for a different colour or design. Never say the team will send a photo when one can be sent, and never offer one for an item whose source says there is no photo: say there's no photo of it yet. When they ask for a photo you already sent ("send it again", "show me again"), send it again the same way: never tell them to scroll up or look earlier in the chat. At most 3 photos in one reply.
 """
 PHOTO_FIELD = ', "show_pictures": [catalog source ids whose photo to send after the reply; [] unless a photo helps or was asked for]'
 
@@ -969,7 +969,8 @@ def _pictures_to_show(value: Any, short: dict, known: dict) -> list[dict]:
         if not sid.startswith("catalog:") or not src.get("picture") or sid in seen:
             continue
         seen.add(sid)
-        out.append({"item_id": str(src.get("item_id") or sid.split(":", 1)[1]), "name": src.get("item_name") or "",
+        out.append({"item_id": str(src.get("item_id") or sid.split(":", 1)[1].split("#", 1)[0]),
+                    "name": src.get("item_name") or "",
                     "url": src["picture"], "caption": src.get("caption") or src.get("item_name") or ""})
         if len(out) >= MAX_PER_REPLY:
             break
@@ -1117,6 +1118,19 @@ async def draft_reply(text: str, history: list[dict], sources: list[dict], kind:
     data = await llm(system, json.dumps(payload))
 
     known = {s["id"]: s for s in sources}
+    # A catalog item can carry several photos (colours, designs, angles). Each one past the first is a
+    # sendable picture under its own id (catalog:<item_id>#1, #2…), so Jane can send the exact colour a
+    # customer asks for, or a few to compare, not only the main shot.
+    for s in sources:
+        for i, pic in enumerate(s.get("pictures") or []):
+            if i == 0 or not pic.get("url"):
+                continue
+            label = (pic.get("label") or "").strip()
+            known[f"{s['id']}#{i}"] = {
+                "id": f"{s['id']}#{i}", "approved": True, "price_or_stock": False,
+                "label": s.get("label", ""), "text": "", "item_id": s.get("item_id", ""),
+                "item_name": s.get("item_name", ""), "picture": pic["url"],
+                "caption": f"{s.get('caption') or s.get('item_name') or ''}{f' — {label}' if label else ''}".strip(" —")}
     asked = [short.get(str(c).strip(), str(c).strip()) for c in (data.get("cited") or [])]
     # Conversation rules Jane said she followed count as cited (instructions.py). Only ids that
     # exist: a garbled rule id mustn't mark the whole reply as invented.
