@@ -68,6 +68,26 @@ def _image(item: dict) -> str:
     return next((u for u in item.get("images") or [] if str(u).startswith(("https://", "http://"))), "")
 
 
+def _labels(item: dict, ways: list[dict]) -> list[str]:
+    """The colour/design words for this item, for the picker's filter chips and scoped search: the
+    vendor's photo labels, any colour attribute, and the option names. Deduped, lowercase."""
+    out: list[str] = []
+    for v in (item.get("image_labels") or {}).values():
+        s = str(v or "").strip().lower()
+        if s and s not in out:
+            out.append(s)
+    for k, v in (item.get("attributes") or {}).items():
+        if str(k).strip().lower() in ("colour", "color"):
+            s = str(v or "").strip().lower()
+            if s and s not in out:
+                out.append(s)
+    for w in ways:
+        s = str((w.get("variant") or {}).get("name") or "").strip().lower()
+        if s and s not in out:
+            out.append(s)
+    return out[:12]
+
+
 async def listing(db, business_id: str) -> list[dict]:
     """Every active item with a price, newest changes first, sold-out ones last. No stock counts."""
     from app.agents.catalog.items import effective_price, list_variants
@@ -95,6 +115,7 @@ async def listing(db, business_id: str) -> list[dict]:
             "from_price": len({w["price"] for w in ways}) > 1,
             "options": [{"id": w["variant"]["_id"], "name": w["variant"].get("name") or "", "price": to_minor(w["price"])}
                         for w in ways if w["variant"]],
+            "labels": _labels(item, ways),
             "sold_out": not ways,
             "needs_time": item.get("availability_type") in checkout.TIMED,
         })

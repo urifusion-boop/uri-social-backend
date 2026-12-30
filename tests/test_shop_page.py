@@ -97,6 +97,17 @@ def test_an_item_with_options_needs_one_chosen(env):
     assert res.status_code == 200 and res.json()["bag"]["items_total"] == 4_220_000
 
 
+def test_the_picker_exposes_colour_and_design_labels_for_filtering(env):
+    # the grid picker's filter chips and scoped links come from the vendor's photo labels, a colour
+    # attribute and the option names — all surfaced on the listing
+    w = wig(env, image_labels={"0": "silver"}, attributes={"colour": "ash"}, initial_quantity=None)
+    env.post(f"/catalog/items/{w['id']}/variants",
+             json={"name": "Rose gold", "attributes": {"finish": "rose"}, "price": 50000, "initial_quantity": 1, "sku": "RG"})
+    _, token = chat(env)
+    one = env.get(f"/shop/{token}").json()["items"][0]
+    assert "silver" in one["labels"] and "ash" in one["labels"] and "rose gold" in one["labels"]
+
+
 def test_a_bad_link_or_paused_checkout_says_so(env):
     assert env.get("/shop/nope").status_code == 404
     w = wig(env)
