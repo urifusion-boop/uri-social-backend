@@ -152,6 +152,19 @@ def test_a_retry_reuses_the_subaccount_already_made_instead_of_making_a_duplicat
     assert len(env.paystack.subaccounts) == 1, "no duplicate sub-account"
 
 
+def test_unlinking_forgets_the_account_so_a_fresh_one_can_be_linked(env):
+    online(env)                                            # linked to ACCT_shop1
+    assert env.get("/checkout-settings/payouts").json()["linked"]
+    gone = env.delete("/checkout-settings/payouts")
+    assert gone.status_code == 200
+    v = gone.json()
+    assert not v["on"] and not v["linked"] and v["account_number"] == "" and v["account_name"] == ""
+    payout = run(env.db[accounts.PAYOUTS].find_one({"workspace_id": "b1"}))
+    assert payout["payee"] == "" and payout["bank_code"] == "", "the account is forgotten"
+    got = online(env)                                      # a fresh account can be linked again
+    assert got["on"] and got["linked"]
+
+
 def test_an_account_paystack_wont_link_still_works_in_test_mode(env):
     env.paystack.linking = False
     got = online(env)

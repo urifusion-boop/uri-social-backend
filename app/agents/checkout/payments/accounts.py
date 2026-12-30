@@ -96,6 +96,15 @@ async def save(db, business_id: str, body: Any, shop: str, actor: str) -> None:
         "$push": {"history": {"$each": [change], "$slice": -20}}}, upsert=True)
 
 
+async def unlink(db, business_id: str, actor: str) -> None:
+    """Forget the business's account entirely so it can link a fresh one. Online payments go off and nothing is
+    taken until a new account is linked. The Paystack sub-account is left in place, to be reused if the same
+    account is linked again."""
+    await db[PAYOUTS].update_one({"workspace_id": business_id}, {"$set": {
+        "on": False, "payee": "", "bank_code": "", "account_number": "", "account_name": "", "problem": "",
+        "link_tried_at": None, "updated_at": utcnow(), "updated_by": actor}}, upsert=True)
+
+
 async def resolve(bank_code: str, account_number: str) -> dict:
     """The real name on a bank account, for the screen to fill in as the person types the number. Empty name
     when the payment company can't look names up, so the person types it themselves."""
