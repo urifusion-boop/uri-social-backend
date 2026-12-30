@@ -454,3 +454,16 @@ def test_replies_read_like_a_person_typed_them():
     assert h("No problem. Delivery to Lekki is N2,500.") == "Delivery to Lekki is N2,500."
     assert h("I hope this message finds you well. Your order ships today.") == "Your order ships today."
     assert h("Happy to help!") == "Happy to help!"  # nothing else left: kept
+
+
+def test_a_link_is_never_broken_by_tidying_the_reply():
+    # A buy link mangled into "www. urisocial. com/shop/? s=…" opened nothing (30 Dec 2026).
+    h = agent.human_text
+    shop = "https://www.urisocial.com/shop/?s=zYd9gliZwUw23wSaf9Tjp-7P"
+    out = h(f"You can browse what we have here: {shop}. The items you pick go into your order.")
+    assert shop in out and "www. uri" not in out and "? s=" not in out
+    # A bare www. link and an order link survive too, and filler is still dropped around them.
+    assert h("Great question! Pay here https://www.urisocial.com/order/?t=abc-123 and you're set.") == \
+        "Pay here https://www.urisocial.com/order/?t=abc-123 and you're set."
+    assert h("See www.urisocial.com/shop/?s=tok for the range.") == \
+        "See www.urisocial.com/shop/?s=tok for the range."
