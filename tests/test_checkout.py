@@ -59,7 +59,7 @@ def test_the_link_opens_without_an_account_and_shows_the_live_bag(env):
     res = env.get(url)
     got = res.json()
     assert res.headers["cache-control"] == "no-store"
-    assert got["shop"] == {"name": "Naya Hair", "logo": "https://x/logo.png"} and got["total"] == 4_500_000
+    assert got["shop"] == {"name": "Naya Hair", "logo": "https://x/logo.png", "color": ""} and got["total"] == 4_500_000
     assert got["lines"][0]["image"] == "https://x/shoe.jpg" and got["lines"][0]["max_quantity"] == 2 and got["can_place"]
     assert not {"business_id", "internal_notes", "public_token", "checkout_key"} & set(got)
     assert env.get("/checkout/nope").status_code == 404
@@ -303,3 +303,13 @@ def test_jane_adds_the_real_link_and_never_a_retyped_one(env):
 def test_no_web_address_means_no_link(env, monkeypatch):
     monkeypatch.setattr(links.settings, "WEB_APP_URL", "")
     assert links.checkout_link({"public_token": "abc"}) == ""
+
+
+def test_brand_colour_picks_the_first_dark_enough_hex():
+    # A deep brand colour themes the public pages; a pale one is skipped so white text stays readable.
+    assert checkout._brand_color(["#C2185B"]) == "#c2185b"
+    assert checkout._brand_color(["#FFFEF2", "#C2185B"]) == "#c2185b"   # skip near-white, take the real one
+    assert checkout._brand_color(["#03a"]) == "#0033aa"                 # 3-digit hex expands
+    assert checkout._brand_color(["nope", "#1B7F3B"]) == "#1b7f3b"      # ignore junk
+    assert checkout._brand_color(["#FFFEF2", "#EEEEEE"]) == ""          # all too light: no theme
+    assert checkout._brand_color([]) == "" and checkout._brand_color(None) == ""
