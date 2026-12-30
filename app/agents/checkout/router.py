@@ -184,6 +184,17 @@ async def cancel(token: str, response: Response, body: dict = Body(...), x_check
         _fail(e)
 
 
+@router.post("/{token}/reopen")
+async def reopen(token: str, response: Response, x_checkout_key: str = Header(default=""),
+                 db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:
+    """"Add more items" from the pay page: reopen a placed-but-unpaid order so it can be changed again."""
+    _private(response)
+    try:
+        return await service.view(db, await service.reopen(db, token), x_checkout_key)
+    except OrderError as e:
+        _fail(e)
+
+
 @router.post("/{token}/pay")
 async def pay(token: str, response: Response, body: dict = Body(...), x_checkout_key: str = Header(default=""),
               db: AsyncIOMotorDatabase = Depends(_db_ready)) -> dict:

@@ -12,7 +12,7 @@ from app.agents.catalog.items import get_item
 from app.agents.catalog.models import ITEMS, CatalogError, utcnow
 from app.agents.inbox.entities import CONVERSATIONS
 from app.agents.orders import service as orders
-from app.agents.orders.models import EDITABLE, MAX_LINES, ORDERS, OrderError, to_minor
+from app.agents.orders.models import CONFIRMED, EDITABLE, MAX_LINES, ORDERS, PAID, OrderError, to_minor
 
 from . import service as checkout, switches
 from .chat_buttons import _bag, options
@@ -212,11 +212,31 @@ async def _into(db, bag: dict, raw: dict, quantity: int, key: str) -> dict:
 
 # ── from the chat's own link ─────────────────────────────────────────────────
 
+async def _current(db, business_id: str, cid: str) -> Optional[dict]:
+    """The order this chat is building — editable, or placed but not yet paid — so the shop keeps showing the same
+    cart after the customer has reached the pay page, instead of starting them over."""
+    editable = await _bag(db, business_id, cid)
+    if editable:
+        return editable
+    return await db[ORDERS].find_one(
+        {"business_id": business_id, "source": "onebox", "source_ref": cid, "status": CONFIRMED,
+         "payment_status": {"$ne": PAID}, "paid_amount": 0, "payment_claimed_at": {"$exists": False}},
+        sort=[("created_at", -1)])
+
+
+async def _for_editing(db, business_id: str, cid: str) -> Optional[dict]:
+    """The chat's order, ready to change: a placed-but-unpaid one is reopened first so adding keeps the same cart."""
+    order = await _current(db, business_id, cid)
+    if order and order["status"] not in EDITABLE:
+        order = await orders.reopen(db, business_id, order["_id"], checkout.ACTOR)
+    return order
+
+
 async def view(db, token: str) -> dict:
     conv = await _conversation(db, token)
     business_id = conv["workspace_id"]
     return {"shop": await checkout._shop(db, business_id), "items": await listing(db, business_id),
-            "bag": await _bag_summary(db, await _bag(db, business_id, str(conv["_id"]))),
+            "bag": await _bag_summary(db, await _current(db, business_id, str(conv["_id"]))),
             "stopped": await _stopped(db, business_id, conv.get("platform", ""))}
 
 
@@ -229,7 +249,7 @@ async def add(db, token: str, body: Any) -> dict:
     quantity = _quantity(body.get("quantity", 1))
     raw = await _chosen(db, business_id, body.get("item_id"), body.get("variant_id"))
     key = str(body.get("key") or "")[:64]
-    bag = await _bag(db, business_id, cid)
+    bag = await _for_editing(db, business_id, cid)
     if not bag:
         made = await orders.create_order(db, business_id, {
             "source": "onebox", "source_ref": cid, "items": [{**raw, "quantity": quantity}],
@@ -248,7 +268,7 @@ async def change(db, token: str, body: Any) -> dict:
     body = body if isinstance(body, dict) else {}
     conv = await _conversation(db, token)
     business_id, cid = conv["workspace_id"], str(conv["_id"])
-    bag = await _bag(db, business_id, cid)
+    bag = await _for_editing(db, business_id, cid)
     if not bag:
         return {"bag": await _bag_summary(db, None)}
     changes = body.get("lines")
@@ -262,7 +282,7 @@ async def clear(db, token: str) -> dict:
     """Empty this chat's cart in one go."""
     conv = await _conversation(db, token)
     business_id, cid = conv["workspace_id"], str(conv["_id"])
-    bag = await _bag(db, business_id, cid)
+    bag = await _for_editing(db, business_id, cid)
     if bag and bag.get("lines"):
         await checkout.change_lines(db, bag["public_token"], [{"id": line["id"], "quantity": 0} for line in bag["lines"]])
     return {"bag": await _bag_summary(db, None)}
