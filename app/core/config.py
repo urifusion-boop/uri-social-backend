@@ -15,11 +15,24 @@ class Settings(BaseSettings):
     # is a non-event for anyone using the app, instead of an outage discovered
     # only once someone can't log in. See app/services/docdb_credential_refresher.py.
     DOCDB_SECRET_ARN: str = ""
+    # The shared OpenAI key. It is also the fallback for every per-feature key
+    # below, so the app runs unchanged until the dedicated project keys exist.
     OPENAI_API_KEY: str
-    # Optional dedicated OpenAI key for Jane + Ads only, isolated from the shared
-    # OPENAI_API_KEY the rest of the app uses. Empty → Jane Ads falls back to the
-    # shared key (see the jane_ads_openai_key property).
-    ADS_OPENAI_API_KEY: str = ""
+    # Per-feature OpenAI keys. Each is EMPTY by default; when a feature has no
+    # dedicated key, openai_key_for() falls back to OPENAI_API_KEY. Set them to
+    # keys from separate OpenAI *projects* to give each feature its own usage
+    # dashboard, rate limit and budget cap. Because dev and prod each read their
+    # OWN SSM values, giving dev its own keys also keeps staging spend and rate
+    # limits off production — set these per environment, never share a value.
+    ADS_OPENAI_API_KEY: str = ""      # ads (jane_ads); also read via openai_key_for("ads")
+    OPENAI_KEY_ONEBOX: str = ""       # Jane inbox / customer chat
+    OPENAI_KEY_CONTENT: str = ""      # social media manager (posts, carousels, video, voiceover)
+    OPENAI_KEY_INTEL: str = ""        # brand + competitor + market intelligence
+    OPENAI_KEY_IMAGE: str = ""        # all image generation/edit (image_lab, visual engine)
+    # Org ADMIN key (sk-admin-...), read-only use: lets the admin AI Usage page pull
+    # billed spend across EVERY OpenAI project (uri-social features, Shiplog, …) from
+    # OpenAI's Costs API. Empty → that cross-project section is simply hidden.
+    OPENAI_ADMIN_KEY: str = ""
     AUTHJWT_SECRET_KEY: str
 
     # Shared secret between the SDK Gateway and this backend for internal
@@ -416,11 +429,30 @@ class Settings(BaseSettings):
     POSTHOG_API_KEY: str = ""
     POSTHOG_HOST: str = "https://us.i.posthog.com"
 
+    # Feature → its dedicated-key field. Unlisted/empty features fall back to the
+    # shared OPENAI_API_KEY. Keep these names in step with ai_usage._key_label().
+    _OPENAI_FEATURE_KEYS = {
+        "onebox": "OPENAI_KEY_ONEBOX",
+        "content": "OPENAI_KEY_CONTENT",
+        "ads": "ADS_OPENAI_API_KEY",
+        "intel": "OPENAI_KEY_INTEL",
+        "image": "OPENAI_KEY_IMAGE",
+    }
+
+    def openai_key_for(self, feature: str) -> str:
+        """The OpenAI key a feature should use. Returns the feature's dedicated key
+        when one is set, otherwise the shared OPENAI_API_KEY — so call sites can move
+        onto this now and the split goes live per feature, per environment, purely by
+        filling in SSM. Features: onebox, content, ads, intel, image."""
+        field = self._OPENAI_FEATURE_KEYS.get(feature)
+        value = (getattr(self, field, "") if field else "") or ""
+        return value.strip() or self.OPENAI_API_KEY
+
     @property
     def jane_ads_openai_key(self) -> str:
         """The OpenAI key Jane + Ads uses — its own dedicated key when set, otherwise
-        the shared one. Keeps ad usage/quota isolated from the rest of the app."""
-        return self.ADS_OPENAI_API_KEY or self.OPENAI_API_KEY
+        the shared one. Kept for back-compat; equivalent to openai_key_for("ads")."""
+        return self.openai_key_for("ads")
 
     # SDK Gateway Database (for API key authentication only)
     SDK_GATEWAY_MONGODB_URI: Optional[str] = None

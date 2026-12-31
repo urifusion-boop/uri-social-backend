@@ -55,6 +55,49 @@ def set_context(*, user_id=None, user_email=None, workspace_id=None, feature=Non
         ctx_feature.set(feature)
 
 
+# Which feature a code path belongs to, by a fragment of its file path. Ordered
+# most-specific first; the innermost matching frame wins, so an onebox handler
+# that calls image_lab is recorded as "image" (matching the key it uses). Keep
+# this in step with the openai_key_for() routing in config.py.
+_FEATURE_BY_PATH = (
+    ("image_lab", "image"),
+    ("visual_engine_v2", "image"),
+    ("agents/jane_ads", "ads"),
+    ("agents/social_media_manager", "content"),
+    ("agents/brand_intel", "intel"),
+    ("agents/competitors", "intel"),
+    ("agents/market_intelligence", "intel"),
+    ("agents/inbox", "onebox"),
+    ("agents/catalog", "onebox"),
+    ("agents/checkout", "onebox"),
+)
+
+
+def _feature_for_path(filename: str) -> Optional[str]:
+    fn = (filename or "").replace("\\", "/")
+    for frag, feat in _FEATURE_BY_PATH:
+        if frag in fn:
+            return feat
+    return None
+
+
+def _infer_feature() -> str:
+    """Best-effort feature from the call stack, for calls made outside an HTTP
+    request (background workers, webhooks, tasks) where the contextvar is unset.
+    Walks innermost→outermost and returns the first app module it recognises."""
+    try:
+        import sys
+        frame = sys._getframe(1)
+        while frame is not None:
+            feat = _feature_for_path(frame.f_code.co_filename or "")
+            if feat:
+                return feat
+            frame = frame.f_back
+    except Exception:
+        pass
+    return "unknown"
+
+
 # ── Price table — USD per 1,000,000 tokens (input, output) ───────────────────
 # Estimate only, for relative attribution. Keep the big current models here;
 # unknown models still get logged with cost 0 and are flagged (model recorded),
@@ -144,13 +187,19 @@ _dropped = 0
 
 
 def _key_label(api_key: str) -> str:
-    """Which configured key slot this value matches — only meaningful once the
-    keys are actually split; today dev/prod/ads share one value."""
+    """Which configured key slot this value matches: a per-feature label once the
+    keys are split (onebox/content/ads/intel/image), else 'main' for the shared
+    key. While a feature still shares the shared key, its calls read as 'main'."""
     try:
         from app.core.config import settings
-        if api_key and api_key == (settings.ADS_OPENAI_API_KEY or None):
-            return "ads"
-        if api_key and api_key == settings.OPENAI_API_KEY:
+        if not api_key:
+            return "other"
+        # Dedicated per-feature keys take priority over the shared key.
+        for feature, field in settings._OPENAI_FEATURE_KEYS.items():
+            value = (getattr(settings, field, "") or "").strip()
+            if value and api_key == value:
+                return feature
+        if api_key == settings.OPENAI_API_KEY:
             return "main"
     except Exception:
         pass
@@ -227,7 +276,7 @@ def _event(kind: str, model: str, api_key: str, ms: int, ok: bool,
            inp=0, out=0, images=0, seconds=0.0, cost=0.0, error: str = "") -> dict:
     return {
         "at": datetime.now(timezone.utc),
-        "feature": ctx_feature.get() or "unknown",
+        "feature": ctx_feature.get() or _infer_feature(),
         "user_id": ctx_user_id.get(),
         "user_email": ctx_user_email.get(),
         "workspace_id": ctx_workspace.get(),

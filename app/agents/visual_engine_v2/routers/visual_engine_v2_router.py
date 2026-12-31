@@ -28,6 +28,7 @@ waiting on the client's timeout value at all.
 """
 
 from app.core.ai_credit import is_out_of_credit
+from app.core.config import settings
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, File, Form
 from typing import Optional, List, Dict, Any
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -64,7 +65,7 @@ from app.dependencies import get_db_dependency, get_active_brand_context, get_cu
 router = APIRouter(prefix="/v2", tags=["Visual Engine V2"])
 
 # Initialize OpenAI client
-openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+openai_client = AsyncOpenAI(api_key=settings.openai_key_for("image"))
 
 
 def _resolve_cleanup_level(cleanup_level: str) -> bool:
