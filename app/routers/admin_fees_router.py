@@ -1,0 +1,144 @@
+"""Admin-only panel for Uri's checkout commission — the tiered rate the CEO sets, replacing the old hard-coded 2%.
+
+- GET  /api/admin/checkout-fees           the active config (in naira / %), the payment provider's own fixed fee,
+                                           and the pre-panel default, for reference.
+- PUT  /api/admin/checkout-fees           save a new config (validated).
+- GET  /api/admin/checkout-fees/preview   a worked example for one order amount: what Uri keeps, what the
+                                           payment company takes, and what the shop receives.
+
+The provider's own fee (Paystack 1.5% …) is NOT editable here — it lives in the provider file. This panel governs
+only Uri's cut. All money crosses the wire in naira; basis points and kobo stay inside.
+"""
+from __future__ import annotations
+
+from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from motor.motor_asyncio import AsyncIOMotorDatabase
+
+from app.agents.checkout.payments import fee, fee_config
+from app.database import get_db
+from app.routers.admin_router import verify_admin
+
+router = APIRouter(prefix="/api/admin/checkout-fees", tags=["Admin"])
+
+
+def _naira(kobo: int) -> float:
+    return round((kobo or 0) / 100, 2)
+
+
+def _kobo(naira: Any) -> int:
+    try:
+        return max(0, round(float(naira) * 100))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _tier_out(t: dict) -> dict:
+    return {
+        "up_to_naira": None if t.get("up_to") is None else _naira(t["up_to"]),
+        "percent": round(int(t.get("bp", 0)) / 100, 4),
+        "cap_naira": _naira(t.get("cap", 0)),
+        "min_naira": _naira(t.get("min", 0)),
+        "flat_naira": _naira(t.get("flat", 0)),
+    }
+
+
+def _tier_in(t: dict) -> dict:
+    up = t.get("up_to_naira", None)
+    pct = t.get("percent", 0)
+    try:
+        bp = max(0, round(float(pct) * 100))
+    except (TypeError, ValueError):
+        bp = 0
+    return {
+        "up_to": None if up in (None, "", 0) else _kobo(up),
+        "bp": bp,
+        "cap": _kobo(t.get("cap_naira", 0)),
+        "min": _kobo(t.get("min_naira", 0)),
+        "flat": _kobo(t.get("flat_naira", 0)),
+    }
+
+
+async def _provider_fee() -> dict:
+    from app.agents.checkout.payments import accounts
+    try:
+        company = await accounts.provider()
+    except Exception:
+        company = None
+    shape = getattr(company, "FEE", {}) if company else {}
+    return {
+        "name": getattr(company, "name", "") if company else "",
+        "available": company is not None,
+        "percent": round(int(shape.get("bp", 0)) / 100, 4),
+        "flat_naira": _naira(shape.get("flat", 0)),
+        "flat_from_naira": _naira(shape.get("flat_from", 0)),
+        "cap_naira": _naira(shape.get("most", 0)),
+        "shape": shape,
+    }
+
+
+def _view(cfg: dict, provider: dict) -> dict:
+    return {
+        "config": {
+            "enabled": cfg["enabled"],
+            "mode": cfg["mode"],
+            "basis": cfg["basis"],
+            "tiers": [_tier_out(t) for t in cfg["tiers"]],
+            "note": cfg.get("note", ""),
+            "updated_by": cfg.get("updated_by", ""),
+            "updated_at": cfg["updated_at"].isoformat() if hasattr(cfg.get("updated_at"), "isoformat") else cfg.get("updated_at"),
+        },
+        "provider": provider,
+        "default_percent": fee.PERCENT,
+        "default_cap_naira": _naira(fee.MOST),
+    }
+
+
+@router.get("")
+async def get_fees(_admin: dict = Depends(verify_admin), db: AsyncIOMotorDatabase = Depends(get_db)):
+    return _view(await fee_config.load(db), await _provider_fee())
+
+
+@router.put("")
+async def put_fees(body: dict, admin: dict = Depends(verify_admin), db: AsyncIOMotorDatabase = Depends(get_db)):
+    actor = ((admin or {}).get("claims") or {}).get("email", "")
+    try:
+        clean = {
+            "enabled": bool(body.get("enabled", True)),
+            "tiers": [_tier_in(t) for t in (body.get("tiers") or [])],
+            "note": body.get("note", ""),
+        }
+        cfg = await fee_config.save(db, clean, actor)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return _view(cfg, await _provider_fee())
+
+
+@router.get("/preview")
+async def preview(
+    amount_naira: float = Query(..., ge=0, description="Item subtotal of the sample order, in naira"),
+    _admin: dict = Depends(verify_admin),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    """One worked example at the current (unsaved-aware: live) config, assuming the shop absorbs the fees:
+    a sale of `amount_naira` in products, no delivery or tax."""
+    from app.agents.checkout.payments.base import cost
+    cfg = await fee_config.load(db)
+    provider = await _provider_fee()
+    items = _kobo(amount_naira)
+    snap = fee_config.snapshot(cfg, uri_on=True)
+    uri = fee_config.cut(items, snap)
+    prov = cost(items, provider["shape"]) if items > 0 else 0
+    band = fee_config._band(items, snap["tiers"]) if items > 0 else {}
+    shop_gets = max(0, items - uri - prov)
+    return {
+        "amount_naira": _naira(items),
+        "uri_fee_naira": _naira(uri),
+        "uri_percent_effective": round(uri / items * 100, 3) if items else 0,
+        "uri_band_percent": round(int(band.get("bp", 0)) / 100, 4) if band else 0,
+        "provider_fee_naira": _naira(prov),
+        "provider_name": provider["name"],
+        "shop_receives_naira": _naira(shop_gets),
+        "total_deducted_naira": _naira(uri + prov),
+    }
