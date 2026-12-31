@@ -58,6 +58,23 @@ def _fill_days(rows: list[dict], start: datetime) -> list[dict]:
     return out
 
 
+def _hours_to_wat_days(hour_rows: list[dict]) -> list[dict]:
+    """Fold UTC-hour buckets ("%Y-%m-%dT%H") into West-Africa-Time calendar days, so the daily chart
+    lines up with the Nigerian day without relying on Mongo's timezone-aware date formatting."""
+    days: dict[str, dict] = {}
+    for r in hour_rows:
+        hid = r.get("_id") or ""
+        try:
+            dt_utc = datetime.strptime(hid, "%Y-%m-%dT%H").replace(tzinfo=timezone.utc)
+        except (ValueError, TypeError):
+            continue
+        key = dt_utc.astimezone(WAT).strftime("%Y-%m-%d")
+        d = days.setdefault(key, {"_id": key, "calls": 0, "cost": 0.0})
+        d["calls"] += r.get("calls", 0)
+        d["cost"] += r.get("cost", 0) or 0
+    return [days[k] for k in sorted(days)]
+
+
 async def _agg(db, pipeline):
     return await db[COLLECTION].aggregate(pipeline).to_list(length=1000)
 
@@ -92,20 +109,24 @@ async def summary(
             "images": {"$sum": "$image_count"},
         }}, {"$sort": {"cost": -1, "calls": -1}}, {"$limit": limit}]
 
-    by_day_p = [match, {"$group": {
-        "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$at", "timezone": "+01:00"}},
+    # Group by UTC hour, then fold hours into West-Africa-Time calendar days in Python. ($dateToString's
+    # own `timezone` option is the natural way, but the test's Mongo mock doesn't implement it, so we keep
+    # the pipeline timezone-free and shift in code.)
+    by_hour_p = [match, {"$group": {
+        "_id": {"$dateToString": {"format": "%Y-%m-%dT%H", "date": "$at"}},
         "calls": {"$sum": 1},
         "cost": {"$sum": "$estimated_cost_usd"},
     }}, {"$sort": {"_id": 1}}]
 
-    totals, by_model, by_feature, by_user, by_kind, by_day = await asyncio.gather(
+    totals, by_model, by_feature, by_user, by_kind, by_hour = await asyncio.gather(
         _agg(db, totals_p),
         _agg(db, grouped("model")),
         _agg(db, grouped("feature")),
         _agg(db, grouped("user_email")),
         _agg(db, grouped("kind", limit=10)),
-        _agg(db, by_day_p),
+        _agg(db, by_hour_p),
     )
+    by_day = _hours_to_wat_days(by_hour)
 
     t = (totals or [{}])[0]
 
