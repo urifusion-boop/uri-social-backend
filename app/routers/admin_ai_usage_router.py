@@ -24,26 +24,32 @@ from app.routers.admin_router import verify_admin
 router = APIRouter(prefix="/api/admin/ai-usage", tags=["Admin"])
 
 
+# The team is in Nigeria (West Africa Time, UTC+1, no daylight saving), so "today" and the daily
+# buckets must follow the Lagos calendar day, not UTC — otherwise everything reads an hour off and
+# "today" starts at the wrong moment.
+WAT = timezone(timedelta(hours=1))
+
+
 def _since(days: int) -> datetime:
     return datetime.now(timezone.utc) - timedelta(days=max(1, min(days, 180)))
 
 
 def _window(days: int, today: bool) -> datetime:
-    """Start of the reporting window. today=True → since 00:00 UTC today (what's been spent
-    'today'); otherwise the last `days` days."""
+    """Start of the reporting window as a UTC instant. today=True → since 00:00 **West Africa Time**
+    today (the start of the Nigerian day); otherwise the last `days` days."""
     if today:
-        now = datetime.now(timezone.utc)
-        return now.replace(hour=0, minute=0, second=0, microsecond=0)
+        now_wat = datetime.now(WAT)
+        return now_wat.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
     return _since(days)
 
 
 def _fill_days(rows: list[dict], start: datetime) -> list[dict]:
-    """Return one entry per calendar day from `start` to today (UTC), zero where there was no
-    spend — so the chart spans the whole range instead of collapsing a few busy days into one slab."""
+    """Return one entry per calendar day (West Africa Time) from `start` to today, zero where there
+    was no spend — so the chart spans the whole range instead of collapsing a few busy days into one slab."""
     have = {r.get("_id"): r for r in rows}
     out: list[dict] = []
-    d = start.date()
-    end = datetime.now(timezone.utc).date()
+    d = start.astimezone(WAT).date()
+    end = datetime.now(WAT).date()
     while d <= end:
         key = d.strftime("%Y-%m-%d")
         r = have.get(key) or {}
@@ -87,7 +93,7 @@ async def summary(
         }}, {"$sort": {"cost": -1, "calls": -1}}, {"$limit": limit}]
 
     by_day_p = [match, {"$group": {
-        "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$at"}},
+        "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$at", "timezone": "+01:00"}},
         "calls": {"$sum": 1},
         "cost": {"$sum": "$estimated_cost_usd"},
     }}, {"$sort": {"_id": 1}}]
