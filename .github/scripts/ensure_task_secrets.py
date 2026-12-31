@@ -65,6 +65,16 @@ REQUIRED = {
     # Paystack test keys (sk_test_/pk_test_). Empty leaves Paystack unavailable. The parameters must EXIST first.
     "PAYSTACK_SECRET_KEY": f"{SSM_PREFIX}/PAYSTACK_SECRET_KEY",
     "PAYSTACK_PUBLIC_KEY": f"{SSM_PREFIX}/PAYSTACK_PUBLIC_KEY",
+    # Per-feature OpenAI keys (each its own OpenAI project): isolates spend, rate limit and budget
+    # per feature and per environment. settings.openai_key_for() falls back to OPENAI_API_KEY when a
+    # feature's key is unset, so these are safe. The SSM parameters must EXIST before this ships.
+    "OPENAI_KEY_ONEBOX": f"{SSM_PREFIX}/OPENAI_KEY_ONEBOX",
+    "OPENAI_KEY_CONTENT": f"{SSM_PREFIX}/OPENAI_KEY_CONTENT",
+    "OPENAI_KEY_INTEL": f"{SSM_PREFIX}/OPENAI_KEY_INTEL",
+    "OPENAI_KEY_IMAGE": f"{SSM_PREFIX}/OPENAI_KEY_IMAGE",
+    # Org admin key (sk-admin-), read-only: powers the admin AI Usage "billed cost across all
+    # projects" panel via OpenAI's Costs API. Empty → that panel stays hidden.
+    "OPENAI_ADMIN_KEY": f"{SSM_PREFIX}/OPENAI_ADMIN_KEY",
 }
 
 
