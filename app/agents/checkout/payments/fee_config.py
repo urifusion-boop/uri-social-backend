@@ -54,6 +54,30 @@ def _tier(raw: dict) -> dict:
     }
 
 
+# The payment company's own fee shape (bp, flat, flat_from, most — see base.cost). Normally it comes from the
+# active provider's file (Provider.FEE), but the admin can override it here when the company changes its rate,
+# so nobody waits on a deploy. ``{}`` means "no override — use the provider's own rate".
+_PROCESSOR_KEYS = ("bp", "flat", "flat_from", "most")
+
+
+def _processor(raw: Optional[dict]) -> dict:
+    """An admin override of the payment company's fee shape, or ``{}`` when none is set. An override is 'set'
+    only when the submitted object actually carries one of the shape keys, so a missing/empty object never
+    pins the rate (the provider's own rate keeps flowing through)."""
+    if not isinstance(raw, dict) or not any(k in raw for k in _PROCESSOR_KEYS):
+        return {}
+    return {k: max(0, _int(raw.get(k, 0))) for k in _PROCESSOR_KEYS}
+
+
+def effective_processor(cfg: Optional[dict], provider_default: Optional[dict]) -> dict:
+    """The payment company's fee shape actually in force: the admin override if one is saved, otherwise the
+    provider's own rate from its file. One place decides it, so the admin panel, the order it freezes, and the
+    live charge all agree."""
+    cfg = cfg or {}
+    override = _processor(cfg.get("processor"))
+    return override if override else dict(provider_default or {})
+
+
 def normalize(doc: Optional[dict]) -> dict:
     """A safe, sorted, catch-all-terminated config. Never raises — used on every read."""
     doc = dict(doc or {})
@@ -74,6 +98,7 @@ def normalize(doc: Optional[dict]) -> dict:
         "mode": "banded",
         "basis": "item_subtotal",
         "tiers": out_tiers,
+        "processor": _processor(doc.get("processor")),
         "updated_by": doc.get("updated_by", ""),
         "updated_at": doc.get("updated_at"),
         "note": str(doc.get("note") or "")[:500],
@@ -103,11 +128,15 @@ def validate(body: dict) -> dict:
             raise ValueError("Each rate must be between 0% and 100%.")
         if t["cap"] and t["min"] and t["min"] > t["cap"]:
             raise ValueError("A tier's minimum fee can't be more than its maximum (cap).")
+    processor = _processor(body.get("processor"))
+    if processor and not (0 <= processor["bp"] <= 10_000):
+        raise ValueError("The payment company's rate must be between 0% and 100%.")
     return {
         "enabled": bool(body.get("enabled", True)),
         "mode": "banded",
         "basis": "item_subtotal",
         "tiers": sorted(bounded, key=lambda t: t["up_to"]) + catch,
+        "processor": processor,
         "note": str(body.get("note") or "")[:500],
     }
 

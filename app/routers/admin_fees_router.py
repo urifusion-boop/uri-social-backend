@@ -6,8 +6,9 @@
 - GET  /api/admin/checkout-fees/preview   a worked example for one order amount: what Uri keeps, what the
                                            payment company takes, and what the shop receives.
 
-The provider's own fee (Paystack 1.5% …) is NOT editable here — it lives in the provider file. This panel governs
-only Uri's cut. All money crosses the wire in naira; basis points and kobo stay inside.
+The payment company's own fee (Paystack 1.5% …) comes from the provider file by default, but the admin can
+override it here (``config.processor``) for when the company changes its rate, so nobody waits on a deploy. This
+panel governs Uri's cut and that override. All money crosses the wire in naira; basis points and kobo stay inside.
 """
 from __future__ import annotations
 
@@ -60,21 +61,35 @@ def _tier_in(t: dict) -> dict:
     }
 
 
-async def _provider_fee() -> dict:
+def _shape_out(shape: dict) -> dict:
+    shape = shape or {}
+    return {
+        "percent": round(int(shape.get("bp", 0)) / 100, 4),
+        "flat_naira": _naira(shape.get("flat", 0)),
+        "flat_from_naira": _naira(shape.get("flat_from", 0)),
+        "cap_naira": _naira(shape.get("most", 0)),
+    }
+
+
+async def _provider_fee(cfg: dict) -> dict:
+    """The payment company's fee **in force** for new orders: the admin's saved override if there is one, else
+    the provider's own rate from its file. Carries both so the panel can show the current rate, say whether it
+    is a custom override, and offer a one-click reset back to the provider's standard rate."""
     from app.agents.checkout.payments import accounts
     try:
         company = await accounts.provider()
     except Exception:
         company = None
-    shape = getattr(company, "FEE", {}) if company else {}
+    file_shape = getattr(company, "FEE", {}) if company else {}
+    override = fee_config._processor((cfg or {}).get("processor"))
+    effective = fee_config.effective_processor(cfg, file_shape)
     return {
         "name": getattr(company, "name", "") if company else "",
         "available": company is not None,
-        "percent": round(int(shape.get("bp", 0)) / 100, 4),
-        "flat_naira": _naira(shape.get("flat", 0)),
-        "flat_from_naira": _naira(shape.get("flat_from", 0)),
-        "cap_naira": _naira(shape.get("most", 0)),
-        "shape": shape,
+        "overridden": bool(override),
+        **_shape_out(effective),
+        "shape": effective,
+        "provider_default": _shape_out(file_shape),   # the company's own rate, for "reset to standard"
     }
 
 
@@ -85,6 +100,8 @@ def _view(cfg: dict, provider: dict) -> dict:
             "mode": cfg["mode"],
             "basis": cfg["basis"],
             "tiers": [_tier_out(t) for t in cfg["tiers"]],
+            # The saved payment-company override in naira/%, or null when none is set (provider's own rate is used).
+            "processor": _shape_out(cfg["processor"]) if cfg.get("processor") else None,
             "note": cfg.get("note", ""),
             "updated_by": cfg.get("updated_by", ""),
             "updated_at": cfg["updated_at"].isoformat() if hasattr(cfg.get("updated_at"), "isoformat") else cfg.get("updated_at"),
@@ -95,9 +112,29 @@ def _view(cfg: dict, provider: dict) -> dict:
     }
 
 
+def _processor_in(body: dict) -> dict:
+    """Read a payment-company override from the admin body (naira/%), as a fee shape in kobo/bp. An absent or
+    null ``processor`` means 'no override' and clears any earlier one."""
+    p = body.get("processor")
+    if not isinstance(p, dict):
+        return {}
+    pct = p.get("percent", 0)
+    try:
+        bp = max(0, round(float(pct) * 100))
+    except (TypeError, ValueError):
+        bp = 0
+    return {
+        "bp": bp,
+        "flat": _kobo(p.get("flat_naira", 0)),
+        "flat_from": _kobo(p.get("flat_from_naira", 0)),
+        "most": _kobo(p.get("cap_naira", 0)),
+    }
+
+
 @router.get("")
 async def get_fees(_admin: dict = Depends(verify_admin), db: AsyncIOMotorDatabase = Depends(get_db)):
-    return _view(await fee_config.load(db), await _provider_fee())
+    cfg = await fee_config.load(db)
+    return _view(cfg, await _provider_fee(cfg))
 
 
 @router.put("")
@@ -107,12 +144,13 @@ async def put_fees(body: dict, admin: dict = Depends(verify_admin), db: AsyncIOM
         clean = {
             "enabled": bool(body.get("enabled", True)),
             "tiers": [_tier_in(t) for t in (body.get("tiers") or [])],
+            "processor": _processor_in(body),
             "note": body.get("note", ""),
         }
         cfg = await fee_config.save(db, clean, actor)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return _view(cfg, await _provider_fee())
+    return _view(cfg, await _provider_fee(cfg))
 
 
 @router.get("/preview")
@@ -125,7 +163,7 @@ async def preview(
     a sale of `amount_naira` in products, no delivery or tax."""
     from app.agents.checkout.payments.base import cost
     cfg = await fee_config.load(db)
-    provider = await _provider_fee()
+    provider = await _provider_fee(cfg)
     items = _kobo(amount_naira)
     snap = fee_config.snapshot(cfg, uri_on=True)
     uri = fee_config.cut(items, snap)
