@@ -124,6 +124,9 @@ async def startup_event():
     try:
         await ai_usage.ensure_indexes()
         asyncio.create_task(ai_usage.drain_loop())
+        # Make the default executor carry request context into worker threads, so OpenAI calls
+        # made via run_in_executor (incl. scheduled jobs) attribute to the right user/business.
+        ai_usage.install_context_executor()
         print("✅ AI usage audit log started")
     except Exception as e:
         print(f"⚠️  Warning: Failed to start AI usage audit log: {e}")
