@@ -28,6 +28,30 @@ def _since(days: int) -> datetime:
     return datetime.now(timezone.utc) - timedelta(days=max(1, min(days, 180)))
 
 
+def _window(days: int, today: bool) -> datetime:
+    """Start of the reporting window. today=True → since 00:00 UTC today (what's been spent
+    'today'); otherwise the last `days` days."""
+    if today:
+        now = datetime.now(timezone.utc)
+        return now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return _since(days)
+
+
+def _fill_days(rows: list[dict], start: datetime) -> list[dict]:
+    """Return one entry per calendar day from `start` to today (UTC), zero where there was no
+    spend — so the chart spans the whole range instead of collapsing a few busy days into one slab."""
+    have = {r.get("_id"): r for r in rows}
+    out: list[dict] = []
+    d = start.date()
+    end = datetime.now(timezone.utc).date()
+    while d <= end:
+        key = d.strftime("%Y-%m-%d")
+        r = have.get(key) or {}
+        out.append({"day": key, "calls": r.get("calls", 0), "cost": round(r.get("cost", 0) or 0, 4)})
+        d += timedelta(days=1)
+    return out
+
+
 async def _agg(db, pipeline):
     return await db[COLLECTION].aggregate(pipeline).to_list(length=1000)
 
@@ -35,10 +59,12 @@ async def _agg(db, pipeline):
 @router.get("/summary")
 async def summary(
     days: int = Query(30, ge=1, le=180),
+    today: bool = Query(False),
     _admin: dict = Depends(verify_admin),
     db: AsyncIOMotorDatabase = Depends(get_db),
 ):
-    match = {"$match": {"at": {"$gte": _since(days)}}}
+    start = _window(days, today)
+    match = {"$match": {"at": {"$gte": start}}}
 
     totals_p = [match, {"$group": {
         "_id": None,
@@ -89,6 +115,7 @@ async def summary(
 
     return {
         "days": days,
+        "today": today,
         "totals": {
             "calls": t.get("calls", 0),
             "cost": round(t.get("cost", 0) or 0, 4),
@@ -101,8 +128,7 @@ async def summary(
         "by_feature": rows(by_feature),
         "by_user": rows(by_user),
         "by_kind": rows(by_kind),
-        "by_day": [{"day": d.get("_id"), "calls": d.get("calls", 0),
-                    "cost": round(d.get("cost", 0) or 0, 4)} for d in by_day],
+        "by_day": _fill_days(by_day, start),
         "note": "Cost is an estimate from token counts and a local price table, "
                 "not an exact bill. Tokens are exact; image/audio are approximate.",
     }
@@ -115,10 +141,11 @@ async def recent(
     user: str | None = None,
     kind: str | None = None,
     days: int = Query(30, ge=1, le=180),
+    today: bool = Query(False),
     _admin: dict = Depends(verify_admin),
     db: AsyncIOMotorDatabase = Depends(get_db),
 ):
-    q: dict = {"at": {"$gte": _since(days)}}
+    q: dict = {"at": {"$gte": _window(days, today)}}
     if feature:
         q["feature"] = feature
     if user:
