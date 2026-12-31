@@ -1712,6 +1712,14 @@ async def process_inbound(db, workspace_id: str, conversation_id: str, message_i
                           llm: Llm = openai_json, transport=None) -> dict:
     """After a message is stored: label it, draft a reply, and auto-send if allowed. The message says
     how far this got, so one cut off by an error or a restart is picked up (pick_up_missed)."""
+    # A webhook-driven reply has no signed-in user, so the AI-usage log would record "no user".
+    # Attribute every OpenAI call this reply makes to the business whose chat it is, so the admin
+    # table shows a real "who" (the shop) instead of a blank. contextvars propagate to the calls.
+    try:
+        from app.core import ai_usage
+        ai_usage.set_context(workspace_id=workspace_id, feature="onebox")
+    except Exception:
+        pass
     async def mark(state: str) -> None:
         if ObjectId.is_valid(message_id):
             await db[MESSAGES].update_one({"_id": ObjectId(message_id), "workspace_id": workspace_id},
