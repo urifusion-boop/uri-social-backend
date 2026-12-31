@@ -184,11 +184,12 @@ async def _fee_rule(db, business_id: str, currency: str, body: dict) -> Optional
         return None
     from app.agents.checkout import switches
     from app.agents.checkout.fees import since
-    from app.agents.checkout.payments import accounts
+    from app.agents.checkout.payments import accounts, fee_config
     from app.agents.checkout.payments.fee import rule
     company = await accounts.provider()
     shape = getattr(company, "FEE", {}) if company else {}
-    return rule((await switches.read(db, business_id))["fees_on_customer"], since() is not None, shape)
+    cfg = await fee_config.load(db)
+    return rule((await switches.read(db, business_id))["fees_on_customer"], since() is not None, shape, cfg)
 
 
 async def update_draft(db, business_id: str, order_id: str, body: dict, actor: str) -> dict:
