@@ -173,7 +173,7 @@ async def _choose_categories(names: list[str], scoped: list[dict], limit: int) -
     )
     try:
         import openai
-        client = openai.AsyncOpenAI(api_key=settings.openai_key_for("ads"))
+        client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
         resp = await client.chat.completions.create(
             model=ai_models.SMALL, response_format={"type": "json_object"},
             messages=[{"role": "user", "content": prompt}], timeout=15)

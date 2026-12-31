@@ -473,7 +473,7 @@ async def consult(message: str, business_name: str = "", category: str = "",
         f"{cap_nudge}{budget_confirmation_note}\n\n{_output_instructions()}"
     )
     try:
-        client = openai.AsyncOpenAI(api_key=settings.openai_key_for("ads"))
+        client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
         # This is a much harder job than the old mechanical field extraction (nl.py) —
         # genuine multi-constraint synthesis and hypothesis tracking across turns.
         # gpt-4o-mini was not reliably converging (re-asking near-identical questions

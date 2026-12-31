@@ -595,7 +595,7 @@ async def _call_content_model(prompt: str) -> Optional[dict]:
         return None
     try:
         import openai
-        client = openai.AsyncOpenAI(api_key=settings.openai_key_for("ads"))
+        client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
         resp = await client.chat.completions.create(
             model=ai_models.SMALL,
             response_format={"type": "json_object"},
