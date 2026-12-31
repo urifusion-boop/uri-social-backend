@@ -135,3 +135,15 @@ async def recent(
         at = d.get("at")
         d["at"] = at.isoformat() if hasattr(at, "isoformat") else at
     return {"items": docs, "count": len(docs)}
+
+
+@router.get("/openai-costs")
+async def openai_costs(
+    days: int = Query(30, ge=1, le=180),
+    _admin: dict = Depends(verify_admin),
+):
+    """Billed OpenAI spend across every project, straight from OpenAI's Costs API
+    (needs an org admin key). This is the authoritative cross-product money view —
+    uri-social features, Shiplog, everything — to sit next to our own audit log."""
+    from app.core.openai_costs import fetch_costs
+    return await fetch_costs(days)
