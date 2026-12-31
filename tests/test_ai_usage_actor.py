@@ -73,3 +73,52 @@ async def test_business_names_empty_set_makes_no_query():
     db = _DB([])
     assert await _business_names(db, set()) == {}
     assert db._coll.queries == []
+
+
+# ── window + daily zero-fill (the "Today" range and the spend-over-time chart) ──
+from datetime import datetime, timedelta, timezone
+from app.routers.admin_ai_usage_router import _window, _fill_days
+
+
+def test_window_today_is_midnight_utc():
+    w = _window(30, today=True)
+    now = datetime.now(timezone.utc)
+    assert (w.hour, w.minute, w.second, w.microsecond) == (0, 0, 0, 0)
+    assert w.date() == now.date()
+
+
+def test_window_days_looks_back():
+    w = _window(7, today=False)
+    delta = datetime.now(timezone.utc) - w
+    assert 6 <= delta.days <= 7
+
+
+def test_fill_days_zero_fills_the_whole_range():
+    start = datetime.now(timezone.utc) - timedelta(days=4)
+    today_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    rows = [{"_id": today_key, "calls": 3, "cost": 1.5}]
+    out = _fill_days(rows, start)
+    assert len(out) == 5
+    assert out[-1] == {"day": today_key, "calls": 3, "cost": 1.5}
+    assert all(set(e) == {"day", "calls", "cost"} for e in out)
+    assert out[0]["cost"] == 0 and out[0]["calls"] == 0
+
+
+# ── image calls are re-keyed to the image project ─────────────────────────────
+from app.core import ai_models
+from app.core.config import settings
+
+
+def test_image_calls_routed_to_image_key(monkeypatch):
+    monkeypatch.setattr(settings, "OPENAI_KEY_IMAGE", "sk-image-proj")
+    out = ai_models._adapt_image({"model": "gpt-image-1", "prompt": "x"}, edit=False)
+    assert out["extra_headers"]["Authorization"] == "Bearer sk-image-proj"
+
+
+def test_image_routing_keeps_caller_auth_if_present(monkeypatch):
+    monkeypatch.setattr(settings, "OPENAI_KEY_IMAGE", "sk-image-proj")
+    out = ai_models._adapt_image(
+        {"model": "gpt-image-1", "prompt": "x", "extra_headers": {"Authorization": "Bearer caller"}},
+        edit=False,
+    )
+    assert out["extra_headers"]["Authorization"] == "Bearer caller"

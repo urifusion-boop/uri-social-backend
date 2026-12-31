@@ -483,6 +483,23 @@ class AutoContentService:
         caused one client's brand profile/content to leak into another's
         Auto-generate output.
         """
+        # Attribute every OpenAI call this run makes to the brand (and owner) it's for, so the
+        # AI Usage page shows the business name instead of a bare "Automated / System" — the same
+        # way Jane's automated replies are attributed. This runs with no HTTP request (scheduled),
+        # so nothing else sets the user/workspace. Text (chat) calls run in this async context and
+        # pick it up; some image calls run in executor threads and may not, but their billing/feature
+        # routing is handled separately.
+        try:
+            from app.core import ai_usage
+            from app.models.brand_account import BrandAccount
+            ai_usage.set_context(
+                user_id=user_id,
+                workspace_id=brand_id or BrandAccount.personal_brand_id(user_id),
+                feature="content",
+            )
+        except Exception:
+            pass
+
         settings_doc = await AutoContentService.get_or_create_settings(user_id, db, brand_id)
         platforms = settings_doc.get("platforms", AutoContentService.DEFAULT_PLATFORMS)
         include_images = settings_doc.get("include_images", False)

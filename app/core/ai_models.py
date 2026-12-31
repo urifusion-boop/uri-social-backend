@@ -124,6 +124,28 @@ def current_image(model: str, edit: bool) -> str:
     return model
 
 
+def _route_to_image_key(kwargs: dict) -> dict:
+    """Send every image call to the dedicated image key/project, whatever client made it.
+
+    Image generation is scattered across content, ads, onebox and the standalone image tools,
+    and most of those build one OpenAI client (with the content/ads/onebox key) and use it for
+    both text and images. Rather than re-key ~15 call sites, we override the Authorization header
+    on the image request itself so all image spend bills to one project (uri-image-*). The call's
+    *feature* is still inferred from the code path by ai_usage, so in-app attribution is unchanged;
+    only which key signs the HTTP request moves. No-op when the image key is the shared key or when
+    a caller already set its own Authorization.
+    """
+    try:
+        key = settings.openai_key_for("image")
+    except Exception:
+        key = ""
+    if key:
+        hdrs = dict(kwargs.get("extra_headers") or {})
+        hdrs.setdefault("Authorization", f"Bearer {key}")
+        kwargs["extra_headers"] = hdrs
+    return kwargs
+
+
 def _adapt_image(kwargs: dict, edit: bool) -> dict:
     if "model" not in kwargs:
         return kwargs
@@ -133,7 +155,7 @@ def _adapt_image(kwargs: dict, edit: bool) -> dict:
         # generate with no quality cost $0.04-0.07 against $0.01 on gpt-image-2. "medium" is what
         # our own calls ask for, and costs less than gpt-image-2 did at medium ($0.034 vs $0.041).
         kwargs["quality"] = "medium"
-    return kwargs
+    return _route_to_image_key(kwargs)
 
 
 def adapt_image_edit(kwargs: dict) -> dict:
