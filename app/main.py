@@ -43,9 +43,17 @@ from app.agents.social_media_manager.routers.blog_router import router as blog_r
 from app.routers.agency_router import router as agency_router
 from app.agents.social_media_manager.routers.sdk_router import router as sdk_router
 from app.routers.jane_escalations_router import router as jane_escalations_router
+from app.routers.admin_ai_usage_router import router as admin_ai_usage_router
+from app.core import ai_usage
+from app.middleware.ai_usage_context import AiUsageContextMiddleware
 
 # Initialize Sentry
 initialize_sentry()
+
+# Instrument the OpenAI SDK so every AI call app-wide is measured (who, what,
+# model, tokens, estimated cost, latency). Installed before any request is
+# served; it only ever wraps the call, never changes its behaviour.
+ai_usage.install()
 
 # Connect to MongoDB
 connect_to_mongo(settings.MONGODB_DB)
@@ -109,6 +117,15 @@ async def startup_event():
         print("✅ Subscription tiers initialized successfully")
     except Exception as e:
         print(f"⚠️  Warning: Failed to initialize subscription tiers: {e}")
+
+    # AI usage audit log: ensure its indexes and start the background writer that
+    # drains queued OpenAI-call rows into the ai_usage collection.
+    try:
+        await ai_usage.ensure_indexes()
+        asyncio.create_task(ai_usage.drain_loop())
+        print("✅ AI usage audit log started")
+    except Exception as e:
+        print(f"⚠️  Warning: Failed to start AI usage audit log: {e}")
 
     # Ensure unique email index on users collection (prevents duplicate signups)
     try:
@@ -368,6 +385,10 @@ app.add_middleware(
 # strict middleware above didn't already authorize the origin.
 app.add_middleware(SdkCorsMiddleware)
 
+# Attribute each OpenAI call to the user + feature that triggered it (read by
+# app/core/ai_usage.py). Best-effort; never rejects a request.
+app.add_middleware(AiUsageContextMiddleware)
+
 # Respect X-Forwarded-For / X-Forwarded-Proto when behind a proxy/load-balancer.
 # Import inside a try/except so static analyzers or environments without the
 # module won't fail; if available, register the middleware so request.url is
@@ -543,6 +564,7 @@ app.include_router(workspace_member_router)
 
 # Include admin router (admin-only user management)
 app.include_router(admin_router, tags=["Admin"])
+app.include_router(admin_ai_usage_router)
 app.include_router(jane_escalations_router)
 
 # Serve generated images directly from backend (avoids third-party CDN like imgBB)
