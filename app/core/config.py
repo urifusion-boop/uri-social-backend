@@ -29,6 +29,10 @@ class Settings(BaseSettings):
     OPENAI_KEY_CONTENT: str = ""      # social media manager (posts, carousels, video, voiceover)
     OPENAI_KEY_INTEL: str = ""        # brand + competitor + market intelligence
     OPENAI_KEY_IMAGE: str = ""        # all image generation/edit (image_lab, visual engine)
+    # Org ADMIN key (sk-admin-...), read-only use: lets the admin AI Usage page pull
+    # billed spend across EVERY OpenAI project (uri-social features, Shiplog, …) from
+    # OpenAI's Costs API. Empty → that cross-project section is simply hidden.
+    OPENAI_ADMIN_KEY: str = ""
     AUTHJWT_SECRET_KEY: str
 
     # Shared secret between the SDK Gateway and this backend for internal
