@@ -30,7 +30,7 @@ async def chat_json(model: str, system: str, user: str, *, max_output: int = 600
     import openai
     from app.core.config import settings
 
-    client = openai.AsyncOpenAI(api_key=api_key or settings.jane_ads_openai_key, max_retries=retries)
+    client = openai.AsyncOpenAI(api_key=api_key or settings.openai_key_for("onebox"), max_retries=retries)
     kwargs = request_args(model, max_output, temperature, reasoning_effort)
     try:
         resp = await client.chat.completions.create(

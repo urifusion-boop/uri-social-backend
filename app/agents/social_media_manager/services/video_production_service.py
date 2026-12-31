@@ -386,7 +386,7 @@ async def _generate_hook_text(transcript: str) -> Optional[str]:
         "Return ONLY the hook line itself — no quotes, no punctuation at the end, no explanation."
     )
     try:
-        client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+        client = openai.AsyncOpenAI(api_key=settings.openai_key_for("content"))
         response = await client.chat.completions.create(
             model=ai_models.WRITER,
             messages=[{"role": "user", "content": prompt}],
@@ -531,7 +531,7 @@ async def _generate_broll_image(image_prompt: str) -> Optional[str]:
         "no brand marks, and no on-screen UI text."
     )
     try:
-        client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+        client = openai.AsyncOpenAI(api_key=settings.openai_key_for("content"))
         resp = await client.images.generate(
             model=ai_models.IMAGE_GENERATE,
             prompt=full_prompt,
@@ -831,7 +831,7 @@ Return ONLY valid JSON, no markdown:
   "pacing_note": "tight with emotional peak at 30s"
 }}"""
 
-    client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+    client = openai.AsyncOpenAI(api_key=settings.openai_key_for("content"))
     response = await client.chat.completions.create(
         model=ai_models.DEEP,
         messages=[{"role": "user", "content": prompt}],

@@ -86,7 +86,7 @@ async def search(brief: dict, exclude: list[str]) -> list[dict]:
     """Candidates from one web-searching model call. Raises DiscoveryUnavailable."""
     if not settings.OPENAI_API_KEY:
         raise DiscoveryUnavailable("OPENAI_API_KEY is not configured")
-    client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+    client = openai.AsyncOpenAI(api_key=settings.openai_key_for("intel"))
     last: Optional[Exception] = None
     for model in MODELS:
         for tool in SEARCH_TOOLS:

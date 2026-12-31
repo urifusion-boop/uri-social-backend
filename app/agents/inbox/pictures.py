@@ -364,7 +364,7 @@ async def _vision_json(content: list[dict], max_tokens: int = 300) -> dict:
     from app.core.config import settings
     from .llm import request_args
     model = settings.INBOX_CLASSIFY_MODEL      # the same small model that describes customer photos
-    client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
+    client = openai.AsyncOpenAI(api_key=settings.openai_key_for("onebox"))
     resp = await client.chat.completions.create(
         model=model, messages=[{"role": "user", "content": content}],
         response_format={"type": "json_object"}, timeout=40, **request_args(model, max_tokens, reasoning_effort="low"))

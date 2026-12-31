@@ -223,7 +223,7 @@ async def describe_photo(data: bytes) -> str:
     from .llm import request_args
     # Jane's own labelling model: small, sees images, and moves with her model settings.
     model = settings.INBOX_CLASSIFY_MODEL
-    client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
+    client = openai.AsyncOpenAI(api_key=settings.openai_key_for("onebox"))
     resp = await client.chat.completions.create(
         model=model,
         messages=[{"role": "user", "content": [

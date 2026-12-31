@@ -215,7 +215,7 @@ async def _ask_model(text: str, profile: Dict[str, Any]) -> Dict[str, Any]:
             f"CURRENT PLAYBOOK VALUES: {_current_text(profile)}\n"
             f"EXISTING INSTRUCTIONS: {json.dumps(existing, ensure_ascii=False)}\n\n"
             f"THE OWNER SAYS:\n{text}")
-    client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+    client = AsyncOpenAI(api_key=settings.openai_key_for("content"))
     resp = await client.chat.completions.create(
         model=MODEL,
         messages=[{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}],

@@ -88,7 +88,7 @@ async def pick(fields: dict, site: dict) -> dict[str, dict[str, Any]]:
     if not candidates:
         return {}
     images = [u for u in (site.get("images") or []) if isinstance(u, str) and u.startswith("https://")][:MAX_IMAGES]
-    client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+    client = openai.AsyncOpenAI(api_key=settings.openai_key_for("intel"))
     text = _prompt(fields, {**site, "images": images}, candidates)
     for with_images in ([True, False] if images else [False]):
         content: Any = text if not with_images else [{"type": "text", "text": text}] + [

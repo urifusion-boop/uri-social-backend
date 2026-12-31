@@ -144,13 +144,19 @@ _dropped = 0
 
 
 def _key_label(api_key: str) -> str:
-    """Which configured key slot this value matches — only meaningful once the
-    keys are actually split; today dev/prod/ads share one value."""
+    """Which configured key slot this value matches: a per-feature label once the
+    keys are split (onebox/content/ads/intel/image), else 'main' for the shared
+    key. While a feature still shares the shared key, its calls read as 'main'."""
     try:
         from app.core.config import settings
-        if api_key and api_key == (settings.ADS_OPENAI_API_KEY or None):
-            return "ads"
-        if api_key and api_key == settings.OPENAI_API_KEY:
+        if not api_key:
+            return "other"
+        # Dedicated per-feature keys take priority over the shared key.
+        for feature, field in settings._OPENAI_FEATURE_KEYS.items():
+            value = (getattr(settings, field, "") or "").strip()
+            if value and api_key == value:
+                return feature
+        if api_key == settings.OPENAI_API_KEY:
             return "main"
     except Exception:
         pass

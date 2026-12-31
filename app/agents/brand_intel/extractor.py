@@ -96,7 +96,7 @@ async def extract(site: dict) -> dict[str, dict[str, Any]]:
     """{field_key: {"value", "basis", "page"}} for every field the site supports."""
     if not settings.OPENAI_API_KEY:
         raise ExtractionUnavailable("OPENAI_API_KEY is not configured")
-    client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+    client = openai.AsyncOpenAI(api_key=settings.openai_key_for("intel"))
     last: Exception | None = None
     for model in MODELS:
         try:
