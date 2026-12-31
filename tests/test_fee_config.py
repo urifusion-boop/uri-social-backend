@@ -109,3 +109,41 @@ def test_rule_embeds_tiers_and_on_flag():
 def test_payment_fee_zero_when_customer_not_paying():
     r = fee.rule(on=False, uri=True, provider_fee={"bp": 150}, cfg=fee_config.DEFAULT)
     assert fee.payment_fee(10_000_00, 10_000_00, r) == 0
+
+
+# ── editable payment-company (processor) override ─────────────────────────────
+def test_processor_override_absent_uses_provider_rate():
+    # No override saved -> the provider's own file rate flows through unchanged.
+    file_rate = {"bp": 150, "most": 200_000, "flat": 0, "flat_from": 0}
+    cfg = fee_config.normalize({"tiers": [{"up_to": None, "bp": 100}]})
+    assert cfg["processor"] == {}
+    assert fee_config.effective_processor(cfg, file_rate) == file_rate
+
+
+def test_processor_override_wins_when_set():
+    file_rate = {"bp": 150, "most": 200_000, "flat": 0, "flat_from": 0}
+    cfg = fee_config.normalize({"tiers": [{"up_to": None, "bp": 100}], "processor": {"bp": 175}})
+    assert cfg["processor"]["bp"] == 175
+    eff = fee_config.effective_processor(cfg, file_rate)
+    assert eff["bp"] == 175 and eff["flat"] == 0 and eff["most"] == 0
+
+
+def test_empty_processor_object_is_not_an_override():
+    # A bare {} (or missing keys) must not pin the rate — the provider's own rate keeps flowing.
+    file_rate = {"bp": 150}
+    cfg = fee_config.normalize({"tiers": [{"up_to": None, "bp": 100}], "processor": {}})
+    assert cfg["processor"] == {}
+    assert fee_config.effective_processor(cfg, file_rate) == file_rate
+
+
+def test_validate_keeps_and_bounds_processor_override():
+    clean = fee_config.validate({"tiers": [{"up_to": None, "bp": 50}],
+                                 "processor": {"bp": 175, "flat": 10_000, "flat_from": 250_000, "most": 200_000}})
+    assert clean["processor"] == {"bp": 175, "flat": 10_000, "flat_from": 250_000, "most": 200_000}
+    with pytest.raises(ValueError):
+        fee_config.validate({"tiers": [{"up_to": None, "bp": 50}], "processor": {"bp": 20_000}})  # >100%
+
+
+def test_validate_no_processor_means_no_override():
+    clean = fee_config.validate({"tiers": [{"up_to": None, "bp": 50}]})
+    assert clean["processor"] == {}
