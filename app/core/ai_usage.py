@@ -29,19 +29,46 @@ import contextvars
 import inspect
 import queue
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 COLLECTION = "ai_usage"
 
 # ── Request context (set by middleware, read by the wrappers) ────────────────
-# contextvars propagate into asyncio tasks and are copied into the threads that
-# run_in_executor uses, so a sync OpenAI call made from a worker thread still
-# sees the user/feature that the request set.
+# contextvars propagate into asyncio tasks automatically, but NOT into the threads
+# that `loop.run_in_executor(None, …)` uses (only asyncio.to_thread copies context).
+# Many OpenAI calls run there (sync client via run_in_executor), so without help a
+# scheduled job's user/feature would be lost in the worker thread and the call would
+# show as "Automated / System". install_context_executor() (called at startup) swaps
+# in a default executor that copies the context on submit, so a sync OpenAI call made
+# from a worker thread still sees the user/feature the job set.
 ctx_user_id: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("ai_user_id", default=None)
 ctx_user_email: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("ai_user_email", default=None)
 ctx_workspace: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("ai_workspace", default=None)
 ctx_feature: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("ai_feature", default=None)
+
+
+class _ContextExecutor(ThreadPoolExecutor):
+    """A thread pool that copies the caller's contextvars into each worker, so code run via
+    ``loop.run_in_executor(None, …)`` — e.g. a sync OpenAI call from a scheduled job — keeps the
+    user/workspace/feature the caller set. Standard ``run_in_executor`` does not do this."""
+
+    def submit(self, fn, /, *args, **kwargs):  # type: ignore[override]
+        ctx = contextvars.copy_context()
+        return super().submit(lambda: ctx.run(fn, *args, **kwargs))
+
+
+def install_context_executor() -> None:
+    """Make the running loop's default executor copy context into its threads. Call once at startup
+    (needs a running loop). Best-effort: a failure just leaves the standard executor in place."""
+    try:
+        import asyncio
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(_ContextExecutor())
+        print("[ai_usage] context-propagating executor installed", flush=True)
+    except Exception as e:
+        print(f"[ai_usage] could not install context executor: {e}", flush=True)
 
 
 def set_context(*, user_id=None, user_email=None, workspace_id=None, feature=None) -> None:
