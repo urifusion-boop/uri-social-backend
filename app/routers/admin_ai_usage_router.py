@@ -130,11 +130,52 @@ async def recent(
         "kind": 1, "input_tokens": 1, "output_tokens": 1, "image_count": 1,
         "estimated_cost_usd": 1, "latency_ms": 1, "ok": 1, "key_label": 1,
     }).sort("at", -1).limit(limit).to_list(length=limit)
+    names = await _business_names(
+        db, {d.get("workspace_id") for d in docs
+             if not d.get("user_email") and d.get("workspace_id")})
     for d in docs:
         d["id"] = str(d.pop("_id"))
         at = d.get("at")
         d["at"] = at.isoformat() if hasattr(at, "isoformat") else at
+        d["actor"], d["actor_kind"] = _actor(d, names)
     return {"items": docs, "count": len(docs)}
+
+
+def _actor(doc: dict, names: dict) -> tuple[str, str]:
+    """A human 'who' for a row: the signed-in user, else the business whose automated
+    (webhook-driven) chat made the call, else a plain automated/background label."""
+    if doc.get("user_email"):
+        return doc["user_email"], "user"
+    ws = doc.get("workspace_id")
+    if ws:
+        return names.get(ws) or "Business", "business"
+    return "Automated", "system"
+
+
+async def _business_names(db, ws_ids: set) -> dict:
+    """Map each workspace id to its shop name (brand_profiles.brand_name). Best-effort."""
+    names: dict[str, str] = {}
+    ws_ids = {w for w in ws_ids if w}
+    if not ws_ids:
+        return names
+    direct = [w for w in ws_ids if not str(w).startswith("brnd_personal_")]
+    personal = {str(w)[len("brnd_personal_"):]: w for w in ws_ids
+                if str(w).startswith("brnd_personal_")}
+    try:
+        if direct:
+            async for p in db["brand_profiles"].find(
+                    {"brand_id": {"$in": direct}}, {"brand_id": 1, "brand_name": 1}):
+                if p.get("brand_name"):
+                    names[p["brand_id"]] = p["brand_name"]
+        if personal:
+            async for p in db["brand_profiles"].find(
+                    {"user_id": {"$in": list(personal.keys())}}, {"user_id": 1, "brand_name": 1}):
+                ws = personal.get(p.get("user_id"))
+                if ws and p.get("brand_name"):
+                    names[ws] = p["brand_name"]
+    except Exception:
+        pass
+    return names
 
 
 @router.get("/openai-costs")
