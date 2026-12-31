@@ -23,10 +23,11 @@ from app.core.config import settings
 _COSTS_URL = "https://api.openai.com/v1/organization/costs"
 _PROJECTS_URL = "https://api.openai.com/v1/organization/projects"
 
-# Small in-process cache: the Costs API is slow and rate-limited, and the numbers
-# only move once a day. Keyed by the day-window; served for _TTL seconds.
+# Small in-process cache: the Costs API is slow and rate-limited. Kept short so the billed figures
+# stay close to OpenAI's own dashboard (they can still lag a little — OpenAI finalises each day's
+# cost over time). The response carries `as_of` so the page can show how fresh the number is.
 _CACHE: dict = {}
-_TTL = 1800  # 30 minutes
+_TTL = 300  # 5 minutes
 _PROJECTS_CACHE: dict = {"at": 0.0, "names": {}}
 
 
@@ -76,7 +77,8 @@ async def fetch_costs(days: int = 30) -> dict:
     key = f"costs:{days}"
     hit = _CACHE.get(key)
     if hit and time.time() - hit["at"] < _TTL:
-        return {**hit["data"], "cached": True}
+        return {**hit["data"], "cached": True,
+                "as_of": datetime.fromtimestamp(hit["at"], tz=timezone.utc).isoformat()}
 
     headers = {"Authorization": f"Bearer {settings.OPENAI_ADMIN_KEY.strip()}"}
     # start_time is inclusive Unix seconds; day-aligned to UTC midnight.
@@ -130,6 +132,7 @@ async def fetch_costs(days: int = 30) -> dict:
         key=lambda x: x["cost"], reverse=True,
     )
     days_list = [{"day": d, "cost": round(by_day[d], 4)} for d in sorted(by_day)]
+    now = time.time()
     data = {
         "available": True,
         "currency": currency,
@@ -138,6 +141,7 @@ async def fetch_costs(days: int = 30) -> dict:
         "by_day": days_list,
         "days": days,
         "cached": False,
+        "as_of": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
     }
-    _CACHE[key] = {"at": time.time(), "data": data}
+    _CACHE[key] = {"at": now, "data": data}
     return data

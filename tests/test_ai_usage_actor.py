@@ -80,11 +80,13 @@ from datetime import datetime, timedelta, timezone
 from app.routers.admin_ai_usage_router import _window, _fill_days
 
 
-def test_window_today_is_midnight_utc():
+def test_window_today_is_midnight_west_africa_time():
+    # "Today" follows the Nigerian calendar day (WAT, UTC+1): midnight WAT == 23:00 UTC the day before.
+    from app.routers.admin_ai_usage_router import WAT
     w = _window(30, today=True)
-    now = datetime.now(timezone.utc)
-    assert (w.hour, w.minute, w.second, w.microsecond) == (0, 0, 0, 0)
-    assert w.date() == now.date()
+    wat = w.astimezone(WAT)
+    assert (wat.hour, wat.minute, wat.second, wat.microsecond) == (0, 0, 0, 0)
+    assert wat.date() == datetime.now(WAT).date()
 
 
 def test_window_days_looks_back():
@@ -122,3 +124,20 @@ def test_image_routing_keeps_caller_auth_if_present(monkeypatch):
         edit=False,
     )
     assert out["extra_headers"]["Authorization"] == "Bearer caller"
+
+
+def test_context_executor_propagates_into_worker_threads():
+    """A sync call run via the default executor must see the context the caller set — this is what makes
+    scheduled OpenAI calls attribute to a business instead of showing as 'Automated / System'."""
+    import asyncio
+    from app.core import ai_usage
+
+    async def run():
+        ai_usage.install_context_executor()
+        ai_usage.set_context(user_id="U9", workspace_id="brnd_x", feature="content")
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            None, lambda: (ai_usage.ctx_user_id.get(), ai_usage.ctx_workspace.get(), ai_usage.ctx_feature.get())
+        )
+
+    assert asyncio.run(run()) == ("U9", "brnd_x", "content")
