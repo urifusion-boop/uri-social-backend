@@ -20,7 +20,7 @@ from openai import AsyncOpenAI
 from app.core.config import settings
 from app.domain.responses.uri_response import UriResponse
 
-_client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+_client = AsyncOpenAI(api_key=settings.openai_key_for("content"))
 
 COLLECTION = "writing_dna"
 

@@ -14,7 +14,7 @@ from openai import AsyncOpenAI
 
 from app.core.config import settings
 
-_client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+_client = AsyncOpenAI(api_key=settings.openai_key_for("content"))
 
 
 class VoiceSampleAnalyzerService:

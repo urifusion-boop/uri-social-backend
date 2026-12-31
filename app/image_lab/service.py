@@ -60,7 +60,7 @@ def _dump(obj) -> Optional[dict]:
 async def _run_gpt(prompt: str, images: list[bytes], size: str) -> dict:
     """Same call Uri makes: the edit model when pictures are sent in, the generate model otherwise, medium."""
     from openai import AsyncOpenAI
-    client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY, timeout=300)
+    client = AsyncOpenAI(api_key=settings.openai_key_for("image"), timeout=300)
     model = settings.AI_IMAGE_MODEL_EDIT if images else settings.AI_IMAGE_MODEL_GENERATE
     start = time.monotonic()
     try:
