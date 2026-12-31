@@ -9,10 +9,26 @@ from __future__ import annotations
 import math
 from typing import Optional
 
+from . import fee_config
 from .base import cost
 
 PERCENT = 2
-MOST = 200_000          # kobo, per sale
+MOST = 200_000          # kobo, per sale — the pre-panel default, used only for orders with no frozen rate
+
+
+def _cut(snap: Optional[dict], items: int) -> int:
+    """Uri's full cut on an item subtotal of `items` kobo, from whatever rate this order froze at creation.
+
+    New orders carry a tiered snapshot (`tiers`); orders from the single-rate era carry `uri_percent`/`uri_most`;
+    anything older with no snapshot falls back to the pre-panel default (2%, capped at N2,000). This keeps every
+    order on the rate it was created under, whatever the admin changes later."""
+    if items <= 0:
+        return 0
+    if snap and snap.get("tiers"):
+        return fee_config.cut(items, snap)
+    if snap and snap.get("uri_percent") is not None:
+        return min(items * int(snap["uri_percent"]) // 100, int(snap.get("uri_most", MOST)))
+    return min(items * PERCENT // 100, MOST)
 
 
 def uri_fee(order: dict, paid: int) -> int:
@@ -21,8 +37,7 @@ def uri_fee(order: dict, paid: int) -> int:
     kept = min(paid, order["paid_amount"] - order.get("refunded_amount", 0), total)
     if total <= 0 or kept <= 0:
         return 0
-    full = min(items * PERCENT // 100, MOST)
-    return full * kept // total
+    return _cut(order.get("fee_rule"), items) * kept // total
 
 
 def split_for(order: dict, amount: int) -> int:
@@ -32,8 +47,7 @@ def split_for(order: dict, amount: int) -> int:
     items, total = max(0, order["subtotal"] - order["discount_total"]), order["total"]
     if total <= 0 or amount <= 0:
         return 0
-    full = min(items * PERCENT // 100, MOST)
-    return full * min(amount, total) // total
+    return _cut(order.get("fee_rule"), items) * min(amount, total) // total
 
 
 def delivery_split_for(order: dict, amount: int) -> int:
@@ -50,12 +64,19 @@ def delivery_split_for(order: dict, amount: int) -> int:
     return fee * min(amount, total) // total
 
 
-def rule(on: bool, uri: bool, provider_fee: Optional[dict] = None) -> Optional[dict]:
+def rule(on: bool, uri: bool, provider_fee: Optional[dict] = None, cfg: Optional[dict] = None) -> dict:
     """The fee rule an order keeps for its whole life, so a later change of setting, rate or provider never moves its
-    total. `provider_fee` is the active payment company's fee shape (Provider.FEE)."""
-    if not on:
-        return None
-    return {"on": True, "uri_percent": PERCENT if uri else 0, "uri_most": MOST, "fee": dict(provider_fee or {})}
+    total.
+
+    `on` is whether the customer pays the payment fees on top (the shop's switch); `uri` is whether Uri bills a
+    commission at all right now; `cfg` is the live fee config (fee_config.load) whose tier table is frozen here;
+    `provider_fee` is the active payment company's own fee shape (Provider.FEE).
+
+    Always returns a dict (even when the customer doesn't pay the fees) so Uri's own frozen tiers travel with the
+    order for the commission ledger. When `cfg` is omitted it falls back to the pre-panel single rate."""
+    from . import fee_config
+    snap = fee_config.snapshot(cfg or fee_config.DEFAULT, uri)
+    return {"on": bool(on), **snap, "fee": dict(provider_fee or {})}
 
 
 def _shape(kept: dict) -> dict:
@@ -71,7 +92,7 @@ def payment_fee(items: int, base: int, kept: Optional[dict]) -> int:
     `base`. Rounded up to whole naira."""
     if not kept or not kept.get("on") or base <= 0:
         return 0
-    uri = min(max(0, items) * kept["uri_percent"] // 100, kept["uri_most"])
+    uri = _cut(kept, max(0, items))
     shape = _shape(kept)
     bp = int(shape.get("bp", 0))
     flat = int(shape.get("flat", 0)) if base >= int(shape.get("flat_from", 0)) else 0
