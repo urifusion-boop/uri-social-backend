@@ -99,7 +99,7 @@ async def classify_followup(message: str, current_budget_ngn: Optional[float] = 
         "'₦10k' etc. against the current budget above) — else null}."
     )
     try:
-        client = openai.AsyncOpenAI(api_key=settings.openai_key_for("ads"))
+        client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
         resp = await client.chat.completions.create(
             model=ai_models.SMALL,
             response_format={"type": "json_object"},
@@ -154,7 +154,7 @@ async def rewrite_ad_words(headline: str, primary_text: str, instruction: str, f
         "Return ONLY JSON: {\"headline\": \"...\", \"primary_text\": \"...\"}."
     )
     try:
-        client = openai.AsyncOpenAI(api_key=settings.openai_key_for("ads"))
+        client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
         resp = await client.chat.completions.create(
             model=ai_models.WRITER,
             response_format={"type": "json_object"},
@@ -209,7 +209,7 @@ async def explain_plan(
         "that broken out — don't guess."
     )
     try:
-        client = openai.AsyncOpenAI(api_key=settings.openai_key_for("ads"))
+        client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
         resp = await client.chat.completions.create(
             model=ai_models.SMALL,
             messages=[{"role": "user", "content": prompt}],
