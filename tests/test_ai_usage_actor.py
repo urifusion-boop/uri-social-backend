@@ -142,3 +142,16 @@ def test_context_executor_propagates_into_worker_threads():
         )
 
     assert asyncio.run(run()) == ("U9", "brnd_x", "content")
+
+
+def test_hours_fold_into_west_africa_days():
+    """A call at 23:30 UTC belongs to the NEXT day in West Africa Time; one at 10:00 UTC stays same-day."""
+    from app.routers.admin_ai_usage_router import _hours_to_wat_days
+    rows = [
+        {"_id": "2026-12-31T23", "calls": 1, "cost": 1.0},   # WAT 2027-01-01 00:30
+        {"_id": "2026-12-31T10", "calls": 2, "cost": 2.0},   # WAT 2026-12-31 11:00
+        {"_id": "2026-12-31T22", "calls": 3, "cost": 0.5},   # WAT 2026-12-31 23:00
+    ]
+    out = {d["_id"]: d for d in _hours_to_wat_days(rows)}
+    assert out["2026-12-31"]["calls"] == 5 and abs(out["2026-12-31"]["cost"] - 2.5) < 1e-9
+    assert out["2027-01-01"]["calls"] == 1
