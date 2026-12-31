@@ -266,7 +266,7 @@ async def _detect_subject_position(path: str) -> str:
         if not frame_bytes:
             return "center"
         frame_b64 = base64.b64encode(frame_bytes).decode()
-        client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+        client = openai.AsyncOpenAI(api_key=settings.openai_key_for("content"))
         resp = await client.chat.completions.create(
             model=ai_models.SMALL,
             max_completion_tokens=5,
@@ -339,7 +339,7 @@ async def _transcribe_clip(path: str) -> Dict[str, Any]:
     Extracts audio to mp3 first so any video format is accepted.
     Returns {text, srt, words:[{word, start, end}]}
     """
-    client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+    client = openai.AsyncOpenAI(api_key=settings.openai_key_for("content"))
 
     # Extract audio — Whisper rejects .mov/.avi/.mkv natively
     audio_path = await _extract_audio_mp3(path)
@@ -428,7 +428,7 @@ async def _suggest_founder_order(clips: List[Dict]) -> List[str]:
     GPT-4o reads all clip transcripts and returns clip_ids in narrative order.
     Arc: hook → context → story → main point → CTA
     """
-    client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+    client = openai.AsyncOpenAI(api_key=settings.openai_key_for("content"))
 
     clip_lines = []
     for c in clips:
@@ -889,7 +889,7 @@ async def _refine_silence_cuts(
     )
 
     try:
-        client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+        client = AsyncOpenAI(api_key=settings.openai_key_for("content"))
         resp = await client.chat.completions.create(
             model=ai_models.SMALL,
             messages=[{"role": "user", "content": prompt}],
@@ -977,7 +977,7 @@ async def _detect_transcript_repetitions(
         f'{{"cuts":[{{"at":<float>,"end":<float>,"reason":"repeated: <brief description>"}}]}}'
     )
 
-    client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+    client = AsyncOpenAI(api_key=settings.openai_key_for("content"))
     try:
         resp = await client.chat.completions.create(
             model=ai_models.SMALL,
@@ -1160,7 +1160,7 @@ async def _run_ai_analysis(clips_ordered: List[Dict], story_type: str) -> Dict:
     summary = ""
 
     try:
-        client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+        client = AsyncOpenAI(api_key=settings.openai_key_for("content"))
         resp = await client.chat.completions.create(
             model=ai_models.SMALL,
             messages=[{"role": "user", "content": prompt}],
@@ -1503,7 +1503,7 @@ async def _vision_describe_clip(tmp_path: str, clip_id: str) -> Dict[str, Any]:
         return {"clip_id": clip_id, "shows": "product footage", "shot_type": "general", "role": "general"}
 
     frame_b64 = base64.b64encode(frame_bytes).decode()
-    client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+    client = openai.AsyncOpenAI(api_key=settings.openai_key_for("content"))
 
     prompt = """Analyze this product video frame. Return JSON only:
 {
@@ -1558,7 +1558,7 @@ async def _draft_product_script(description: str, clip_count: int) -> Dict[str, 
     Draft a short product video script from a user description.
     Returns {draft: str, lines: List[str]}
     """
-    client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+    client = openai.AsyncOpenAI(api_key=settings.openai_key_for("content"))
     n = max(2, min(clip_count, 6))
 
     prompt = f"""You are Jane, URI Social's AI social media manager.

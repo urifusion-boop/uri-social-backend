@@ -93,7 +93,7 @@ async def generate_voiceover_script(
         "Return ONLY the script text, one line per spoken beat, no headers, no explanation."
     )
     try:
-        client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+        client = openai.AsyncOpenAI(api_key=settings.openai_key_for("content"))
         response = await client.chat.completions.create(
             model=ai_models.WRITER,
             messages=[{"role": "user", "content": prompt}],

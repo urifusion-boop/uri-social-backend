@@ -118,7 +118,7 @@ async def parse_message(message: str, business_name: str = "", category: str = "
         "Return ONLY the JSON object."
     )
     try:
-        client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
+        client = openai.AsyncOpenAI(api_key=settings.openai_key_for("ads"))
         resp = await client.chat.completions.create(
             model=ai_models.SMALL,
             response_format={"type": "json_object"},

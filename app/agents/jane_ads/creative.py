@@ -363,7 +363,7 @@ async def _call_ad_copy_model(prompt: str) -> Optional[dict]:
     (§4 of the creative brief spec) can call it twice without duplicating the
     request/parse boilerplate. Returns None on any failure (caller falls back)."""
     try:
-        client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
+        client = openai.AsyncOpenAI(api_key=settings.openai_key_for("ads"))
         resp = await client.chat.completions.create(
             model=ai_models.SMALL,
             response_format={"type": "json_object"},
@@ -649,7 +649,7 @@ async def write_shoot_script(business_name: str, category: str, goal: str,
         "Return ONLY the JSON."
     )
     try:
-        client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
+        client = openai.AsyncOpenAI(api_key=settings.openai_key_for("ads"))
         resp = await client.chat.completions.create(
             model=ai_models.SMALL,
             response_format={"type": "json_object"},
@@ -802,7 +802,7 @@ async def describe_ad_image(image_url: str) -> str:
     if not settings.jane_ads_openai_key or not (image_url or "").strip():
         return ""
     try:
-        client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
+        client = openai.AsyncOpenAI(api_key=settings.openai_key_for("ads"))
         resp = await client.chat.completions.create(
             model=ai_models.SMALL,
             messages=[{"role": "user", "content": [

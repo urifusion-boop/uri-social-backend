@@ -137,7 +137,7 @@ _ANALYSIS_PROMPT = (
 async def _vision(image_url: str, prompt: str = "") -> dict:
     if not settings.OPENAI_API_KEY:
         raise RuntimeError("OPENAI_API_KEY is not configured")
-    client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+    client = openai.AsyncOpenAI(api_key=settings.openai_key_for("intel"))
     last: Optional[Exception] = None
     for model in MODELS:
         try:

@@ -9294,7 +9294,7 @@ async def agent_chat_stream(
     stream_system_prompt = _build_agent_system_prompt_stream(brand_ctx)
     messages = _build_oai_messages(stream_system_prompt, request)
 
-    async_client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+    async_client = AsyncOpenAI(api_key=settings.openai_key_for("content"))
 
     async def generate():
         full_text = ""
@@ -9421,7 +9421,7 @@ async def agent_chat(
             from app.core.config import settings
             request_with_prompt = type("R", (), {"messages": request.messages, "image_url": request.image_url})()
             oai_messages = _build_oai_messages(system_prompt, request_with_prompt)
-            _ac = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+            _ac = AsyncOpenAI(api_key=settings.openai_key_for("content"))
             result = await _ac.chat.completions.create(
                 model=ai_models.SMALL, messages=oai_messages, temperature=0.4
             )
@@ -10652,7 +10652,7 @@ Rules:
 - Only the JSON object."""
 
     try:
-        client = AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
+        client = AsyncOpenAI(api_key=settings.openai_key_for("content"))
         resp = await client.chat.completions.create(
             model=ai_models.SMALL,
             messages=[{"role": "user", "content": prompt}],

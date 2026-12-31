@@ -252,7 +252,7 @@ async def generate_plan_variants(
         "Return ONLY the JSON."
     )
     try:
-        client = openai.AsyncOpenAI(api_key=settings.jane_ads_openai_key)
+        client = openai.AsyncOpenAI(api_key=settings.openai_key_for("ads"))
         resp = await client.chat.completions.create(
             model=ai_models.WRITER,
             response_format={"type": "json_object"},

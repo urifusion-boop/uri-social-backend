@@ -441,7 +441,7 @@ class VideoEditService:
             if not os.path.exists(audio_path) or os.path.getsize(audio_path) < 1000:
                 return []
 
-            client = OpenAI(api_key=settings.OPENAI_API_KEY)
+            client = OpenAI(api_key=settings.openai_key_for("content"))
             with open(audio_path, "rb") as f:
                 result = client.audio.transcriptions.create(
                     model="whisper-1",
