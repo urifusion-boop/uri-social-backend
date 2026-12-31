@@ -59,10 +59,20 @@ def set_context(*, user_id=None, user_email=None, workspace_id=None, feature=Non
 # Estimate only, for relative attribution. Keep the big current models here;
 # unknown models still get logged with cost 0 and are flagged (model recorded),
 # so a missing price never loses the row — it just shows as $0 until added.
+# Keyed by the model the API actually served (response.model). app/core/ai_models.py
+# rewrites retired names to the current GPT-6 tiers before the call, so those are the
+# names that show up at runtime; the older names are kept for the odd call that isn't
+# rewritten and so historical rows still price.
 _CHAT_PRICES = {
+    # current tiers (app/core/ai_models.py)
+    "gpt-6.2-sol":  (2.0, 10.0),
+    "gpt-6-luna":   (0.50, 2.0),
+    "gpt-6":        (1.0, 5.0),
+    # still-valid / passthrough
     "gpt-5":        (1.25, 10.0),
     "gpt-5-mini":   (0.25, 2.0),
     "gpt-5-nano":   (0.05, 0.40),
+    # legacy (rewritten at runtime; kept for pricing stray/historical calls)
     "gpt-4.1":      (2.0, 8.0),
     "gpt-4.1-mini": (0.40, 1.60),
     "gpt-4.1-nano": (0.10, 0.40),
@@ -70,7 +80,6 @@ _CHAT_PRICES = {
     "gpt-4o-mini":  (0.15, 0.60),
     "o3":           (2.0, 8.0),
     "o4-mini":      (1.10, 4.40),
-    "gpt-6":        (2.0, 10.0),
 }
 _EMBED_PRICES = {  # input only
     "text-embedding-3-small": 0.02,
@@ -79,10 +88,14 @@ _EMBED_PRICES = {  # input only
 # Rough per-image estimate (USD). gpt-image-1 varies by size/quality; this is a
 # mid estimate so image spend shows up proportionally, not to the cent.
 _IMAGE_PRICE_EACH = {
-    "gpt-image-1": 0.04,
-    "dall-e-3":    0.04,
-    "dall-e-2":    0.02,
+    "gpt-image-2.6-sunburst": 0.08,  # edit / high quality
+    "gpt-image-2.6-flare":    0.04,  # generate
+    "gpt-image-2":            0.04,
+    "gpt-image-1":            0.04,
+    "dall-e-3":               0.04,
+    "dall-e-2":               0.02,
 }
+_IMAGE_PRICE_DEFAULT = 0.04  # so an image call is never recorded at $0 just for a missing key
 _AUDIO_PRICE_PER_MIN = {  # whisper + gpt-4o transcribe family
     "whisper-1": 0.006,
     "gpt-4o-transcribe": 0.006,
@@ -114,7 +127,9 @@ def _embed_cost(model: str, inp: int) -> float:
 
 def _image_cost(model: str, n: int) -> float:
     p = _match(_IMAGE_PRICE_EACH, model or "")
-    return round((p or 0.0) * max(1, n), 6)
+    if p is None:
+        p = _IMAGE_PRICE_DEFAULT
+    return round(p * max(1, n), 6)
 
 
 def _audio_cost(model: str, seconds: float) -> float:
@@ -240,7 +255,10 @@ def _api_key_of(resource) -> str:
 def _finish(resource, kind, kwargs, resp, ms, ok, error=""):
     """Build + queue the row for one completed (or failed) call. Best-effort."""
     try:
-        model = (kwargs.get("model") if isinstance(kwargs, dict) else "") or ""
+        requested = (kwargs.get("model") if isinstance(kwargs, dict) else "") or ""
+        # Prefer the model the API actually served — ai_models.py rewrites retired
+        # names before the call, and response.model reflects the real one.
+        model = (getattr(resp, "model", None) or requested) if ok else requested
         api_key = _api_key_of(resource)
         if not ok:
             _record(_event(kind, model, api_key, ms, False, error=error))
