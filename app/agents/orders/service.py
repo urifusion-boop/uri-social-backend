@@ -187,8 +187,9 @@ async def _fee_rule(db, business_id: str, currency: str, body: dict) -> Optional
     from app.agents.checkout.payments import accounts, fee_config
     from app.agents.checkout.payments.fee import rule
     company = await accounts.provider()
-    shape = getattr(company, "FEE", {}) if company else {}
     cfg = await fee_config.load(db)
+    # The company's own fee: the admin's saved override if there is one, otherwise the provider's file rate.
+    shape = fee_config.effective_processor(cfg, getattr(company, "FEE", {}) if company else {})
     return rule((await switches.read(db, business_id))["fees_on_customer"], since() is not None, shape, cfg)
 
 
