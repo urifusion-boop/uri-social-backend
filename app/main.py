@@ -44,6 +44,7 @@ from app.routers.agency_router import router as agency_router
 from app.agents.social_media_manager.routers.sdk_router import router as sdk_router
 from app.routers.jane_escalations_router import router as jane_escalations_router
 from app.routers.admin_ai_usage_router import router as admin_ai_usage_router
+from app.routers.admin_fees_router import router as admin_fees_router
 from app.core import ai_usage
 from app.middleware.ai_usage_context import AiUsageContextMiddleware
 
@@ -565,6 +566,7 @@ app.include_router(workspace_member_router)
 # Include admin router (admin-only user management)
 app.include_router(admin_router, tags=["Admin"])
 app.include_router(admin_ai_usage_router)
+app.include_router(admin_fees_router)
 app.include_router(jane_escalations_router)
 
 # Serve generated images directly from backend (avoids third-party CDN like imgBB)
