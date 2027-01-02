@@ -15,7 +15,7 @@ PAUSED, CHANNEL_OFF = "paused", "channel_off"
 
 async def read(db, business_id: str) -> dict:
     row = await db[SETTINGS].find_one({"_id": business_id}) or {}
-    return {"buttons": row.get("buttons", True), "paused": bool(row.get("paused")), "bag_reminder": bool(row.get("bag_reminder")),
+    return {"buttons": row.get("buttons", True), "paused": bool(row.get("paused")), "bag_reminder": bool(row.get("bag_reminder", True)),
             "channels_off": [c for c in row.get("channels_off") or [] if c in CHANNELS], "on_delivery": False,
             # Who pays Squad's and Uri's fees. Customers, unless the shop chose to take them from its own price.
             "fees_on_customer": row.get("fees_on_customer", True)}
