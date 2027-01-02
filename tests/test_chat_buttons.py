@@ -197,7 +197,8 @@ def test_buy_now_makes_the_bag_and_sends_the_checkout_button(out):
     order, = bag(out, cid)
     assert order["status"] == "awaiting_customer" and order["total"] == 4_500_000
     kind, text, extras = out.sent[-1]
-    assert order["public_token"] in text and extras["link_label"] == "Check out" and "₦45,000" in text
+    assert "₦45,000" in text and "http" not in text, "the confirmation is clean; the link comes when they tap Check out"
+    assert [i for i, _ in extras["replies"]] == [chat_buttons.MORE, chat_buttons.VIEW, chat_buttons.PAY]
     assert stock_of(out, shoe["id"])["reserved"] == 0, "nothing is held until they place it"
     tap(out, cid, f"uri:buy:{shoe['id']}")
     assert bag(out, cid)[0]["lines"][0]["quantity"] == 1, "tapping Buy now again doesn't buy two"
@@ -208,6 +209,41 @@ def test_buy_now_makes_the_bag_and_sends_the_checkout_button(out):
     assert [x["quantity"] for x in order["lines"]] == [2, 1] and order["total"] == 9_600_000 and "3 items, ₦96,000" in out.sent[-1][1]
     run(agent.process_inbound(out.db, "b1", cid, str(mid), None, out.words))
     assert len(bag(out, cid)) == 1, "the same tap handled twice changes nothing"
+
+
+def test_the_bag_menu_lets_a_customer_browse_view_and_check_out(out):
+    """After something is in the bag, the customer can keep shopping entirely by tapping: add more, look in
+    the bag, check out, or open the full shop — and every onward link is a button, never raw text."""
+    shoe, cid = item(out, initial_quantity=5), chat(out)
+    tap(out, cid, f"uri:add:{shoe['id']}")
+    assert [i for i, _ in out.sent[-1][2]["replies"]] == [chat_buttons.MORE, chat_buttons.VIEW, chat_buttons.PAY]
+    order, = bag(out, cid)
+    # Check out → the order link, as a button
+    tap(out, cid, chat_buttons.PAY, "Check out")
+    _, text, extras = out.sent[-1]
+    assert order["public_token"] in text and extras["link_label"] == "Check out"
+    # View bag → the lines and total, with a way to keep shopping or check out
+    tap(out, cid, chat_buttons.VIEW, "View bag")
+    _, text, extras = out.sent[-1]
+    assert shoe["name"] in text and "₦45,000" in text
+    assert [i for i, _ in extras["replies"]] == [chat_buttons.MORE, chat_buttons.PAY]
+    # Add more → a list of products to tap, ending with "See all items"
+    tap(out, cid, chat_buttons.MORE, "Add more")
+    rows = out.sent[-1][2]["choices"]["rows"]
+    assert rows[0][0] == f"uri:add:{shoe['id']}" and rows[-1][0] == chat_buttons.SHOP
+    # See all items → the full shop page, as a button (the refined UI the brand already has)
+    tap(out, cid, chat_buttons.SHOP, "See all items")
+    _, text, extras = out.sent[-1]
+    assert "/shop/?s=" in text and extras["link_label"] == "See all items"
+
+
+def test_the_menu_on_an_empty_bag_points_back_to_shopping(out):
+    cid = chat(out)
+    conv = run(out.db[CONVERSATIONS].find_one({"_id": ObjectId(cid)}))
+    for which in (chat_buttons.VIEW, chat_buttons.PAY):
+        run(chat_buttons.handle(out.db, conv, {"_id": ObjectId(), "button": which}, out.words))
+        assert "empty" in out.sent[-1][1].lower()
+        assert [i for i, _ in out.sent[-1][2]["replies"]] == [chat_buttons.MORE, chat_buttons.SHOP]
 
 
 def test_an_item_with_options_asks_which_one_first(out):
