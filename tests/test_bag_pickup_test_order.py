@@ -85,14 +85,16 @@ def left_bag(env, hours=4, window=True, platform="whatsapp"):
 
 def test_one_reminder_three_hours_after_the_customer_went_quiet(env, said):
     order = left_bag(env)
-    assert run(reminders.sweep(env.db)) == 0, "off until the shop switches it on"
-    run(env.db[ORDERS].update_one({"_id": order["id"]}, {"$set": {"bag_reminded_at": None}}))
-    switch(env, bag_reminder=True)
-    assert run(reminders.sweep(env.db)) == 1 and run(reminders.sweep(env.db)) == 0, "never twice"
+    # On by default (the shop can turn it off): one reminder goes, and never a second.
+    assert run(reminders.sweep(env.db)) == 1 and run(reminders.sweep(env.db)) == 0, "on by default, never twice"
     text, key, extras = said[0]
     assert text.startswith("Your Air Max is still in your bag, Ada. Want to finish your order?") and "/order/?t=" in text
     assert extras == {"link_label": "Finish checking out"} and key == f"bag:{order['id']}"
     assert "—" not in text
+    # A shop that switches it off gets no reminder on a fresh bag.
+    left_bag(env)
+    switch(env, bag_reminder=False)
+    assert run(reminders.sweep(env.db)) == 0, "off when the shop turns it off"
 
 
 def test_no_reminder_mid_chat_after_a_day_outside_the_window_or_while_paused(env, said):
