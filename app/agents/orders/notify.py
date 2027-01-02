@@ -24,6 +24,20 @@ def _money(minor: int, currency: str) -> str:
     return f"{symbol}{minor / 100:,.0f}" if minor % 100 == 0 else f"{symbol}{minor / 100:,.2f}"
 
 
+def _items_summary(order: dict) -> str:
+    """Each line of the order, so a customer coming back to the chat sees exactly what they ordered, not just a
+    total: "• 2× Dev Cap (khaki) — ₦12,000"."""
+    cur = order["currency"]
+    rows = []
+    for line in order.get("lines", []):
+        snap = line.get("snapshot") or {}
+        name = snap.get("name") or "Item"
+        if snap.get("variant"):
+            name += f" ({snap['variant']})"
+        rows.append(f"• {line['quantity']}× {name} — {_money(line.get('line_total') or 0, cur)}")
+    return "\n".join(rows)
+
+
 def _see_you(order: dict) -> str:
     at = (order.get("delivery") or {}).get("pickup_at")
     if not at:
@@ -42,8 +56,9 @@ def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay:
     if kind == "confirmed" and actor == "customer:checkout":
         from app.agents.checkout.links import checkout_link
         link = checkout_link(order)
-        return "", (f"Thank you! Your order {n} is in. Total {_money(order['total'], cur)}."
-                    + (f" You can see it any time here:\n{link}" if link else ""))
+        items = _items_summary(order)
+        return "", (f"Thank you! Your order {n} is in 🎉\n{items}\nTotal {_money(order['total'], cur)}."
+                    + (f"\nYou can see it any time here:\n{link}" if link else ""))
     if kind == "confirmed" and actor != "jane":
         return "", f"Your order {n} is confirmed. Total {_money(order['total'], cur)}. We'll send payment details shortly."
     if kind == "shop_approved":
@@ -129,6 +144,11 @@ def message_for(kind: str, order: dict, payload: dict, actor: str, asked_to_pay:
             return "", ""
         return "", (f"Order {n} was cancelled because payment wasn't received in time, so nothing is held for you now. "
                     "If you'd still like it, just reply here.")
+    if kind == "cancelled" and payload.get("requested_by") == "customer":
+        # The customer cancelled it themselves, from the order page. Tell them it's done, in the chat, so they have
+        # a clear trail — and offer to start again. The "See all items" button is added below in maybe().
+        due = f" Your refund of {_money(order['paid_amount'], cur)} will be handled by the team." if order["paid_amount"] else ""
+        return "", f"Your order {n} has been cancelled.{due} Would you like to start a new order? Tap See all items below."
     if kind == "cancelled" and payload.get("requested_by") != "customer":
         due = f" Your refund of {_money(order['paid_amount'], cur)} will be handled by the team." if order["paid_amount"] else ""
         return "", f"Order {n} has been cancelled.{due}"
@@ -206,6 +226,11 @@ async def maybe(db, order_id: str, kind: str, actor: str, payload: dict, transpo
         if kind in ("receipt_asked", "receipt_reminder"):
             from .receipt import replies
             extras = {"replies": replies(order)}
+        if kind == "cancelled" and payload.get("requested_by") == "customer":
+            from app.agents.checkout.shop import link_for
+            url = await link_for(db, conv)
+            if url:                                    # a tappable "See all items" so they can start a new order at once
+                text, extras = f"{text}\n{url}", {"link_label": "See all items"}
         record = await send_reply(db, order["business_id"], channel["conversation_id"], text, idempotency_key=f"order:{note['dedupe']}"[:120],
                                   actor_id=AGENT_ACTOR, transport=transport or meta_transport, account=await account_for(db, conv) or {},
                                   order_update=True, extras=extras, pictures=shared_photos(payload))
