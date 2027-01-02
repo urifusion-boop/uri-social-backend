@@ -1,16 +1,17 @@
-"""What Uri earns on a sale paid through the checkout: 2% of the items, at most N2,000, given back with a refund.
+"""What Uri earns on a sale paid through the checkout: its tiered cut of the items (set in the admin fee panel), at
+most the tier's cap, given back with a refund.
 
-And the payment fee a customer pays when the shop chose to add the fees to the price: worked out so that after the
-payment company takes its share of everything paid and Uri takes its share of the items, the shop still gets what it
-priced. The payment company's own rate is never written here: it comes in as a fee shape the active provider gives
-(see base.cost), and an order keeps the shape it was created with, so no later switch of provider moves its total."""
+And the payment fee a customer pays when the shop chose to add the fees to the price: a clean percentage of the
+ITEMS alone — Uri's own cut plus the payment company's headline rate, both on the item subtotal, never on the
+delivery charge or tax. The payment company's own rate is never written here: it comes in as a fee shape the active
+provider gives (Provider.FEE, or an admin override), and an order keeps the shape it was created with, so no later
+switch of provider moves its total. The company's flat add-on and its cut on the delivery it settles are carried by
+Uri, not shown to the customer."""
 from __future__ import annotations
 
-import math
 from typing import Optional
 
 from . import fee_config
-from .base import cost
 
 PERCENT = 2
 MOST = 200_000          # kobo, per sale — the pre-panel default, used only for orders with no frozen rate
@@ -88,19 +89,21 @@ def _shape(kept: dict) -> dict:
 
 
 def payment_fee(items: int, base: int, kept: Optional[dict]) -> int:
-    """Kobo added to an order of `items` (after discounts) and `base` (items, delivery and tax) so the shop still gets
-    `base`. Rounded up to whole naira."""
-    if not kept or not kept.get("on") or base <= 0:
+    """Kobo added to the price when the shop passes the fees on to the customer — worked out on the ITEM subtotal
+    alone (`items`, after discounts), never on the delivery charge or tax. It is Uri's own cut plus the payment
+    company's headline percentage, both on the items, so the line reads as a clean percentage of the goods: a
+    N27,000 order with Uri at 0.5% and the company at 1.5% carries a N540 fee whatever the delivery costs.
+
+    The company's flat add-on, and its percentage on the delivery it actually settles, are carried by Uri and are
+    not added to what the customer sees. Rounded up to whole naira. (`base` — items + delivery + tax — stays in the
+    signature for the caller's total; it is deliberately not part of the fee.)"""
+    items = max(0, items)
+    if not kept or not kept.get("on") or items <= 0:
         return 0
-    uri = _cut(kept, max(0, items))
     shape = _shape(kept)
-    bp = int(shape.get("bp", 0))
-    flat = int(shape.get("flat", 0)) if base >= int(shape.get("flat_from", 0)) else 0
-    denom = 10_000 - bp or 1
-    fee = math.ceil((uri * 10_000 + base * bp + flat * 10_000) / denom)      # close to the answer; the loops settle it
-    fee = -(-fee // 100) * 100                                               # up to whole naira
-    while fee < uri + cost(base + fee, shape):
-        fee += 100
-    while fee - 100 >= uri + cost(base + fee - 100, shape) and fee >= 100:   # the cap: no more than is needed
-        fee -= 100
-    return fee
+    bp, most = int(shape.get("bp", 0)), int(shape.get("most", 0))
+    company = items * bp // 10_000
+    if most:
+        company = min(company, most)                                         # the payment company's own cap
+    fee = _cut(kept, items) + company
+    return -(-fee // 100) * 100                                              # up to whole naira
