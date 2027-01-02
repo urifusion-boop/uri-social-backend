@@ -21,7 +21,7 @@ BUY, ADD = "Buy now", "Add to bag"
 # The shopping menu that travels under a bag, so a customer can keep going by tapping, never by typing a link.
 MORE, VIEW, PAY, SHOP = "uri:more", "uri:bag", "uri:pay", "uri:shop"
 NAV = [(MORE, "➕ Add more"), (VIEW, "🛒 View bag"), (PAY, "✅ Check out")]
-_EMPTY = [(MORE, "➕ Add more"), (SHOP, "🛒 See all items")]
+_EMPTY = [(MORE, "🛍️ See all items")]       # an empty bag: one button to the refined shop page
 _ID = re.compile(r"^[\w-]{1,64}$")
 
 
@@ -180,24 +180,12 @@ async def _nav(db, conv: dict, which: str, tap: str, transport) -> Optional[dict
     from app.agents.checkout import shop
     business_id, cid = conv["workspace_id"], str(conv["_id"])
     bag = await _bag(db, business_id, cid)
-    if which == "shop":
+    if which in ("shop", "more"):
+        # Both "Add more" and "See all items" open the SAME refined shop page (images, filters, and the SAME cart the
+        # chat is building — adding there updates this very order). One consistent place to browse, never a bare list.
         url = await shop.link_for(db, conv)
-        text = f"Here's everything we have 👇\n{url}" if url else "Tell me what you're after and I'll find it for you."
+        text = f"Here's everything we have — tap to browse and add 👇\n{url}" if url else "Tell me what you're after and I'll find it for you."
         return await _say(db, conv, text, f"nav:{tap}", {"link_label": "See all items"}, transport)
-    if which == "more":
-        rows = []
-        for it in await shop.listing(db, business_id):
-            if it.get("sold_out"):
-                continue
-            price = _money(it["price"], it["currency"])
-            rows.append((f"uri:add:{it['id']}", it["name"], f"from {price}" if it.get("from_price") else price))
-            if len(rows) >= 9:                      # leave room for "See all items"; the full list lives on the shop page
-                break
-        if not rows:
-            return await _say(db, conv, "What would you like? Tell me and I'll check for you.", f"nav:{tap}", {}, transport)
-        rows.append((SHOP, "🔎 See all items", "Open the full shop page"))
-        body = "What would you like to add?"
-        return await _say(db, conv, body, f"nav:{tap}", {"choices": {"body": body, "button": "Browse", "rows": rows}}, transport)
     if which == "pay":
         if not bag or not bag.get("lines"):
             return await _say(db, conv, "Your bag is empty. Tap Add more to start. 🛍️", f"nav:{tap}", {"replies": _EMPTY}, transport)
