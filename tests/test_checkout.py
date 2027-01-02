@@ -120,23 +120,31 @@ def test_missing_details_are_named_box_by_box(env):
     assert place(env, url).status_code == 422, "nothing is placed without details"
 
 
-def test_pickup_is_offered_only_when_the_shop_set_it_and_drops_the_delivery_fee(env):
+def test_pickup_is_always_offered_and_drops_the_delivery_fee(env):
+    """A customer can ALWAYS choose to collect from the vendor — pickup is there in every case, even before the
+    shop sets anything, because a vendor that delivers still has a point the order leaves from."""
     _, _, url = start(env, delivery={"method": "delivery", "address": "", "fee": 2500})
-    assert [o["method"] for o in env.get(url).json()["delivery_options"]] == ["delivery"]
-    run(business.save(env.db, "b1", {"delivery": {"pickup": "18 Herbert Macaulay Way, 9 to 6"}}))
+    opts = env.get(url).json()["delivery_options"]
+    assert [o["method"] for o in opts] == ["delivery", "pickup"]
+    assert next(o for o in opts if o["method"] == "pickup")["where"] == "At the shop"
+    # Choosing pickup drops the delivery fee; going back to delivery brings it back.
     assert details(env, url, method="pickup", address="")["total"] == 4_500_000
     assert details(env, url)["total"] == 4_750_000, "going back to delivery brings the fee back"
+    # When the shop types a pickup address, that's what the customer is shown.
+    run(business.save(env.db, "b1", {"delivery": {"pickup": "18 Herbert Macaulay Way, 9 to 6"}}))
+    where = next(o for o in env.get(url).json()["delivery_options"] if o["method"] == "pickup")["where"]
+    assert where == "18 Herbert Macaulay Way, 9 to 6"
 
 
-def test_pickup_is_offered_when_the_shop_set_only_its_hours(env):
-    """A shop that set its pickup hours (but never typed a pickup address) still offers pickup — setting the
-    hours is the owner saying 'you can come and collect' (prod: Uri SuperStore had hours but no address)."""
+def test_pickup_shows_the_shops_hours_as_choosable_times(env):
+    """Pickup is there from the start; once the shop sets its hours, those become choosable pickup times."""
     from app.agents.checkout import pickup
     _, _, url = start(env, delivery={"method": "delivery", "address": "", "fee": 2500})
-    assert [o["method"] for o in env.get(url).json()["delivery_options"]] == ["delivery"]
+    pick = next(o for o in env.get(url).json()["delivery_options"] if o["method"] == "pickup")
+    assert pick["fee"] == 0 and not pick.get("times")    # offered, free, no set times yet
     run(pickup.save(env.db, "b1", {"days": [0, 1, 2, 3, 4], "from": "09:00", "to": "18:00"}, "owner"))
     pick = next(o for o in env.get(url).json()["delivery_options"] if o["method"] == "pickup")
-    assert pick["fee"] == 0 and pick["where"]            # offered, free, and says where to come
+    assert pick["times"], "the shop's hours become choosable pickup times"
 
 
 def test_things_that_are_not_delivered_need_no_address(env):
