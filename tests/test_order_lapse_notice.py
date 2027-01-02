@@ -67,8 +67,20 @@ def test_the_lapse_notice_says_why_and_how_to_carry_on():
     _, text = notify.message_for("cancelled", order, LAPSED, "system", asked_to_pay=True)
     assert "payment wasn't received in time" in text and "reply here" in text
     assert notify.message_for("cancelled", order, LAPSED, "system", asked_to_pay=False) == ("", "")
-    # Other cancellations are unchanged.
+    # A cancellation by the shop/team is unchanged.
     assert notify.message_for("cancelled", order, {"requested_by": "merchant"}, "u1")[1] == "Order ORD-7 has been cancelled."
-    assert notify.message_for("cancelled", order, {"requested_by": "customer"}, "jane") == ("", "")
+    # A customer who cancels from the order page now gets a chat confirmation + an offer to start again.
+    customer = notify.message_for("cancelled", order, {"requested_by": "customer"}, "jane")[1]
+    assert "ORD-7 has been cancelled" in customer and "start a new order" in customer.lower()
     paid = {**order, "paid_amount": 50}
     assert "refund" in notify.message_for("cancelled", paid, LAPSED, "system", asked_to_pay=False)[1]
+
+
+def test_the_confirmation_lists_each_item_not_just_a_total():
+    order = {"order_number": "ORD-9", "currency": "NGN", "total": 1_200_000, "public_token": "tok",
+             "lines": [{"quantity": 2, "line_total": 1_200_000, "snapshot": {"name": "Dev Cap", "variant": "khaki"}},
+                       {"quantity": 1, "line_total": 600_000, "snapshot": {"name": "Logo Tee", "variant": ""}}]}
+    _, text = notify.message_for("confirmed", order, {}, "customer:checkout")
+    assert "ORD-9 is in" in text
+    assert "2× Dev Cap (khaki) — ₦12,000" in text and "1× Logo Tee — ₦6,000" in text
+    assert "Total ₦12,000" in text
