@@ -28,8 +28,27 @@ def test_a_message_that_ends_with_the_order_link_becomes_a_button():
     assert card["action"]["parameters"] == {"display_text": "Check out", "url": LINK}
     assert rich.meta("facebook", text, {})["attachment"]["payload"]["buttons"][0]["title"] == "See your order"
     assert rich.meta("instagram", text, {}) is None, "Instagram's website hides those, so the link stays in the words"
-    for plain in ("Hello", f"{LINK} is your link", LINK, "x" * 1100 + "\n" + LINK, "See https://shop.test/other?t=1"):
+    # Still plain words when there's no order/shop link to lift out, or it can't fit a button's body.
+    for plain in ("Hello", "x" * 1100 + "\n" + LINK, "See https://shop.test/other?t=1"):
         assert rich.whatsapp(plain, {}) is None
+
+
+def test_a_link_anywhere_in_the_message_becomes_a_button_never_raw_text():
+    """A customer must never see a raw link. Wherever Jane puts it — even with a question after it — it is
+    lifted into a button and the words around it are kept (prod: 'Add them to your order here: <link>
+    Which tissue would you like?')."""
+    shop = "https://shop.test/shop/?s=F0krfrX8"
+    text = (f"For 1 each, these are available:\nFresh Tomatoes, ₦20\nRosa Tissue, ₦20\n"
+            f"Add them to your order here:\n{shop}\nWhich tissue would you like?")
+    card = rich.whatsapp(text, {})
+    assert card["type"] == "cta_url" and card["action"]["parameters"]["url"] == shop
+    assert "http" not in card["body"]["text"]
+    assert "Fresh Tomatoes" in card["body"]["text"] and "Which tissue would you like?" in card["body"]["text"]
+    # A message that is only a link still goes out as a button, never as raw text.
+    bare = rich.whatsapp(shop, {})
+    assert bare["type"] == "cta_url" and "http" not in bare["body"]["text"]
+    # Facebook gets the same button treatment.
+    assert rich.meta("facebook", text, {})["attachment"]["payload"]["template_type"] == "button"
 
 
 def test_a_message_that_ends_with_the_shop_link_becomes_a_see_all_button():
