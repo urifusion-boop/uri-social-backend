@@ -128,6 +128,17 @@ def test_pickup_is_offered_only_when_the_shop_set_it_and_drops_the_delivery_fee(
     assert details(env, url)["total"] == 4_750_000, "going back to delivery brings the fee back"
 
 
+def test_pickup_is_offered_when_the_shop_set_only_its_hours(env):
+    """A shop that set its pickup hours (but never typed a pickup address) still offers pickup — setting the
+    hours is the owner saying 'you can come and collect' (prod: Uri SuperStore had hours but no address)."""
+    from app.agents.checkout import pickup
+    _, _, url = start(env, delivery={"method": "delivery", "address": "", "fee": 2500})
+    assert [o["method"] for o in env.get(url).json()["delivery_options"]] == ["delivery"]
+    run(pickup.save(env.db, "b1", {"days": [0, 1, 2, 3, 4], "from": "09:00", "to": "18:00"}, "owner"))
+    pick = next(o for o in env.get(url).json()["delivery_options"] if o["method"] == "pickup")
+    assert pick["fee"] == 0 and pick["where"]            # offered, free, and says where to come
+
+
 def test_things_that_are_not_delivered_need_no_address(env):
     guide = item(env, name="Guide", sku="G", item_type="digital", availability_type="unlimited", initial_quantity=None)
     _, _, url = start(env, shoe=guide)
