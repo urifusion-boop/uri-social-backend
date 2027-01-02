@@ -29,30 +29,44 @@ def use_squad(monkeypatch):
     monkeypatch.setattr(accounts, "provider", provider)
 
 
-def squad(total):
-    return min(-(-total * 120 // 10_000), SQUAD_MOST)
-
-
 def srule(on, uri):
     return rule(on, uri, SHAPE)
 
 
+def company_on_items(items):
+    """The payment company's headline rate on the items only, capped at its own most — what the customer's fee now
+    carries for the company (no flat, no delivery)."""
+    return min(items * 120 // 10_000, SQUAD_MOST)
+
+
 @pytest.mark.parametrize("naira", [500, 5_000, 15_000, 99_999, 125_000, 2_000_000])
-def test_the_shop_gets_its_price_after_both_fees(naira):
-    base = naira * 100
-    fee = payment_fee(base, base, srule(True, True))
-    paid = base + fee
+def test_the_fee_is_a_clean_cut_of_the_items_only(naira):
+    items = naira * 100
+    fee = payment_fee(items, items, srule(True, True))
     assert fee % 100 == 0, "whole naira"
-    assert paid - squad(paid) - min(base * 2 // 100, 200_000) >= base, "the shop still gets what it priced"
-    assert payment_fee(base, base, srule(True, True)) - 100 < min(base * 2 // 100, 200_000) + squad(paid), "no more than needed"
+    want = -(-(min(items * 2 // 100, 200_000) + company_on_items(items)) // 100) * 100
+    assert fee == want, "Uri's cut on the items + the company's rate on the items, rounded up"
+    assert payment_fee(items, items + 9_999_999, srule(True, True)) == fee, "delivery never changes the fee"
 
 
-def test_5000_becomes_5162_and_no_rule_means_no_fee():
-    assert payment_fee(500_000, 500_000, srule(True, True)) == 16_200
-    assert payment_fee(500_000, 500_000, srule(True, False)) == 6_100, "where Uri's fee isn't charged, only Squad's is added"
+def test_5000_becomes_5160_and_no_rule_means_no_fee():
+    # N5,000 of items: Uri 2% = N100, Squad 1.2% = N60 -> N160
+    assert payment_fee(500_000, 500_000, srule(True, True)) == 16_000
+    assert payment_fee(500_000, 500_000, srule(True, False)) == 6_000, "where Uri's fee isn't charged, only the company's is added"
     assert payment_fee(500_000, 500_000, srule(False, True)) == 0 and payment_fee(500_000, 500_000, None) == 0
     big = payment_fee(20_000_000, 20_000_000, srule(True, True))
     assert big == 200_000 + 150_000, "both caps"
+
+
+def test_the_fee_reads_as_the_tiered_total_rate_on_the_goods():
+    """Two-tier config (Uri 1% up to N20k, 0.5% above) + a 1.5% company rate: the customer sees a flat 2.5% / 2% of the
+    goods, with the delivery charge making no difference."""
+    paystack = {"bp": 150, "most": 200_000, "flat": 10_000, "flat_from": 250_000}
+    tiers = [{"up_to": 20_000_00, "bp": 100, "cap": 200_000, "min": 0, "flat": 0},
+             {"up_to": None, "bp": 50, "cap": 200_000, "min": 0, "flat": 0}]
+    r = rule(on=True, uri=True, provider_fee=paystack, cfg={"enabled": True, "tiers": tiers})
+    assert payment_fee(27_000_00, 27_000_00 + 2_475_00, r) == 540_00, "items N27,000 (>N20k) -> 2% = N540, delivery ignored"
+    assert payment_fee(10_000_00, 10_000_00, r) == 250_00, "items N10,000 (<=N20k) -> 2.5% = N250"
 
 
 async def _shop(on=None):
@@ -79,7 +93,7 @@ def test_new_shops_add_the_fee_and_a_shop_can_take_it_from_its_price(monkeypatch
         db, bag = await _shop()
         assert (await switches.read(db, W))["fees_on_customer"] is True
         order = await _order(db, bag)
-        assert (order["subtotal"], order["payment_fee"], order["total"]) == (500_000, 16_200, 516_200)
+        assert (order["subtotal"], order["payment_fee"], order["total"]) == (500_000, 16_000, 516_000)
         assert uri_fee(order, 0) == 0 and uri_fee({**order, "paid_amount": order["total"]}, order["total"]) == 10_000, \
             "Uri's 2% is still on the items, not on the fee"
 
@@ -87,7 +101,7 @@ def test_new_shops_add_the_fee_and_a_shop_can_take_it_from_its_price(monkeypatch
         mine = await _order(db, bag)
         assert (mine["payment_fee"], mine["total"]) == (0, 500_000)
         again = await service.get_order(db, W, order["_id"])
-        assert again["total"] == 516_200, "an order keeps the rule it was made under"
+        assert again["total"] == 516_000, "an order keeps the rule it was made under"
         with pytest.raises(Exception):
             await switches.save(db, W, {"fees_on_customer": "yes"}, "owner")
     run(go())
@@ -100,7 +114,7 @@ def test_the_fee_follows_the_order_when_it_changes(monkeypatch):
     async def go():
         db, bag = await _shop()
         order = await _order(db, bag)
-        assert order["payment_fee"] == 6_100, "staging without Uri's fee: Squad's only"
+        assert order["payment_fee"] == 6_000, "staging without Uri's fee: the company's only"
         two = await service.update_draft(db, W, order["_id"], {"items": [{"catalog_item_id": bag["_id"], "quantity": 2}]}, "u")
         assert two["subtotal"] == 1_000_000 and two["payment_fee"] == payment_fee(1_000_000, 1_000_000, two["fee_rule"])
         assert two["total"] == two["subtotal"] + two["payment_fee"] and two["due_amount"] == two["total"]
