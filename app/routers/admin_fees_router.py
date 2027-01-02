@@ -159,24 +159,27 @@ async def preview(
     _admin: dict = Depends(verify_admin),
     db: AsyncIOMotorDatabase = Depends(get_db),
 ):
-    """One worked example at the current (unsaved-aware: live) config, assuming the shop absorbs the fees:
-    a sale of `amount_naira` in products, no delivery or tax."""
-    from app.agents.checkout.payments.base import cost
+    """One worked example at the live config: the Processing fee a customer is charged on a sale of `amount_naira`
+    in goods (no delivery, no tax) — Uri's cut plus the payment company's headline rate, both on the goods, exactly as
+    the checkout charges it (see payments.fee.payment_fee)."""
     cfg = await fee_config.load(db)
     provider = await _provider_fee(cfg)
     items = _kobo(amount_naira)
     snap = fee_config.snapshot(cfg, uri_on=True)
+    order_rule = fee.rule(on=True, uri=True, provider_fee=provider["shape"], cfg=cfg)
     uri = fee_config.cut(items, snap)
-    prov = cost(items, provider["shape"]) if items > 0 else 0
+    processing = fee.payment_fee(items, items, order_rule)          # the exact customer-facing fee
+    shape = provider["shape"] or {}
+    bp, most = int(shape.get("bp", 0)), int(shape.get("most", 0))
+    company = min(items * bp // 10_000, most) if most else items * bp // 10_000   # the company's part of that fee
     band = fee_config._band(items, snap["tiers"]) if items > 0 else {}
-    shop_gets = max(0, items - uri - prov)
     return {
         "amount_naira": _naira(items),
+        "processing_fee_naira": _naira(processing),
+        "fee_percent_effective": round(processing / items * 100, 3) if items else 0,
         "uri_fee_naira": _naira(uri),
-        "uri_percent_effective": round(uri / items * 100, 3) if items else 0,
         "uri_band_percent": round(int(band.get("bp", 0)) / 100, 4) if band else 0,
-        "provider_fee_naira": _naira(prov),
+        "provider_fee_naira": _naira(company),
         "provider_name": provider["name"],
-        "shop_receives_naira": _naira(shop_gets),
-        "total_deducted_naira": _naira(uri + prov),
+        "customer_pays_naira": _naira(items + processing),
     }
