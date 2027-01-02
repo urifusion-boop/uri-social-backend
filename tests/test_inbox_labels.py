@@ -236,6 +236,28 @@ def test_the_phones_own_greeting_is_not_the_owner(w):
     assert w.message(STRANGER, "how much?")[0]["status"] == "auto_sent"
 
 
+def test_the_phones_greeting_is_not_the_owner_even_when_it_lands_late(w):
+    """Meta's greeting can echo back ~16s after the customer writes — past the old 8s cutoff but far
+    faster than a person. It must still count as automatic, or Jane wrongly steps back for the whole
+    chat (seen in prod: Naomi's Prestige, 31 Dec 2026)."""
+    _, conv = w.message(STRANGER, "Hello")                                   # inbound is timestamped 60s ago
+    w.from_phone("smb_message_echoes", _echo(STRANGER, "Thanks for contacting us!", ago=44))   # 16s after it
+    assert run(w.db[MESSAGES].find_one({"actor_id": labels.PHONE_ACTOR}))["automatic"] is True
+    assert w.message(STRANGER, "how much?")[0]["status"] == "auto_sent"
+
+
+def test_a_person_already_in_the_chat_is_not_mistaken_for_the_greeting(w):
+    """A real owner reply (slow) marks the chat as a person's; a later quick line from them reads as
+    the owner too, not the app's greeting — so the widened window never suppresses a live hand-off."""
+    _, conv = w.message(STRANGER, "Hello")
+    w.from_phone("smb_message_echoes", _echo(STRANGER, "Hello, this is Naomi", mid="p1", ago=8))   # 52s after: a person
+    w.from_phone("smb_message_echoes", _echo(STRANGER, "one sec", mid="p2", ago=44))               # 16s, but a person is here
+    flags = {r["provider_message_id"]: r["automatic"]
+             for r in run(w.db[MESSAGES].find({"actor_id": labels.PHONE_ACTOR}).to_list(5))}
+    assert flags == {"p1": False, "p2": False}
+    assert w.message(STRANGER, "how much?")[0]["status"] != "auto_sent"       # Jane stays stepped back
+
+
 def test_a_chat_the_owner_started_is_theirs(w):
     w.prefs(jane_replies_to="new_people")
     w.from_phone("smb_message_echoes", _echo(GLORIA, "Happy birthday!"))
