@@ -25,6 +25,14 @@ FIELDS = ("smb_message_echoes", "smb_app_state_sync", "history")
 # The app's own greeting and away messages come back as echoes too. Nobody reads a message and types
 # an answer this fast, so those don't count as the owner joining the chat.
 TOO_FAST = timedelta(seconds=8)
+# A first-contact greeting is sent by Meta's own servers to a customer's opening message, but
+# echo/network latency can push it well past TOO_FAST (16s seen in production) — long enough to be
+# read as the owner replying, which wrongly steps Jane back for the whole conversation. When the
+# business has not written in this chat for a day, a reply that still lands within this window is
+# that greeting, not a person: a genuine reply later in a live chat is untouched and still steps
+# Jane back.
+GREETING_WINDOW = timedelta(seconds=45)
+GREETING_QUIET = timedelta(hours=24)
 
 
 def changes(payload: dict) -> Iterator[tuple[str, str, dict]]:
@@ -101,7 +109,17 @@ async def record_reply(db, account: dict, m: dict) -> Optional[str]:
     last = await db[MESSAGES].find({"workspace_id": ws, "conversation_id": cid, "direction": Direction.INBOUND.value}) \
         .sort("received_at", -1).limit(1).to_list(1)
     asked = _aware((last[0].get("provider_timestamp") or last[0].get("received_at")) if last else None)
-    automatic = bool(asked and timedelta(0) <= at - asked < TOO_FAST)
+    gap = (at - asked) if asked else None
+    automatic = bool(gap is not None and timedelta(0) <= gap < TOO_FAST)
+    if not automatic and gap is not None and timedelta(0) <= gap < GREETING_WINDOW:
+        # Slower than TOO_FAST but still within the greeting window: the app's greeting, unless a PERSON
+        # has written here in the last day (then it's the owner carrying on a live chat). Jane's own
+        # sends and earlier auto-greetings don't count — Meta sends the greeting regardless of them.
+        recent_person = await db[MESSAGES].find_one(
+            {"workspace_id": ws, "conversation_id": cid, "direction": Direction.OUTBOUND.value,
+             "actor_id": {"$ne": labels.AGENT_ACTOR}, "automatic": {"$ne": True},
+             "received_at": {"$gt": at - GREETING_QUIET}}, {"_id": 1})
+        automatic = recent_person is None
     kind = m.get("type") if m.get("type") in ("image", "video", "audio", "document", "sticker") else ""
     media = m.get(kind) or {}
     doc = {
