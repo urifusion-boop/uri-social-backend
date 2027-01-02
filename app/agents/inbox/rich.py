@@ -18,6 +18,10 @@ WHATSAPP_BODY, META_BODY = 1024, 640
 _ORDER_LINK = re.compile(r"\s*(https?://[^\s]+/order/?\?t=[\w-]+)\s*$")
 # An order link or a shop link at the very end of a message becomes a button to tap.
 _LINK_AT_END = re.compile(r"\s*(https?://[^\s]+/(?:order/?\?t=[\w-]+|shop/?\?s=[\w.%&=-]+))\s*$")
+# The same link anywhere in the message: a customer must never see a raw link, so wherever it sits it is
+# lifted out into a button and the words around it are stitched back together.
+_LINK_ANYWHERE = re.compile(r"https?://[^\s]+/(?:order/?\?t=[\w-]+|shop/?\?s=[\w.%&=-]+)")
+_TAP_BELOW = "Tap the button below 👇"
 
 
 def tapped(value: Any) -> str:
@@ -32,9 +36,17 @@ def short(text: str, limit: int = TITLE) -> str:
 
 
 def split_link(text: str) -> tuple[str, str]:
-    """("the words", "the link") when a message ends with an order or shop link."""
-    found = _LINK_AT_END.search(text or "")
-    return (text[:found.start()].rstrip(), found.group(1)) if found else (text, "")
+    """("the words", "the link") when a message carries an order or shop link — at the end, or anywhere
+    inside it. The link is always lifted out so it goes out as a button, never as raw text."""
+    text = text or ""
+    found = _LINK_AT_END.search(text)
+    if found:
+        return text[:found.start()].rstrip(), found.group(1)
+    mid = _LINK_ANYWHERE.search(text)
+    if not mid:
+        return text, ""
+    body = (text[:mid.start()].rstrip() + "\n" + text[mid.end():].lstrip()).strip()
+    return re.sub(r"\n{3,}", "\n\n", body), mid.group(0)
 
 
 def _button_label(link: str, given: str = "") -> str:
@@ -54,8 +66,8 @@ def whatsapp(text: str, extras: dict) -> Optional[dict]:
     if replies and text and len(text) <= WHATSAPP_BODY:
         return {"type": "button", "body": {"text": text}, "action": {"buttons": _reply_buttons(replies)}}
     body, link = split_link(text)
-    if link and body and len(body) <= WHATSAPP_BODY:
-        return {"type": "cta_url", "body": {"text": body},
+    if link and len(body) <= WHATSAPP_BODY:
+        return {"type": "cta_url", "body": {"text": body or _TAP_BELOW},
                 "action": {"name": "cta_url", "parameters": {"display_text": short(_button_label(link, extras.get("link_label"))), "url": link}}}
     return None
 
@@ -78,7 +90,7 @@ def meta(platform: str, text: str, extras: dict) -> Optional[dict]:
         return {"text": text, "quick_replies": [{"content_type": "text", "title": short(t), "payload": i} for i, t in replies[:13]]}
     body, link = split_link(text)
     # Instagram's website doesn't show a message with a link button at all, so there the link stays in the words.
-    if platform == "facebook" and link and body and len(body) <= META_BODY:
-        return {"attachment": {"type": "template", "payload": {"template_type": "button", "text": body, "buttons": [
+    if platform == "facebook" and link and len(body) <= META_BODY:
+        return {"attachment": {"type": "template", "payload": {"template_type": "button", "text": body or _TAP_BELOW, "buttons": [
             {"type": "web_url", "url": link, "title": short(_button_label(link, extras.get("link_label")))}]}}}
     return None
