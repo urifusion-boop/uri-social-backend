@@ -227,14 +227,12 @@ def test_the_bag_menu_lets_a_customer_browse_view_and_check_out(out):
     _, text, extras = out.sent[-1]
     assert shoe["name"] in text and "₦45,000" in text
     assert [i for i, _ in extras["replies"]] == [chat_buttons.MORE, chat_buttons.PAY]
-    # Add more → a list of products to tap, ending with "See all items"
-    tap(out, cid, chat_buttons.MORE, "Add more")
-    rows = out.sent[-1][2]["choices"]["rows"]
-    assert rows[0][0] == f"uri:add:{shoe['id']}" and rows[-1][0] == chat_buttons.SHOP
-    # See all items → the full shop page, as a button (the refined UI the brand already has)
-    tap(out, cid, chat_buttons.SHOP, "See all items")
-    _, text, extras = out.sent[-1]
-    assert "/shop/?s=" in text and extras["link_label"] == "See all items"
+    # Add more AND See all items → the SAME refined shop page (images, filters, same cart), as a button —
+    # one consistent experience, never the bare native WhatsApp list.
+    for which in (chat_buttons.MORE, chat_buttons.SHOP):
+        tap(out, cid, which, "Add more")
+        _, text, extras = out.sent[-1]
+        assert "/shop/?s=" in text and extras["link_label"] == "See all items" and "http" in text
 
 
 def test_the_menu_on_an_empty_bag_points_back_to_shopping(out):
@@ -243,7 +241,7 @@ def test_the_menu_on_an_empty_bag_points_back_to_shopping(out):
     for which in (chat_buttons.VIEW, chat_buttons.PAY):
         run(chat_buttons.handle(out.db, conv, {"_id": ObjectId(), "button": which}, out.words))
         assert "empty" in out.sent[-1][1].lower()
-        assert [i for i, _ in out.sent[-1][2]["replies"]] == [chat_buttons.MORE, chat_buttons.SHOP]
+        assert [i for i, _ in out.sent[-1][2]["replies"]] == [chat_buttons.MORE]
 
 
 def test_an_item_with_options_asks_which_one_first(out):
