@@ -167,18 +167,18 @@ async def _ways(db, order: dict, details: dict) -> list[dict]:
     options = _delivery_options(order, details, distance)
     if not _needs_address(order):
         return options
-    # Pickup is offered as soon as the shop has set it up — either a pickup address it typed, OR the pickup
-    # hours customers choose from (a shop that set only its hours still means "you can come and collect").
-    # Where to come: the address the shop gave, else the point its deliveries leave from.
+    # Pickup is ALWAYS offered: a customer can always choose to collect from the vendor instead of paying for
+    # delivery. Even a shop that only delivers has a pickup point — it's where the rider would collect from — so
+    # "come and get it yourself" is always a choice. Where to come: the address the shop typed, else the point its
+    # deliveries leave from (its Chowdeck pickup point), else a plain "At the shop". Times show when the shop set hours.
     info = details.get("delivery") or {}
     hours = await pickup.read(db, order["business_id"])
     typed = (info.get("pickup") or "").strip()
-    if typed or hours["days"]:                    # the shop opted in: a pickup address it typed, or pickup hours
-        where = typed or ((distance or {}).get("pickup_address") or "").strip() or "At the shop"
-        pick = {"method": "pickup", "fee": 0, "where": where}
-        if _details_open(order):
-            pick["times"] = pickup.slots(hours)
-        options.append(pick)
+    where = typed or ((distance or {}).get("pickup_address") or "").strip() or "At the shop"
+    pick = {"method": "pickup", "fee": 0, "where": where}
+    if _details_open(order):
+        pick["times"] = pickup.slots(hours)
+    options.append(pick)
     return options
 
 
